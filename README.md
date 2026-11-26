@@ -29,7 +29,7 @@ Kineti closes that gap on your own Linux CI runner (`permissions: contents: read
 
 | Tier | License / Scope | What You Get |
 | --- | --- | --- |
-| **Open-Core CLI & Action** | **Free · MIT License** | Full native Rust `kineti` binary, `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, local MCP server, reported-spend checks, and offline demo. |
+| **Open-Core CLI & Action** | **Free · MIT License** | Full native Rust `kineti` binary, `kineti review` & `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, sanitized `kineti-investigation-packet-v1`, local MCP server, reported-spend checks, and offline demo. |
 | **Founding Team Setup** | **Fixed-scope rollout** | Hands-on Week 1 rollout across unlimited repositories in your org, base-branch `.kineti/gate.json` + CODEOWNERS policy design, GitHub Actions & audit-pack wiring, and 30 days of direct founder tuning. |
 | **Design-Partner Pilot** | **Ongoing support** | Ongoing org support, rule/parser tuning across unlimited repos during pilot, priority CI hotfixes, and direct roadmap input. Cancel anytime with 30 days' notice. |
 
@@ -124,7 +124,22 @@ Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs)
 }
 ```
 
-### 2. Run supervised tests & check PR tampering
+### 2. Verify a PR in one command (`kineti review`)
+
+Give Kineti a base ref (or PR number/URL with `--pr`); it locks `.kineti/gate.json` to the protected base branch, runs any missing or non-reusable checks under scrubbed credentials, gathers evidence, and explains what is blocking a safe merge. Fixed rules decide pass or fail; an optional `--explainer` or MCP agent (`kineti_pr_investigate`) investigates and explains without altering the signed verdict.
+
+```sh
+# Unified PR verification agent front door (local or CI)
+kineti review --base-ref origin/main --head-ref HEAD \
+  --audit-out .kineti/pr-audit.json \
+  --summary-out .kineti/pr-summary.md \
+  --packet-out .kineti/pr-investigation.json
+
+# Or resolve a GitHub PR directly via gh
+kineti review --pr 123 --summary-out .kineti/pr-summary.md
+```
+
+### 3. Underlying Verification Primitives & Additional Commands
 
 ```sh
 # Built-in count-aware verification (cargo test and multi-suite bun test)
@@ -144,17 +159,13 @@ kineti pr-check --base-ref origin/main --head-ref HEAD \
   --require-ci --require-evidence unit \
   --audit-out .kineti/pr-audit.json \
   --summary-out .kineti/pr-summary.md
-```
 
-### 3. Additional CLI Commands
-
-```sh
 kineti status                      # Inspect project goal, evidence, and reported spend
 kineti status --project-only       # Inspect project state even if spend records need recovery
 kineti spend check                 # Check operator-reported spending against total/stage limits & 95% stop
 kineti undo push --label cleanup -- rm generated.tmp
 kineti undo rollback               # Preview newest-first undo plan (CLI-only; removed from MCP)
-kineti mcp --root .                # Stdio JSON-RPC MCP server (strictly allowlisted commands only)
+kineti mcp --root .                # Stdio JSON-RPC MCP server (includes read-only kineti_pr_investigate)
 kineti self-test                   # Disposable self-check covering staleness, signatures & fabricated output
 ```
 
@@ -165,11 +176,11 @@ kineti self-test                   # Disposable self-check covering staleness, s
 | Exit | Context | Meaning |
 | --- | --- | --- |
 | `0` | All commands | Check or operation succeeded (fresh evidence, clean PR diff, policy satisfied) |
-| `1` | `pr-check`, `ci`, `verify`, `test run`, `undo` | Policy/tampering/check failure (`policy_tamper_detected`, skip/deletion finding, failing test, or missing command mapping) |
+| `1` | `review`, `pr-check`, `ci`, `verify`, `test run`, `undo` | Policy/tampering/check failure (`policy_tamper_detected`, skip/deletion finding, failing test, or missing command mapping) |
 | `2` | All commands | Invalid arguments, malformed options, disallowed path, or missing explicit confirmation |
 | `3` | `spend`, `undo`, `store`, `receipt` | Spending stop, symlink (`O_NOFOLLOW`) refusal, or damaged/uncertain state or cleanup |
 | `4` | `test check` | Stale, expired, or changed workspace inputs (including 1-byte drift after test run) |
-| `5` | `test check` | Missing required evidence for the requested label |
+| `5` | `test check`, `mcp` | Missing required evidence or missing PR investigation packet |
 | `6` | `test check` | Legacy or unsupported receipt cannot authorize exact-input CI gate |
 | `7` | `test check` | Invalid, altered, or untrusted signature or mismatched command `argv` |
 | `9` | `verify` | Missing `verify` declaration or absent/stale command trust |
@@ -178,10 +189,10 @@ kineti self-test                   # Disposable self-check covering staleness, s
 
 ## Honest Limits
 
-- **Signatures vs. test quality:** Ed25519 signatures on receipts and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`).
+- **Signatures vs. test quality:** Ed25519 signatures on receipts and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
 - **Two-tier test parsing:** `--parser auto` verifies observed pass/fail/skip counts for `cargo test`, multi-suite `bun test`, and JUnit XML (`--parser junit`, e.g. `pytest --junitxml=/dev/stdout`, `jest`, `vitest`, or `go-junit-report`) with optional `min_passed` floors. Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"count_observed": false`.
-- **Trust boundary:** Real anti-tampering enforcement happens on your protected Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
-- **Host integrations & MCP:** `kineti mcp` exposes 6 tools (undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
+- **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
+- **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
 - **No automatic secret redaction in `argv`:** Receipts persist exact command `argv`; pass secrets via CI secrets/environment variables, never on command lines.
 - **Reported spending:** `kineti spend` tracks operator-reported integer amounts, not provider billing invoices.
 

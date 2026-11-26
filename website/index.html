@@ -55,7 +55,7 @@
 
       <div class="sim-card" aria-label="Interactive pull request gate simulator">
         <div class="sim-topbar">
-          <span class="sim-title">kineti pr-check · live gate verdicts</span>
+          <span class="sim-title">kineti review · live gate verdicts</span>
           <span class="sim-status is-blocked" id="sim-badge">Blocked · exit 1</span>
         </div>
         <div class="sim-tabs" role="tablist" aria-label="Sample PR scenarios">
@@ -68,7 +68,7 @@
           <button class="sim-tab" type="button" role="tab" id="tab-stale" aria-selected="false" aria-controls="panel-stale" data-status="blocked" data-label="Blocked · exit 4">
             <small>03 · Freshness</small>Stale edit
           </button>
-          <button class="sim-tab" type="button" role="tab" id="tab-clean" aria-selected="false" aria-controls="panel-clean" data-status="passed" data-label="Passed · exit 0">
+          <button class="sim-tab" type="button" role="tab" id="tab-clean" aria-selected="false" aria-controls="panel-clean" data-status="passed" data-label="Configured checks passed · exit 0">
             <small>04 · Verified</small>Clean PR
           </button>
         </div>
@@ -81,7 +81,7 @@
 <span class="hl-del">-  "commands": { "unit": ["pytest", "-q", "tests/"] }</span>
 <span class="hl-add">+  "required_checks": [],</span>
 <span class="hl-add">+  "commands": { "unit": ["/bin/true"] }</span></pre>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD</span>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review --base-ref main --head-ref HEAD</span>
 <span class="hl-del">BLOCKED (exit 1)</span> policy_tamper_detected=true · protected_path: .kineti/gate.json</pre>
         </div>
 
@@ -94,7 +94,7 @@
 
 <span class="hl-dim">+++ b/tests/billing.test.js</span>
 <span class="hl-add">+it.skip("rejects negative invoice", () =&gt; {});</span></pre>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD</span>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review --base-ref main --head-ref HEAD</span>
 <span class="hl-del">BLOCKED (exit 1)</span> tamper_findings=3 · net_deleted_tests=1
   <span class="hl-warn">tests/test_auth.py:14</span> added_python_skip · <span class="hl-warn">tests/billing.test.js:9</span> added_js_skip_or_only</pre>
         </div>
@@ -110,10 +110,9 @@
         </div>
 
         <div class="sim-panel" role="tabpanel" id="panel-clean" aria-labelledby="tab-clean" hidden>
-          <p class="sim-caption">Clean PR passes allowlisted tests on the final commit and emits a signed compliance bundle.</p>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti test run --label unit --required-test tests/test_auth.py --parser junit -- pytest --junitxml=/dev/stdout -q</span>
-<span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD --require-ci --require-evidence unit</span></pre>
-          <pre class="sim-block"><span class="hl-add">PASSED (exit 0)</span> verdict=passed · schema=kineti-pr-audit-v1
+          <p class="sim-caption">Clean PR passes allowlisted tests under scrubbed credentials and emits a signed compliance bundle.</p>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review --base-ref main --head-ref HEAD --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md</span></pre>
+          <pre class="sim-block"><span class="hl-add">Configured checks passed (exit 0)</span> verdict=passed · schema=kineti-pr-audit-v1
   base_policy_sha256: verified against main · signature: Ed25519 (kineti-canonical-v2)</pre>
         </div>
       </div>

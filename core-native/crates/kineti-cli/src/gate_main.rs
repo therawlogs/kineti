@@ -95,14 +95,15 @@ impl Args {
     }
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Record checks, detect changed inputs, check PR policy/test tampering, and block participating CI commands when evidence or reported spending fails policy.","commands":["init","test run/check","evidence","verify","ci","pr-check","spend","undo","saga","status","mcp","self-test"],"status":"1.0.1 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["review","pr-check","init","test run/check","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.0.1 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
+        "review" => "kineti review (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>]",
-        "pr-check" => "kineti pr-check --base-ref <ref> [--head-ref <ref>] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--audit-out <path>] [--summary-out <path>]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -196,7 +197,7 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 a.number("--max-age-min", 240)?,
             )
         }
-        "pr-check" => {
+        "review" | "pr-check" => {
             let a = Args::parse(
                 rest,
                 &[
@@ -204,16 +205,23 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                     "--base-sha",
                     "--head-ref",
                     "--head-sha",
+                    "--pr",
                     "--max-deleted-tests",
                     "--require-evidence",
                     "--max-age-min",
                     "--audit-out",
                     "--summary-out",
+                    "--packet-out",
+                    "--explainer",
+                    "--trusted-producer-key",
+                    "--execution-profile",
                 ],
                 &[
+                    "--run",
                     "--allow-policy-change",
                     "--allow-test-reduction",
                     "--require-ci",
+                    "--allow-local-reuse",
                 ],
             )?;
             a.clean()?;
@@ -233,19 +241,30 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 .or(a.one("--head-sha")?)
                 .unwrap_or("HEAD")
                 .to_owned();
+            let mut trusted_keys = Vec::new();
+            for kpath in a.list("--trusted-producer-key") {
+                trusted_keys.push(store::read_text_nofollow(&root.join(kpath))?);
+            }
             pr_guard::run(
                 root,
                 pr_guard::PrCheckOpts {
                     base_ref,
                     head_ref,
+                    pr_ref: a.one("--pr")?.map(str::to_owned),
                     allow_policy_change: a.yes("--allow-policy-change"),
                     allow_test_reduction: a.yes("--allow-test-reduction"),
                     max_deleted_tests: a.opt_number("--max-deleted-tests")?,
                     audit_out: a.one("--audit-out")?.map(PathBuf::from),
                     summary_out: a.one("--summary-out")?.map(PathBuf::from),
+                    packet_out: a.one("--packet-out")?.map(PathBuf::from),
                     require_evidence: a.list("--require-evidence"),
                     require_ci: a.yes("--require-ci"),
                     max_age: a.number("--max-age-min", 0)?,
+                    run_checks: cmd == "review" || a.yes("--run"),
+                    allow_local_reuse: a.yes("--allow-local-reuse"),
+                    trusted_producer_keys: trusted_keys,
+                    explainer_cmd: a.one("--explainer")?.map(str::to_owned),
+                    execution_profile: a.one("--execution-profile")?.map(str::to_owned),
                 },
             )
         }
@@ -315,6 +334,7 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                         parser: a.text("--parser", "auto")?,
                         allow_ignored: a.yes("--allow-ignored"),
                         min_passed: a.opt_number("--min-passed")?,
+                        ..Default::default()
                     },
                 )
             } else if sub == "check" {

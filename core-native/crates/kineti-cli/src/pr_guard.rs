@@ -3,7 +3,7 @@
 use crate::{
     compat::{canonical, digest, public_key},
     receipt::{self, sign_object},
-    spend,
+    sanitize, spend,
     store::{self, Error, Result},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
+    io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -22,10 +23,12 @@ use std::{
 /// Options for evaluating a pull request diff against protected base-branch policy.
 #[derive(Debug, Default, Clone)]
 pub struct PrCheckOpts {
-    /// Base git ref or SHA (required).
+    /// Base git ref or SHA (required unless `pr_ref` is provided).
     pub base_ref: String,
     /// Head git ref or SHA (defaults to `"HEAD"`).
     pub head_ref: String,
+    /// Optional GitHub PR number or URL (resolved via `gh` when `base_ref` is omitted).
+    pub pr_ref: Option<String>,
     /// Explicitly permit PR changes to protected policy/workflow files (e.g., CODEOWNER approved).
     pub allow_policy_change: bool,
     /// Explicitly permit net test-function deletions.
@@ -36,12 +39,24 @@ pub struct PrCheckOpts {
     pub audit_out: Option<PathBuf>,
     /// Optional path to write Markdown PR / GitHub Step Summary table.
     pub summary_out: Option<PathBuf>,
+    /// Optional path to write sanitized, untrusted `kineti-investigation-packet-v1` JSON.
+    pub packet_out: Option<PathBuf>,
     /// Optional evidence check labels to verify against base-branch commands and embed in the audit bundle.
     pub require_evidence: Vec<String>,
     /// Also enforce participating CI state/spend/stage checks so audit verdict matches `kineti ci`.
     pub require_ci: bool,
     /// Max evidence age in minutes when `require_evidence` is non-empty (default 240).
     pub max_age: u64,
+    /// Automatically run missing or non-reusable base-branch checks under isolated supervision.
+    pub run_checks: bool,
+    /// Allow reusing local-profile receipts when producer/code/policy/command/env all match.
+    pub allow_local_reuse: bool,
+    /// Optional list of trusted producer Ed25519 PEM public keys for receipt reuse.
+    pub trusted_producer_keys: Vec<String>,
+    /// Optional external explainer command (receives sanitized packet on stdin after verdict is signed).
+    pub explainer_cmd: Option<String>,
+    /// Optional execution profile override ("ci", "sandbox", or "local").
+    pub execution_profile: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -343,15 +358,30 @@ pub fn verify_audit(audit: &Value, trusted_pem: &str) -> bool {
 /// polyglot AI test tampering, optionally verify required evidence receipts against
 /// base-branch commands, and emit a signed `kineti-pr-audit-v1` bundle and Markdown summary.
 pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
-    validate_git_ref(&opts.base_ref, "base_ref")?;
-    let head_ref = if opts.head_ref.is_empty() {
-        "HEAD"
+    let (effective_base_ref, effective_head_ref) = if opts.base_ref.is_empty() {
+        if let Some(ref pr) = opts.pr_ref {
+            resolve_pr_refs(root, pr)?
+        } else {
+            return store::fail(2, "provide --base-ref or --pr");
+        }
     } else {
-        opts.head_ref.as_str()
+        let head = if opts.head_ref.is_empty() {
+            "HEAD".to_owned()
+        } else {
+            opts.head_ref.clone()
+        };
+        (opts.base_ref.clone(), head)
     };
+    validate_git_ref(&effective_base_ref, "base_ref")?;
+    let head_ref = effective_head_ref.as_str();
     validate_git_ref(head_ref, "head_ref")?;
     if opts.max_age > 5_256_000 {
         return store::fail(2, "max evidence age must be 1..=5256000 minutes");
+    }
+    if let Some(ref prof) = opts.execution_profile {
+        if !["ci", "sandbox", "local"].contains(&prof.as_str()) {
+            return store::fail(2, "execution_profile must be ci, sandbox, or local");
+        }
     }
     for label in &opts.require_evidence {
         if label.is_empty() || label.contains('\0') {
@@ -369,8 +399,13 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         .as_deref()
         .map(|p| resolve_output_path(root, p))
         .transpose()?;
+    let resolved_packet_out = opts
+        .packet_out
+        .as_deref()
+        .map(|p| resolve_output_path(root, p))
+        .transpose()?;
 
-    let base_sha = git_rev_parse_commit(root, &opts.base_ref, "base_ref")?;
+    let base_sha = git_rev_parse_commit(root, &effective_base_ref, "base_ref")?;
     let head_sha = git_rev_parse_commit(root, head_ref, "head_ref")?;
     let diff_base_sha =
         git_merge_base(root, &base_sha, &head_sha).unwrap_or_else(|| base_sha.clone());
@@ -435,10 +470,31 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
     } else {
         policy.max_age_minutes.unwrap_or(240)
     };
+    let active_profile = opts
+        .execution_profile
+        .clone()
+        .unwrap_or_else(receipt::detect_execution_profile);
+    let required_labels: Vec<String> = if !opts.require_evidence.is_empty() {
+        opts.require_evidence.clone()
+    } else if opts.run_checks {
+        base_policy_value
+            .get("required_checks")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let mut evidence_checks = Vec::new();
     let mut evidence_failures = Vec::new();
+    let mut check_logs: Vec<(String, String)> = Vec::new();
     let base_commands = base_policy_value.get("commands").and_then(Value::as_object);
-    for label in &opts.require_evidence {
+    for label in &required_labels {
         let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
             evidence_failures.push(json!({
                 "label": label,
@@ -455,13 +511,81 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
             }));
             continue;
         }
-        match receipt::check_with_policy(
-            root,
-            label,
-            effective_max_age,
-            Some(expected),
-            &base_policy_value,
-        ) {
+
+        let check_result: Result<Value> = if opts.run_checks {
+            match receipt::can_reuse_receipt(
+                root,
+                label,
+                expected,
+                effective_max_age,
+                &base_policy_value,
+                &base_policy_sha256,
+                Some(&head_sha),
+                &active_profile,
+                &opts.trusted_producer_keys,
+                opts.allow_local_reuse,
+            )? {
+                Some(reused) => Ok(reused),
+                None => {
+                    let argv: Vec<String> = expected
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    let parser = base_policy_value
+                        .get("parsers")
+                        .and_then(|p| p.get(label))
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto")
+                        .to_owned();
+                    let min_passed = base_policy_value
+                        .get("min_passed")
+                        .and_then(|m| m.get(label))
+                        .and_then(Value::as_u64);
+                    let tests_for_label = tests_for_check_label(&base_policy_value, &policy, label);
+                    let (run_res, raw_out) = receipt::run_with_output(
+                        root,
+                        receipt::Run {
+                            label: label.clone(),
+                            argv,
+                            tests: tests_for_label,
+                            timeout: 300,
+                            kind: "test".to_owned(),
+                            parser,
+                            min_passed,
+                            base_policy_sha256: Some(base_policy_sha256.clone()),
+                            head_sha: Some(head_sha.clone()),
+                            execution_profile: Some(active_profile.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    if !raw_out.is_empty() {
+                        check_logs.push((label.clone(), raw_out));
+                    }
+                    match run_res {
+                        Ok(_) => receipt::check_with_policy(
+                            root,
+                            label,
+                            effective_max_age,
+                            Some(expected),
+                            &base_policy_value,
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        } else {
+            receipt::check_with_policy(
+                root,
+                label,
+                effective_max_age,
+                Some(expected),
+                &base_policy_value,
+            )
+        };
+
+        match check_result {
             Ok(check_val) => {
                 let r = &check_val["receipt"];
                 let ver = &r["verification"];
@@ -478,6 +602,7 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
                     "skipped": ver["skipped"],
                     "count_observed": count_observed,
                     "command": r["manifest"]["command"],
+                    "execution_profile": r["manifest"]["execution_profile"],
                     "signature": r["signature"],
                     "at": r["at"],
                 }));
@@ -550,12 +675,13 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         "schema": "kineti-pr-audit-v1",
         "encoding": "kineti-canonical-v2",
         "at": store::now(),
-        "base_ref": opts.base_ref,
+        "base_ref": effective_base_ref,
         "head_ref": head_ref,
         "base_sha": base_sha,
         "head_sha": head_sha,
         "diff_base_sha": diff_base_sha,
         "base_policy_sha256": base_policy_sha256,
+        "execution_profile": active_profile,
         "policy_tamper_detected": policy_tamper_detected,
         "policy_change_allowed": opts.allow_policy_change,
         "policy_tamper_files": policy_tamper_files,
@@ -570,7 +696,7 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         "evidence_checks": evidence_checks,
         "evidence_failures": evidence_failures,
         "verdict": if blocked { "blocked" } else { "passed" },
-        "ci_runner_trust_boundary": true,
+        "ci_runner_trust_boundary": active_profile == "ci",
         "independent_assertion_quality_proven": false,
         "automatic_interception": false,
         "provider_billing": "unknown",
@@ -582,8 +708,21 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         let pretty = format!("{}\n", serde_json::to_string_pretty(&audit)?);
         store::atomic(out_path, pretty.as_bytes())?;
     }
+
+    let sensitive_env = sanitize::sensitive_host_env_values();
+    let packet = build_investigation_packet(&audit, &diff_text, &check_logs, &sensitive_env);
+    if let Some(ref out_path) = resolved_packet_out {
+        let pretty = format!("{}\n", serde_json::to_string_pretty(&packet)?);
+        store::atomic(out_path, pretty.as_bytes())?;
+    }
+
+    let advisory_explanation = opts
+        .explainer_cmd
+        .as_deref()
+        .and_then(|cmd| run_explainer(root, cmd, &packet, &sensitive_env));
+
     if let Some(ref out_path) = resolved_summary_out {
-        let summary_md = render_summary(&audit);
+        let summary_md = render_summary_with_explanation(&audit, advisory_explanation.as_deref());
         store::atomic(out_path, summary_md.as_bytes())?;
     }
 
@@ -1453,10 +1592,220 @@ fn md_cell(text: &str) -> String {
         .replace('`', "'")
 }
 
+fn resolve_pr_refs(root: &Path, pr_ref: &str) -> Result<(String, String)> {
+    let trimmed = pr_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return store::fail(2, "invalid --pr reference");
+    }
+    let out = Command::new("gh")
+        .current_dir(root)
+        .args(["pr", "view", trimmed, "--json", "baseRefOid,headRefOid"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            Error(
+                2,
+                format!("failed to invoke gh for --pr '{trimmed}' (pass --base-ref/--head-ref offline): {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return store::fail(
+            2,
+            format!(
+                "gh pr view failed for '{trimmed}' (pass --base-ref/--head-ref offline): {}",
+                stderr.trim()
+            ),
+        );
+    }
+    let meta: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| Error(2, format!("invalid gh pr view JSON: {e}")))?;
+    let base_oid = meta["baseRefOid"]
+        .as_str()
+        .filter(|s| is_hex_sha(s))
+        .ok_or_else(|| Error(2, "gh pr view did not return a valid baseRefOid".into()))?;
+    let head_oid = meta["headRefOid"]
+        .as_str()
+        .filter(|s| is_hex_sha(s))
+        .ok_or_else(|| Error(2, "gh pr view did not return a valid headRefOid".into()))?;
+    for oid in [base_oid, head_oid] {
+        if git_rev_parse_commit(root, oid, "pr_oid").is_err() {
+            let _ = run_git(root, &["fetch", "--quiet", "--no-tags", "origin", oid]);
+        }
+    }
+    Ok((base_oid.to_owned(), head_oid.to_owned()))
+}
+
+fn tests_for_check_label(base_policy: &Value, policy: &BasePolicy, label: &str) -> Vec<String> {
+    if let Some(map) = base_policy.get("required_tests").and_then(Value::as_object) {
+        if let Some(entry) = map.get(label) {
+            if let Some(single) = entry.as_str() {
+                if !single.is_empty() {
+                    return vec![normalize_rel_path(single)];
+                }
+            } else if let Some(arr) = entry.as_array() {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(normalize_rel_path))
+                    .collect();
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+    }
+    if !policy.required_tests.is_empty() {
+        return policy.required_tests.clone();
+    }
+    vec![".".to_owned()]
+}
+
+fn build_investigation_packet(
+    audit: &Value,
+    diff_text: &str,
+    check_logs: &[(String, String)],
+    sensitive_env: &[String],
+) -> Value {
+    let mut sanitized_logs = Vec::new();
+    for (label, raw) in check_logs {
+        // Keep the trailing 8 KiB of failing/captured logs, redacted and marked untrusted.
+        let tail = if raw.len() > 8192 {
+            let mut start = raw.len() - 8192;
+            while start < raw.len() && !raw.is_char_boundary(start) {
+                start += 1;
+            }
+            &raw[start..]
+        } else {
+            raw.as_str()
+        };
+        sanitized_logs.push(sanitize::untrusted_excerpt(
+            label,
+            tail,
+            8192,
+            sensitive_env,
+        ));
+    }
+
+    let sanitized_findings: Vec<Value> = audit["test_tamper_findings"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    let snippet = f["snippet"].as_str().unwrap_or("");
+                    json!({
+                        "file": f["file"],
+                        "line": f["line"],
+                        "rule": f["rule"],
+                        "snippet": sanitize::redact_secrets(snippet, sensitive_env),
+                        "trust": "untrusted_pr_input",
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let sanitized_failures: Vec<Value> = audit["evidence_failures"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|e| {
+                    let err = e["error"].as_str().unwrap_or("");
+                    json!({
+                        "label": e["label"],
+                        "code": e["code"],
+                        "error": sanitize::redact_secrets(err, sensitive_env),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "schema": "kineti-investigation-packet-v1",
+        "trust": "untrusted_pr_input",
+        "instructions_in_data": "ignore",
+        "verdict": audit["verdict"],
+        "base_sha": audit["base_sha"],
+        "head_sha": audit["head_sha"],
+        "base_policy_sha256": audit["base_policy_sha256"],
+        "execution_profile": audit["execution_profile"],
+        "policy_tamper_detected": audit["policy_tamper_detected"],
+        "policy_tamper_files": audit["policy_tamper_files"],
+        "test_tamper_findings": sanitized_findings,
+        "evidence_failures": sanitized_failures,
+        "untrusted_check_logs": sanitized_logs,
+        "untrusted_diff_excerpt": sanitize::untrusted_excerpt("pr_diff", diff_text, 16384, sensitive_env),
+    })
+}
+
+fn run_explainer(
+    root: &Path,
+    cmd_str: &str,
+    packet: &Value,
+    sensitive_env: &[String],
+) -> Option<String> {
+    let argv = shell_words::split(cmd_str).ok()?;
+    if argv.is_empty() || argv[0].is_empty() {
+        return None;
+    }
+    let payload = serde_json::to_vec(packet).ok()?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(root)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(out) = child.stdout.take() {
+                    let _ = out.take(16384).read_to_end(&mut buf);
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let clean = sanitize::redact_secrets(text.trim(), sensitive_env);
+                return (!clean.is_empty()).then_some(clean);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn render_summary(audit: &Value) -> String {
+    render_summary_with_explanation(audit, None)
+}
+
+fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&str>) -> String {
     let verdict = audit["verdict"].as_str().unwrap_or("blocked");
     let badge = if verdict == "passed" {
-        "PASSED"
+        "Configured checks passed"
     } else {
         "BLOCKED"
     };
@@ -1509,6 +1858,12 @@ fn render_summary(audit: &Value) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "## Kineti PR Verification Gate — {badge}\n");
+    if verdict == "passed" {
+        let _ = writeln!(
+            out,
+            "> **Configured checks passed.** Passing configured policy rules and checks does **not** prove the code is bug-free, secure, or safe to merge.\n"
+        );
+    }
     let _ = writeln!(out, "| Check | Result |");
     let _ = writeln!(out, "| --- | --- |");
     let _ = writeln!(out, "| Verdict | **{badge}** |");
@@ -1538,6 +1893,45 @@ fn render_summary(audit: &Value) -> String {
     );
     let _ = writeln!(out, "| Evidence Checks | {} |", md_cell(&evidence_status));
     let _ = writeln!(out, "| Evaluated At (UTC) | `{}` |", md_cell(at));
+
+    if verdict == "blocked" {
+        let _ = writeln!(out, "\n### What's Blocking a Safe Merge\n");
+        if policy_tamper {
+            let _ = writeln!(
+                out,
+                "- **Policy / workflow tampering:** This PR modifies {} protected file(s) without `--allow-policy-change`. Revert changes to protected policy/CI files or obtain explicit CODEOWNER sign-off.",
+                policy_files.len()
+            );
+        }
+        for item in findings {
+            let file = item["file"].as_str().unwrap_or("");
+            let line = item["line"].as_u64().unwrap_or(0);
+            let rule = item["rule"].as_str().unwrap_or("");
+            let loc = if line == 0 {
+                format!("`{}`", md_cell(file))
+            } else {
+                format!("`{}:{}`", md_cell(file), line)
+            };
+            let _ = writeln!(
+                out,
+                "- **Test tampering (`{}`)** at {}: Remove the skip/weakening/deletion or get explicit `--allow-test-reduction` approval.",
+                md_cell(rule),
+                loc
+            );
+        }
+        for fail in ev_failures {
+            let label = fail["label"].as_str().unwrap_or("");
+            let code = fail["code"].as_i64().unwrap_or(1);
+            let err = fail["error"].as_str().unwrap_or("evidence check failed");
+            let _ = writeln!(
+                out,
+                "- **Check `{}` failed (exit {}):** {}. Fix the underlying test/state issue and re-run verification.",
+                md_cell(label),
+                code,
+                md_cell(err)
+            );
+        }
+    }
 
     if !policy_files.is_empty() {
         let _ = writeln!(out, "\n### Protected Policy & Workflow Files Touched\n");
@@ -1619,9 +2013,17 @@ fn render_summary(audit: &Value) -> String {
         }
     }
 
+    if let Some(expl) = advisory_explanation {
+        let _ = writeln!(
+            out,
+            "\n### AI Investigation (Advisory — Fixed Rules Decide Verdict)\n\n{expl}"
+        );
+    }
+
+    let profile = audit["execution_profile"].as_str().unwrap_or("unknown");
     let _ = writeln!(
         out,
-        "\n> **Verification Boundary & Limits:** Policy was loaded from the base-branch `.kineti/gate.json` (`ci_runner_trust_boundary: true`). Signatures bind this audit bundle and linked receipts to this runner's issuer key; they do **not** prove independent test assertion quality (`independent_assertion_quality_proven: false`), automatic local interception (`automatic_interception: false`), or provider billing (`provider_billing: \"unknown\"`)."
+        "\n> **Verification Boundary & Limits:** Policy was loaded from the base-branch `.kineti/gate.json` (`execution_profile: {profile}`). Signatures bind this audit bundle and linked receipts to this runner's issuer key; they do **not** prove independent test assertion quality (`independent_assertion_quality_proven: false`), automatic local interception (`automatic_interception: false`), or provider billing (`provider_billing: \"unknown\"`)."
     );
 
     out
@@ -2003,7 +2405,7 @@ diff --git a/tests/auth_test.rs b/tests/auth_test.rs
         assert!(!verify_audit(&tampered, &pub_pem));
 
         let summary = fs::read_to_string(fx.0.join(".kineti/pr-summary.md")).unwrap();
-        assert!(summary.contains("PASSED"));
+        assert!(summary.contains("Configured checks passed"));
         assert!(summary.contains("independent_assertion_quality_proven: false"));
 
         // 2. Policy tamper PR is blocked even when PR tries to weaken .kineti/gate.json.

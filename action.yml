@@ -34,6 +34,14 @@ inputs:
     description: Output path for the generated Markdown PR / GitHub Step Summary table.
     required: false
     default: '.kineti/pr-summary.md'
+  packet-out:
+    description: Output path for the sanitized, untrusted kineti-investigation-packet-v1 JSON bundle.
+    required: false
+    default: '.kineti/pr-investigation.json'
+  explainer:
+    description: Optional advisory explainer command (receives sanitized packet on stdin after verdict is signed; cannot alter verdict).
+    required: false
+    default: ''
   write-step-summary:
     description: Set to 'true' to append the generated Markdown PR summary to GITHUB_STEP_SUMMARY.
     required: false
@@ -49,6 +57,9 @@ outputs:
   summary-path:
     description: Path to the Markdown PR verification summary.
     value: ${{ steps.verify.outputs.summary-path }}
+  packet-path:
+    description: Path to the sanitized kineti-investigation-packet-v1 JSON bundle.
+    value: ${{ steps.verify.outputs.packet-path }}
 
 runs:
   using: composite
@@ -134,12 +145,15 @@ runs:
         INPUT_ALLOW_TEST_REDUCTION: ${{ inputs.allow-test-reduction }}
         INPUT_AUDIT_OUT: ${{ inputs.audit-out }}
         INPUT_SUMMARY_OUT: ${{ inputs.summary-out }}
+        INPUT_PACKET_OUT: ${{ inputs.packet-out }}
+        INPUT_EXPLAINER: ${{ inputs.explainer }}
         INPUT_WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
       run: |
         set -euo pipefail
 
         AUDIT_OUT="$INPUT_AUDIT_OUT"
         SUMMARY_OUT="$INPUT_SUMMARY_OUT"
+        PACKET_OUT="$INPUT_PACKET_OUT"
         VERDICT="blocked"
         OUTPUTS_SAFE=0
         PR_CHECK_RAN=0
@@ -157,6 +171,9 @@ runs:
             if [[ "$OUTPUTS_SAFE" -eq 1 ]]; then
               printf 'audit-path=%s\n' "$AUDIT_OUT" >> "$GITHUB_OUTPUT" || true
               printf 'summary-path=%s\n' "$SUMMARY_OUT" >> "$GITHUB_OUTPUT" || true
+              if [[ -n "$PACKET_OUT" ]]; then
+                printf 'packet-path=%s\n' "$PACKET_OUT" >> "$GITHUB_OUTPUT" || true
+              fi
             fi
           fi
         }
@@ -196,6 +213,10 @@ runs:
             exit 2
           fi
         done
+        if [[ -n "$PACKET_OUT" && ( "$PACKET_OUT" == -* || "$PACKET_OUT" == *$'\n'* || "$PACKET_OUT" == *$'\r'* ) ]]; then
+          echo "::error::packet-out must not start with '-' or contain newlines." >&2
+          exit 2
+        fi
         OUTPUTS_SAFE=1
 
         BASE_REF="$INPUT_BASE_REF"
@@ -394,11 +415,18 @@ runs:
           "$KINETI_BIN" pr-check
           --base-ref "$BASE_SHA"
           --head-ref "$HEAD_SHA"
+          --execution-profile ci
           --max-age-min "$MAX_AGE"
           --require-ci
           --audit-out "$AUDIT_OUT"
           --summary-out "$SUMMARY_OUT"
         )
+        if [[ -n "$PACKET_OUT" ]]; then
+          PR_CMD+=(--packet-out "$PACKET_OUT")
+        fi
+        if [[ -n "$INPUT_EXPLAINER" ]]; then
+          PR_CMD+=(--explainer "$INPUT_EXPLAINER")
+        fi
         if [[ "${#EVIDENCE_ARGS[@]}" -gt 0 ]]; then
           PR_CMD+=("${EVIDENCE_ARGS[@]}")
         fi

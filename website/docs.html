@@ -182,14 +182,23 @@ kineti test check --label unit</code></pre>
     </section>
 
     <section class="docs-section" id="pr-check">
-      <h2>4. Pull-request anti-tampering (<code>kineti pr-check</code>)</h2>
-      <p>Inspect a pull request diff against protected base-branch policy, validate required receipts, and emit signed compliance outputs:</p>
+      <h2>4. PR verification agent &amp; anti-tampering (<code>kineti review</code> &amp; <code>kineti pr-check</code>)</h2>
+      <p>Run <code>kineti review</code> as the single front door to lock base-branch policy, execute missing or non-reusable checks under scrubbed credentials, scan PR diffs for tampering, emit a sanitized <code>kineti-investigation-packet-v1</code>, and explain what blocks a safe merge (fixed rules always decide pass or fail):</p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>kineti pr-check command</span>
+          <span>kineti review / pr-check commands</span>
           <button class="copy-btn" type="button" data-copy-target="doc-prcheck">Copy</button>
         </div>
-        <pre id="doc-prcheck"><code>kineti pr-check \
+        <pre id="doc-prcheck"><code># Unified PR verification front door (runs checks + PR guard + blocker summary)
+kineti review \
+  --base-ref main \
+  --head-ref HEAD \
+  --audit-out .kineti/pr-audit.json \
+  --summary-out .kineti/pr-summary.md \
+  --packet-out .kineti/pr-investigation.json
+
+# Or evaluate pre-recorded receipts explicitly
+kineti pr-check \
   --base-ref main \
   --head-ref HEAD \
   --require-ci \
@@ -199,6 +208,7 @@ kineti test check --label unit</code></pre>
       </div>
       <ul>
         <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> (for example, after CODEOWNER review).</li>
+        <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist and Unix resource limits.</li>
         <li><strong>Polyglot test-tampering diff scanner:</strong> Scans shell-free <code>git diff --unified=0 --no-color &lt;base&gt;...&lt;head&gt;</code> (hardened against <code>diff.noprefix=true</code>, inline/multi-line block-comment smuggling, and spaced filenames) and returns structured <code>{file, line, rule, snippet}</code> findings (exit <code>1</code>) for:
           <ul>
             <li>Deletion or rename-removal of base-branch <code>required_tests</code>.</li>
@@ -207,7 +217,7 @@ kineti test check --label unit</code></pre>
             <li>Weakening flags added to CI workflows or <code>package.json</code> test scripts (<code>--passWithNoTests</code>, <code>-k ""</code>, <code>--ignore</code>, or no-op test scripts).</li>
           </ul>
         </li>
-        <li><strong>CI &amp; evidence linkage:</strong> <code>--require-evidence &lt;label&gt;</code> validates receipts strictly against the base-branch policy; <code>--require-ci</code> ensures spend/stage consistency before marking an audit bundle <code>passed</code>.</li>
+        <li><strong>Sanitized untrusted packet &amp; advisory explanation:</strong> <code>--packet-out</code> writes a secret-redacted <code>kineti-investigation-packet-v1</code> tagged <code>"trust": "untrusted_pr_input"</code>. Optional <code>--explainer &lt;cmd&gt;</code> runs strictly after the signed audit verdict and cannot alter pass/fail.</li>
       </ul>
     </section>
 
@@ -258,11 +268,11 @@ jobs:
           </thead>
           <tbody>
             <tr><td><code>0</code></td><td>All commands</td><td>Check or operation succeeded</td></tr>
-            <tr><td><code>1</code></td><td><code>pr-check</code>, <code>ci</code>, <code>verify</code>, <code>test run</code>, incomplete <code>undo</code></td><td>Policy, PR tamper, or check/command failure</td></tr>
+            <tr><td><code>1</code></td><td><code>review</code>, <code>pr-check</code>, <code>ci</code>, <code>verify</code>, <code>test run</code>, incomplete <code>undo</code></td><td>Policy, PR tamper, or check/command failure</td></tr>
             <tr><td><code>2</code></td><td>All commands</td><td>Invalid options/arguments, disallowed path, or missing explicit confirmation</td></tr>
             <tr><td><code>3</code></td><td><code>spend</code>, <code>undo</code>, <code>store</code>, <code>receipt</code></td><td>Spending stop, symlink (<code>O_NOFOLLOW</code>) refusal, or damaged/uncertain state or cleanup</td></tr>
             <tr><td><code>4</code></td><td><code>test check</code></td><td>Stale, expired, or changed workspace inputs</td></tr>
-            <tr><td><code>5</code></td><td><code>test check</code></td><td>Missing required evidence</td></tr>
+            <tr><td><code>5</code></td><td><code>test check</code>, <code>mcp</code></td><td>Missing required evidence or missing PR investigation packet</td></tr>
             <tr><td><code>6</code></td><td><code>test check</code></td><td>Legacy/unsupported evidence cannot authorize exact-input CI gate</td></tr>
             <tr><td><code>7</code></td><td><code>test check</code></td><td>Invalid, altered, or untrusted signature or mismatched command <code>argv</code></td></tr>
             <tr><td><code>9</code></td><td><code>verify</code></td><td>Missing verify declaration or absent/stale command trust</td></tr>
@@ -273,7 +283,7 @@ jobs:
 
     <section class="docs-section" id="audit">
       <h2>7. Signed compliance bundle (<code>kineti-pr-audit-v1</code>)</h2>
-      <p><code>kineti pr-check --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md</code> emits a canonical Ed25519-signed JSON bundle alongside a GitHub Step Summary table:</p>
+      <p><code>kineti review --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md</code> emits a canonical Ed25519-signed JSON bundle alongside a GitHub Step Summary table (reporting <code>Configured checks passed</code> when policy passes):</p>
       <div class="code-wrap">
         <div class="code-head">
           <span>kineti-pr-audit-v1 JSON schema</span>
@@ -289,6 +299,7 @@ jobs:
   "head_sha": "9a1f0b2c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a",
   "diff_base_sha": "3ce824cb747c3fbbb0cd78d07a577b5c7374061d",
   "base_policy_sha256": "e3b0c44298fc1c149afbf4c8996fb924...",
+  "execution_profile": "ci",
   "policy_tamper_detected": false,
   "policy_change_allowed": false,
   "policy_tamper_files": [],
@@ -311,6 +322,7 @@ jobs:
       "skipped": null,
       "count_observed": false,
       "command": ["pytest", "-q", "tests/"],
+      "execution_profile": "ci",
       "signature": "base64-receipt-signature",
       "at": "2026-11-23T15:29:59Z"
     }
@@ -332,7 +344,7 @@ jobs:
       <ul>
         <li><strong>Reported spending (<code>kineti spend check</code>):</strong> Uses integer monetary units, total/stage ceilings, and a 95% stop. Corruption, unresolved reservations, and unknown historical costs fail closed (exit <code>3</code>). Reported spending is operator-recorded accounting, not provider-bill verification.</li>
         <li><strong>Registered undo (<code>kineti undo push</code> / <code>rollback</code>):</strong> Strictly CLI-only (removed from MCP to prevent stored command injection). Runs newest-first with durable intent/completion records and blocks uncertain replay after interruption until explicit inspection.</li>
-        <li><strong>Local MCP (<code>kineti mcp</code>):</strong> Speaks stdin/stdout JSON-RPC with no HTTP listener and exposes 6 tools. <code>kineti_evidence_record</code> strictly enforces exact allowlisted label and <code>argv</code> entries from <code>.kineti/gate.json</code>. Local MCP has previously been tested only on macOS arm64 with specific Codex versions; <strong>Cursor and Antigravity remain unverified</strong>.</li>
+        <li><strong>Local MCP (<code>kineti mcp</code>):</strong> Speaks stdin/stdout JSON-RPC with no HTTP listener and exposes 7 tools (including read-only <code>kineti_pr_investigate</code>). <code>kineti_evidence_record</code> strictly enforces exact allowlisted label and <code>argv</code> entries from <code>.kineti/gate.json</code>. Local MCP has previously been tested only on macOS arm64 with specific Codex versions; <strong>Cursor and Antigravity remain unverified</strong>.</li>
       </ul>
     </section>
 
