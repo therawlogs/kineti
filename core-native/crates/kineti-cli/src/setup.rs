@@ -9,6 +9,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -156,6 +157,8 @@ pub struct SetupOpts<'a> {
     pub label: Option<&'a str>,
     /// Optional explicit check command JSON argv array (never executed during `setup`).
     pub command_json: Option<&'a str>,
+    /// Optional explicit check command raw argv passed after `--` (never executed during `setup`).
+    pub command_argv: Option<Vec<String>>,
     /// Optional explicit parser mode (`auto`, `cargo`, `bun`, `junit`, `exit-code`).
     pub parser: Option<&'a str>,
     /// Optional explicit required test paths (validated syntactically only; never executed).
@@ -284,6 +287,7 @@ struct ExplicitCheck {
 fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
     let any_set = opts.label.is_some()
         || opts.command_json.is_some()
+        || opts.command_argv.is_some()
         || opts.parser.is_some()
         || !opts.required_tests.is_empty();
     if !any_set {
@@ -292,43 +296,61 @@ fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
     if opts.uninstall {
         return store::fail(2, "cannot combine explicit check options with --uninstall");
     }
+    if opts.command_json.is_some() && opts.command_argv.is_some() {
+        return store::fail(2, "provide --command or -- <argv...>, not both");
+    }
     let label = opts
         .label
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .ok_or_else(|| {
             Error(
                 2,
-                "explicit check configuration requires --label, --command, and --required-test"
+                "explicit check configuration requires --label, a command (--command or -- <argv...>), and --required-test"
                     .into(),
             )
         })?
         .to_owned();
-    let raw_cmd = opts.command_json.ok_or_else(|| {
-        Error(
-            2,
-            "explicit check configuration requires --command <json-argv>".into(),
-        )
-    })?;
-    let parsed_cmd: Value = serde_json::from_str(raw_cmd)
-        .map_err(|_| Error(2, "--command must be a JSON string array".into()))?;
-    let arr = parsed_cmd
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| Error(2, "--command must be a nonempty JSON string array".into()))?;
-    let mut argv = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let s = item
-            .as_str()
-            .filter(|s| !s.contains('\0') && (idx > 0 || !s.is_empty()))
-            .ok_or_else(|| {
-                Error(
-                    2,
-                    "--command elements must be strings without NUL bytes and nonempty executable"
-                        .into(),
-                )
-            })?;
-        argv.push(s.to_owned());
-    }
+    let argv: Vec<String> = if let Some(ref raw_argv) = opts.command_argv {
+        if raw_argv.is_empty()
+            || raw_argv[0].is_empty()
+            || raw_argv.iter().any(|s| s.contains('\0'))
+        {
+            return store::fail(
+                2,
+                "command after -- must be a nonempty argv without NUL bytes and nonempty executable",
+            );
+        }
+        raw_argv.clone()
+    } else {
+        let raw_cmd = opts.command_json.ok_or_else(|| {
+            Error(
+                2,
+                "explicit check configuration requires --command <json-argv> or -- <argv...>"
+                    .into(),
+            )
+        })?;
+        let parsed_cmd: Value = serde_json::from_str(raw_cmd)
+            .map_err(|_| Error(2, "--command must be a JSON string array".into()))?;
+        let arr = parsed_cmd
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| Error(2, "--command must be a nonempty JSON string array".into()))?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let s = item
+                .as_str()
+                .filter(|s| !s.contains('\0') && (idx > 0 || !s.is_empty()))
+                .ok_or_else(|| {
+                    Error(
+                        2,
+                        "--command elements must be strings without NUL bytes and nonempty executable"
+                            .into(),
+                    )
+                })?;
+            parsed.push(s.to_owned());
+        }
+        parsed
+    };
     if opts.required_tests.is_empty() {
         return store::fail(
             2,
@@ -764,9 +786,9 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
         "policy_guessed": false,
         "tests_executed": false,
         "next_validation_steps": [
-            "Review and commit .kineti/gate.json and .github/workflows/kineti-pr-gate.yml on your protected base branch.",
-            "Validate your test command explicitly: kineti test run --label <label> --required-test <path> -- <argv...>",
-            "Run PR verification explicitly: kineti review --base-ref <base-ref> --head-ref HEAD"
+            "1. Validate your configured check locally: kineti test run --label <label> --required-test <path> -- <argv...>",
+            "2. Open a setup PR and merge .kineti/gate.json, .gitignore, .github/workflows/kineti-pr-gate.yml, and .agents/skills/kineti-pr-review/SKILL.md into your protected base branch.",
+            "3. Run `kineti review` on subsequent PRs (Kineti loads policy strictly from the protected base branch and never issues a base-locked pass before merge)."
         ],
         "host_verification": {
             "github_actions_linux": "verified",
@@ -854,4 +876,346 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
     let mut result = preview;
     result["applied"] = json!(true);
     Ok(result)
+}
+
+fn prompt_line<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    prompt: &str,
+) -> Result<String> {
+    write!(output, "{prompt}")?;
+    output.flush()?;
+    let mut line = String::new();
+    let n = input.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    Ok(line.trim().to_owned())
+}
+
+/// Interactive 1-step terminal setup wizard.
+/// Shows read-only stack suggestions as numbered options, previews exact file changes
+/// and backups, executes zero tests, and writes nothing unless explicitly confirmed.
+pub fn run_interactive_with_io<R: BufRead, W: Write>(
+    root: &Path,
+    opts: SetupOpts<'_>,
+    input: &mut R,
+    output: &mut W,
+) -> Result<Value> {
+    writeln!(
+        output,
+        "Kineti Setup (preview first; no tests are executed)\n"
+    )?;
+
+    let mut goal_owned: Option<String> = opts.goal.map(str::to_owned);
+    if goal_owned.is_none() && !root.join(".kineti/state.json").exists() {
+        let entered = prompt_line(
+            input,
+            output,
+            "Project goal (locked once set, cannot be empty): ",
+        )?;
+        if entered.is_empty() {
+            return store::fail(2, "setup aborted: new project requires an explicit goal");
+        }
+        goal_owned = Some(entered);
+    }
+
+    let mut label_owned: Option<String> = opts.label.map(str::to_owned);
+    let mut parser_owned: Option<String> = opts.parser.map(str::to_owned);
+    let mut argv_owned: Option<Vec<String>> = opts.command_argv.clone();
+    let mut tests_owned: Vec<String> = opts.required_tests.clone();
+
+    let has_explicit_check = label_owned.is_some()
+        || opts.command_json.is_some()
+        || argv_owned.is_some()
+        || parser_owned.is_some()
+        || !tests_owned.is_empty();
+
+    if !has_explicit_check && !root.join(".kineti/gate.json").exists() {
+        let suggestions = detect_stack_suggestions(root);
+        writeln!(
+            output,
+            "\nConfigure an initial base-branch check in .kineti/gate.json (advisory only; nothing is guessed automatically):"
+        )?;
+        for (idx, s) in suggestions.iter().enumerate() {
+            let stack = s["stack"].as_str().unwrap_or("unknown");
+            let marker = s["marker"].as_str().unwrap_or("");
+            let cmd = s["suggested_command"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let parser = s["suggested_parser"].as_str().unwrap_or("auto");
+            writeln!(
+                output,
+                "  {}. Use detected {stack} ({marker}): `{cmd}` (parser: {parser})",
+                idx + 1
+            )?;
+        }
+        let custom_idx = suggestions.len() + 1;
+        let skip_idx = suggestions.len() + 2;
+        writeln!(output, "  {custom_idx}. Enter a custom test command")?;
+        writeln!(
+            output,
+            "  {skip_idx}. Leave fail-closed empty starter (edit .kineti/gate.json later)"
+        )?;
+        let choice = prompt_line(
+            input,
+            output,
+            &format!("Choose [1-{skip_idx}] (default {skip_idx}): "),
+        )?;
+        let selected: usize = if choice.is_empty() {
+            skip_idx
+        } else {
+            choice
+                .parse()
+                .map_err(|_| Error(2, "invalid numbered selection".into()))?
+        };
+        if selected == 0 || selected > skip_idx {
+            return store::fail(2, "selection out of range");
+        }
+        if selected <= suggestions.len() {
+            let s = &suggestions[selected - 1];
+            let req = prompt_line(
+                input,
+                output,
+                "Required test path(s) (comma-separated, e.g. tests/): ",
+            )?;
+            let paths: Vec<String> = req
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if paths.is_empty() {
+                return store::fail(
+                    2,
+                    "at least one required test path is needed to configure a check",
+                );
+            }
+            label_owned = Some(s["suggested_label"].as_str().unwrap_or("unit").to_owned());
+            parser_owned = Some(s["suggested_parser"].as_str().unwrap_or("auto").to_owned());
+            argv_owned = Some(
+                s["suggested_command"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            );
+            tests_owned = paths;
+        } else if selected == custom_idx {
+            let lbl = prompt_line(input, output, "Check label (default unit): ")?;
+            let cmd_line = prompt_line(input, output, "Command (e.g. pytest -q tests/): ")?;
+            let argv = shell_words::split(&cmd_line)
+                .map_err(|e| Error(2, format!("invalid command syntax: {e}")))?;
+            if argv.is_empty() {
+                return store::fail(2, "custom command cannot be empty");
+            }
+            let pr = prompt_line(
+                input,
+                output,
+                "Parser (auto|cargo|bun|junit|exit-code, default exit-code): ",
+            )?;
+            let req = prompt_line(
+                input,
+                output,
+                "Required test path(s) (comma-separated, e.g. tests/): ",
+            )?;
+            let paths: Vec<String> = req
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if paths.is_empty() {
+                return store::fail(2, "at least one required test path is needed");
+            }
+            label_owned = Some(if lbl.is_empty() {
+                "unit".to_owned()
+            } else {
+                lbl
+            });
+            parser_owned = Some(if pr.is_empty() {
+                "exit-code".to_owned()
+            } else {
+                pr
+            });
+            argv_owned = Some(argv);
+            tests_owned = paths;
+        }
+    }
+
+    let preview = run(
+        root,
+        SetupOpts {
+            goal: goal_owned.as_deref(),
+            codex_home: opts.codex_home,
+            github_workflow: opts.github_workflow,
+            skill: opts.skill,
+            label: label_owned.as_deref(),
+            command_json: opts.command_json,
+            command_argv: argv_owned.clone(),
+            parser: parser_owned.as_deref(),
+            required_tests: tests_owned.clone(),
+            apply: false,
+            uninstall: false,
+        },
+    )?;
+
+    let changes = preview["changes"].as_array().map_or(&[][..], Vec::as_slice);
+    writeln!(output, "\nPreview ({} file change(s)):", changes.len())?;
+    for c in changes {
+        let dest = c["destination"].as_str().unwrap_or("");
+        let action = if c["before"].is_null() {
+            "CREATE"
+        } else if c["after"].is_null() {
+            "REMOVE"
+        } else {
+            "UPDATE"
+        };
+        let backup = c["backup"].as_str().unwrap_or("");
+        writeln!(output, "  [{action}] {dest} (backup: {backup})")?;
+    }
+    writeln!(
+        output,
+        "\nHonest host status: Linux GitHub Actions = verified; pinned macOS Codex = historical; Cursor / Antigravity / portable skill hosts = unverified config only. MCP availability does not guarantee an agent will call it."
+    )?;
+
+    if changes.is_empty() {
+        writeln!(output, "\nAlready up to date; nothing to apply.")?;
+        return Ok(preview);
+    }
+
+    let confirm = prompt_line(input, output, "\nApply these changes? [y/N]: ")?;
+    if !matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
+        writeln!(output, "Aborted. No files were written.")?;
+        return Ok(preview);
+    }
+
+    let applied = run(
+        root,
+        SetupOpts {
+            goal: goal_owned.as_deref(),
+            codex_home: opts.codex_home,
+            github_workflow: opts.github_workflow,
+            skill: opts.skill,
+            label: label_owned.as_deref(),
+            command_json: opts.command_json,
+            command_argv: argv_owned,
+            parser: parser_owned.as_deref(),
+            required_tests: tests_owned,
+            apply: true,
+            uninstall: false,
+        },
+    )?;
+    writeln!(output, "\nSetup applied. Next steps:")?;
+    if let Some(steps) = applied["next_validation_steps"].as_array() {
+        for step in steps {
+            if let Some(s) = step.as_str() {
+                writeln!(output, "  {s}")?;
+            }
+        }
+    }
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_dir() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.kineti/native-gate-tests")
+            .join(store::nonce().unwrap());
+        fs::create_dir_all(&p).unwrap();
+        p.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn interactive_setup_declining_confirmation_writes_zero_files() {
+        let dir = temp_dir();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        // Goal -> choose skip (3) -> decline (n)
+        let mut input = Cursor::new(b"Ship verified PRs\n3\nn\n".to_vec());
+        let mut out = Vec::new();
+        let res = run_interactive_with_io(
+            &dir,
+            SetupOpts {
+                github_workflow: true,
+                skill: true,
+                ..Default::default()
+            },
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(res["applied"], false);
+        assert!(!dir.join(".kineti").exists());
+        assert!(!dir.join(".github").exists());
+        assert!(!dir.join(".agents").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_setup_empty_goal_aborts_without_writes() {
+        let dir = temp_dir();
+        let mut input = Cursor::new(b"\n".to_vec());
+        let mut out = Vec::new();
+        let err = run_interactive_with_io(
+            &dir,
+            SetupOpts {
+                github_workflow: true,
+                skill: true,
+                ..Default::default()
+            },
+            &mut input,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(!dir.join(".kineti").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_setup_accepting_detected_suggestion_writes_explicit_gate_and_files() {
+        let dir = temp_dir();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        // Goal -> choose 1 (Rust detected) -> required test path `tests/` -> confirm `y`
+        let mut input = Cursor::new(b"Ship verified PRs\n1\ntests/\ny\n".to_vec());
+        let mut out = Vec::new();
+        let res = run_interactive_with_io(
+            &dir,
+            SetupOpts {
+                github_workflow: true,
+                skill: true,
+                ..Default::default()
+            },
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(res["applied"], true);
+        let gate: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".kineti/gate.json")).unwrap())
+                .unwrap();
+        assert_eq!(gate["required_checks"], json!(["unit"]));
+        assert_eq!(
+            gate["commands"]["unit"],
+            json!(["cargo", "test", "--locked"])
+        );
+        assert_eq!(gate["required_tests"]["unit"], json!(["tests/"]));
+        assert!(dir.join(".github/workflows/kineti-pr-gate.yml").is_file());
+        assert!(dir
+            .join(".agents/skills/kineti-pr-review/SKILL.md")
+            .is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

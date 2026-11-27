@@ -7,8 +7,14 @@ use kineti_cli::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
+
+enum CliOutput {
+    Json(Value),
+    AlreadyPrinted(i32),
+}
 
 struct Args {
     values: BTreeMap<String, Vec<String>>,
@@ -99,8 +105,8 @@ fn help() -> Value {
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
-        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --command <json-argv> --required-test <path> [--parser auto|cargo|bun|junit|exit-code]] [--apply] [--uninstall]",
-        "review" => "kineti review (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>]",
@@ -115,28 +121,30 @@ fn subcommand_help(cmd: &str) -> Option<Value> {
     };
     Some(json!({"version":env!("CARGO_PKG_VERSION"),"command":cmd,"usage":usage}))
 }
-fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
+fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Ok(help());
+        return Ok(CliOutput::Json(help()));
     };
     if ["--help", "-h", "help"].contains(&cmd) {
-        return Ok(help());
+        return Ok(CliOutput::Json(help()));
     }
     if ["--version", "-v", "version"].contains(&cmd) {
-        return Ok(json!({"version":env!("CARGO_PKG_VERSION")}));
+        return Ok(CliOutput::Json(
+            json!({"version":env!("CARGO_PKG_VERSION")}),
+        ));
     }
     let rest = &args[1..];
     let sep = rest.iter().position(|s| s == "--").unwrap_or(rest.len());
     if rest[..sep].iter().any(|s| s == "--help" || s == "-h") {
         if let Some(doc) = subcommand_help(cmd) {
-            return Ok(doc);
+            return Ok(CliOutput::Json(doc));
         }
     }
     match cmd {
         "self-test" => {
             let a = Args::parse(rest, &[], &[])?;
             a.clean()?;
-            self_test::run(root)
+            Ok(CliOutput::Json(self_test::run(root)?))
         }
         "mcp" => {
             let a = Args::parse(rest, &["--root"], &[])?;
@@ -146,7 +154,7 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 .map(std::path::PathBuf::from)
                 .unwrap_or(root.into());
             mcp::serve(&r)?;
-            Ok(json!({"server":"stopped"}))
+            Ok(CliOutput::Json(json!({"server":"stopped"})))
         }
         "setup" => {
             let a = Args::parse(
@@ -167,7 +175,9 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                     "--no-skill",
                 ],
             )?;
-            a.clean()?;
+            if !a.position.is_empty() {
+                return store::fail(2, "unexpected positional arguments");
+            }
             if a.yes("--no-codex") && a.one("--codex-home")?.is_some() {
                 return store::fail(2, "provide --codex-home or --no-codex, not both");
             }
@@ -191,21 +201,32 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                         }
                     })
             };
-            setup::run(
-                root,
-                setup::SetupOpts {
-                    goal: a.one("--goal")?,
-                    codex_home: home.as_deref(),
-                    github_workflow: !a.yes("--no-github-workflow"),
-                    skill: !a.yes("--no-skill"),
-                    label: a.one("--label")?,
-                    command_json: a.one("--command")?,
-                    parser: a.one("--parser")?,
-                    required_tests: a.list("--required-test"),
-                    apply: a.yes("--apply"),
-                    uninstall: a.yes("--uninstall"),
-                },
-            )
+            let opts = setup::SetupOpts {
+                goal: a.one("--goal")?,
+                codex_home: home.as_deref(),
+                github_workflow: !a.yes("--no-github-workflow"),
+                skill: !a.yes("--no-skill"),
+                label: a.one("--label")?,
+                command_json: a.one("--command")?,
+                command_argv: a.separator.then(|| a.command.clone()),
+                parser: a.one("--parser")?,
+                required_tests: a.list("--required-test"),
+                apply: a.yes("--apply"),
+                uninstall: a.yes("--uninstall"),
+            };
+            let interactive = !force_json
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && !opts.apply
+                && !opts.uninstall;
+            if interactive {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                setup::run_interactive_with_io(root, opts, &mut stdin.lock(), &mut stdout.lock())?;
+                Ok(CliOutput::AlreadyPrinted(0))
+            } else {
+                Ok(CliOutput::Json(setup::run(root, opts)?))
+            }
         }
         "init" => {
             let a = Args::parse(
@@ -231,13 +252,13 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                         None
                     }
                 });
-            init::run(
+            Ok(CliOutput::Json(init::run(
                 root,
                 a.one("--goal")?,
                 home.as_deref(),
                 a.yes("--apply"),
                 a.yes("--uninstall"),
-            )
+            )?))
         }
         "ci" => {
             let a = Args::parse(
@@ -250,12 +271,12 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 .one("--evidence-commands")?
                 .map(|p| store::read(&root.join(p)))
                 .transpose()?;
-            gate::ci(
+            Ok(CliOutput::Json(gate::ci(
                 root,
                 a.list("--require-evidence"),
                 commands,
                 a.number("--max-age-min", 240)?,
-            )
+            )?))
         }
         "review" | "pr-check" => {
             let a = Args::parse(
@@ -278,13 +299,22 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 ],
                 &[
                     "--run",
+                    "--no-artifacts",
                     "--allow-policy-change",
                     "--allow-test-reduction",
                     "--require-ci",
                     "--allow-local-reuse",
                 ],
             )?;
-            a.clean()?;
+            if a.separator {
+                return store::fail(2, "unexpected command separator");
+            }
+            if cmd == "pr-check" && !a.position.is_empty() {
+                return store::fail(2, "unexpected positional arguments");
+            }
+            if a.position.len() > 1 {
+                return store::fail(2, "provide at most one positional PR number or URL");
+            }
             if a.one("--base-ref")?.is_some() && a.one("--base-sha")?.is_some() {
                 return store::fail(2, "provide --base-ref or --base-sha, not both");
             }
@@ -301,22 +331,46 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 .or(a.one("--head-sha")?)
                 .unwrap_or("HEAD")
                 .to_owned();
+            let pr_ref = if let Some(pos) = a.position.first() {
+                if a.one("--pr")?.is_some() || !base_ref.is_empty() {
+                    return store::fail(
+                        2,
+                        "provide a positional PR target, --pr, or --base-ref (not multiple)",
+                    );
+                }
+                Some(pos.clone())
+            } else {
+                a.one("--pr")?.map(str::to_owned)
+            };
             let mut trusted_keys = Vec::new();
             for kpath in a.list("--trusted-producer-key") {
                 trusted_keys.push(store::read_text_nofollow(&root.join(kpath))?);
             }
-            pr_guard::run(
+            let default_artifacts = cmd == "review" && !a.yes("--no-artifacts");
+            let audit_out = a
+                .one("--audit-out")?
+                .map(PathBuf::from)
+                .or_else(|| default_artifacts.then(|| PathBuf::from(".kineti/pr-audit.json")));
+            let summary_out = a
+                .one("--summary-out")?
+                .map(PathBuf::from)
+                .or_else(|| default_artifacts.then(|| PathBuf::from(".kineti/pr-summary.md")));
+            let packet_out = a.one("--packet-out")?.map(PathBuf::from).or_else(|| {
+                default_artifacts.then(|| PathBuf::from(".kineti/pr-investigation.json"))
+            });
+            let auto_base_ref = cmd == "review" && base_ref.is_empty() && pr_ref.is_none();
+            let outcome = pr_guard::run_detailed(
                 root,
                 pr_guard::PrCheckOpts {
                     base_ref,
                     head_ref,
-                    pr_ref: a.one("--pr")?.map(str::to_owned),
+                    pr_ref,
                     allow_policy_change: a.yes("--allow-policy-change"),
                     allow_test_reduction: a.yes("--allow-test-reduction"),
                     max_deleted_tests: a.opt_number("--max-deleted-tests")?,
-                    audit_out: a.one("--audit-out")?.map(PathBuf::from),
-                    summary_out: a.one("--summary-out")?.map(PathBuf::from),
-                    packet_out: a.one("--packet-out")?.map(PathBuf::from),
+                    audit_out: audit_out.clone(),
+                    summary_out: summary_out.clone(),
+                    packet_out: packet_out.clone(),
                     require_evidence: a.list("--require-evidence"),
                     require_ci: a.yes("--require-ci"),
                     max_age: a.number("--max-age-min", 0)?,
@@ -325,9 +379,37 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                     trusted_producer_keys: trusted_keys,
                     explainer_cmd: a.one("--explainer")?.map(str::to_owned),
                     execution_profile: a.one("--execution-profile")?.map(str::to_owned),
+                    auto_base_ref,
                 },
-            )
+            )?;
+            if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
+                print!("{}", outcome.summary_md);
+                if let Some(p) = &audit_out {
+                    println!("Audit bundle : {}", p.display());
+                }
+                if let Some(p) = &summary_out {
+                    println!("Summary      : {}", p.display());
+                }
+                if let Some(p) = &packet_out {
+                    println!("Packet       : {}", p.display());
+                }
+                Ok(CliOutput::AlreadyPrinted(i32::from(outcome.blocked)))
+            } else if outcome.blocked {
+                store::fail(
+                    1,
+                    outcome
+                        .error_message
+                        .unwrap_or_else(|| "PR check blocked".to_owned()),
+                )
+            } else {
+                Ok(CliOutput::Json(outcome.audit))
+            }
         }
+        _ => Ok(CliOutput::Json(dispatch_json(root, cmd, rest)?)),
+    }
+}
+fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
+    match cmd {
         "verify" => {
             let a = Args::parse(rest, &[], &["--trust", "--status"])?;
             a.clean()?;
@@ -596,25 +678,41 @@ fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // Only gate-level --json is consumed; command arguments after -- are untouched.
     let stop = args.iter().position(|s| s == "--").unwrap_or(args.len());
+    let mut force_json = false;
     let mut n = 0;
     args.retain(|s| {
-        let keep = n >= stop || s != "--json";
+        let is_json = n < stop && s == "--json";
+        if is_json {
+            force_json = true;
+        }
         n += 1;
-        keep
+        !is_json
     });
-    let result = dispatch(&std::env::current_dir().unwrap(), &args);
+    let result = dispatch(&std::env::current_dir().unwrap(), &args, force_json);
     match result {
-        Ok(v) => {
+        Ok(CliOutput::AlreadyPrinted(code)) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Ok(CliOutput::Json(v)) => {
             if args.first().is_some_and(|s| s == "mcp") {
                 return;
             }
             println!("{}", json!({"schema":"kineti-cli-v1","ok":true,"result":v}));
         }
         Err(e) => {
-            println!(
-                "{}",
-                json!({"schema":"kineti-cli-v1","ok":false,"code":e.0,"error":e.1})
-            );
+            let tty_human = !force_json
+                && std::io::stdout().is_terminal()
+                && matches!(args.first().map(String::as_str), Some("review" | "setup"));
+            if tty_human {
+                eprintln!("Error (exit {}): {}", e.0, e.1);
+            } else {
+                println!(
+                    "{}",
+                    json!({"schema":"kineti-cli-v1","ok":false,"code":e.0,"error":e.1})
+                );
+            }
             std::process::exit(e.0);
         }
     }

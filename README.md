@@ -83,24 +83,27 @@ npm install -g kineti@1.0.1
 
 ## Quickstart
 
-### 1. Set up a repository (`kineti setup` or `kineti init`)
+### 1. Set up a repository once (`kineti setup`)
 
-Preview setup first (Kineti requires an explicit goal, never overwrites an existing locked goal, and never silently guesses required test paths):
+In an interactive terminal, run `kineti setup` for a guided preview-first flow (explicit goal, numbered stack suggestions, exact diff preview, and `[y/N]` confirmation; runs zero tests and never guesses required policy). In scripts/CI, pass `--apply` and raw command arguments after `--` (no JSON escaping):
 
 ```sh
-# Read-only preview (shows exact diffs + advisory stack suggestions; runs zero tests)
-kineti setup --goal "Ship verified pull requests"
+# Interactive 1-step setup in a terminal (preview + explicit confirmation)
+kineti setup
 
-# Apply with an explicit base-branch check, or edit .kineti/gate.json afterward
+# Or non-interactive (script/CI): preview first, then apply with raw argv
+kineti setup --goal "Ship verified pull requests"
 kineti setup --goal "Ship verified pull requests" \
   --label unit \
-  --command '["pytest","-q","tests/"]' \
-  --parser exit-code \
   --required-test tests/test_auth.py \
-  --apply
+  --parser exit-code \
+  --apply -- pytest -q tests/
 ```
 
-Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs) out of Git commits. Commit `.kineti/gate.json` and `.github/workflows/kineti-pr-gate.yml` on your protected base branch:
+**First-run bootstrap sequence:**
+1. Validate your test command locally with `kineti test run --label unit --required-test tests/test_auth.py --parser exit-code -- pytest -q tests/`.
+2. Open a setup PR and merge `.kineti/gate.json`, `.gitignore`, `.github/workflows/kineti-pr-gate.yml`, and `.agents/skills/kineti-pr-review/SKILL.md` into your protected base branch (`main`). Keep `.kineti/` runtime state out of Git commits.
+3. Run `kineti review` on subsequent PRs (Kineti loads `.kineti/gate.json` strictly from the protected base commit and never issues a base-locked pass from an unmerged branch).
 
 ```json
 {
@@ -119,21 +122,16 @@ Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs)
 }
 ```
 
-Then validate your test command explicitly as a separate step (`kineti test run` or `kineti review`).
+### 2. Verify any PR in one command (`kineti review`)
 
-### 2. Verify a PR in one command (`kineti review`)
-
-Give Kineti a base ref (or PR number/URL with `--pr`); it locks `.kineti/gate.json` to the protected base branch, runs any missing or non-reusable checks under scrubbed credentials, gathers evidence, and explains what is blocking a safe merge. Fixed rules decide pass or fail; an optional `--explainer` or MCP agent (`kineti_pr_investigate`) investigates and explains without altering the signed verdict.
+On a clean checkout matching the PR's head commit, run `kineti review` (auto-detects your default base branch, locks `.kineti/gate.json` from the resolved `base_sha`, runs checks with scrubbed credentials, writes `.kineti/pr-audit.json`, `.kineti/pr-summary.md`, and `.kineti/pr-investigation.json`, and prints a readable blocker report in terminals or `kineti-cli-v1` JSON when piped/`--json`). Fixed rules decide pass or fail; an optional `--explainer` or MCP agent (`kineti_pr_investigate`) investigates and explains without altering the signed verdict.
 
 ```sh
-# Unified PR verification agent front door (local or CI)
-kineti review --base-ref origin/main --head-ref HEAD \
-  --audit-out .kineti/pr-audit.json \
-  --summary-out .kineti/pr-summary.md \
-  --packet-out .kineti/pr-investigation.json
+# 1-step PR verification on the current PR branch (auto-detects base branch)
+kineti review
 
-# Or resolve a GitHub PR directly via gh
-kineti review --pr 123 --summary-out .kineti/pr-summary.md
+# Or target a GitHub PR number/URL (requires clean checkout matching PR head commit)
+kineti review 123
 ```
 
 ### 3. Underlying Verification Primitives & Additional Commands

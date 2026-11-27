@@ -57,6 +57,21 @@ pub struct PrCheckOpts {
     pub explainer_cmd: Option<String>,
     /// Optional execution profile override ("ci", "sandbox", or "local").
     pub execution_profile: Option<String>,
+    /// Auto-detect default base branch when both `base_ref` and `pr_ref` are empty.
+    pub auto_base_ref: bool,
+}
+
+/// Detailed result from evaluating a pull request, including rendered Markdown summary.
+#[derive(Debug, Clone)]
+pub struct PrRunOutcome {
+    /// Signed `kineti-pr-audit-v1` JSON object.
+    pub audit: Value,
+    /// Rendered Markdown summary (`Configured checks passed` or `BLOCKED` + merge blockers).
+    pub summary_md: String,
+    /// Whether fixed policy/tamper/evidence rules blocked the PR.
+    pub blocked: bool,
+    /// Concise error message when `blocked` is true.
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -358,9 +373,33 @@ pub fn verify_audit(audit: &Value, trusted_pem: &str) -> bool {
 /// polyglot AI test tampering, optionally verify required evidence receipts against
 /// base-branch commands, and emit a signed `kineti-pr-audit-v1` bundle and Markdown summary.
 pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
+    let outcome = run_detailed(root, opts)?;
+    if outcome.blocked {
+        return store::fail(
+            1,
+            outcome
+                .error_message
+                .unwrap_or_else(|| "PR check blocked".to_owned()),
+        );
+    }
+    Ok(outcome.audit)
+}
+
+/// Evaluate a pull request and return the signed audit, rendered Markdown summary,
+/// and deterministic pass/blocked verdict so callers (such as TTY CLI rendering) can
+/// display blocker explanations cleanly while preserving exit code 1 on blocked runs.
+pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let (effective_base_ref, effective_head_ref) = if opts.base_ref.is_empty() {
         if let Some(ref pr) = opts.pr_ref {
             resolve_pr_refs(root, pr)?
+        } else if opts.auto_base_ref {
+            let detected = detect_default_base_ref(root)?;
+            let head = if opts.head_ref.is_empty() {
+                "HEAD".to_owned()
+            } else {
+                opts.head_ref.clone()
+            };
+            (detected, head)
         } else {
             return store::fail(2, "provide --base-ref or --pr");
         }
@@ -411,6 +450,9 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         git_merge_base(root, &base_sha, &head_sha).unwrap_or_else(|| base_sha.clone());
 
     let (base_policy_value, base_policy_sha256, policy) = load_base_policy(root, &base_sha)?;
+    if opts.run_checks {
+        verify_clean_head_checkout(root, &head_sha)?;
+    }
     let changed_files = git_diff_name_status(root, &diff_base_sha, &head_sha)?;
 
     let mut protected_touched = BTreeSet::new();
@@ -721,23 +763,27 @@ pub fn run(root: &Path, opts: PrCheckOpts) -> Result<Value> {
         .as_deref()
         .and_then(|cmd| run_explainer(root, cmd, &packet, &sensitive_env));
 
+    let summary_md = render_summary_with_explanation(&audit, advisory_explanation.as_deref());
     if let Some(ref out_path) = resolved_summary_out {
-        let summary_md = render_summary_with_explanation(&audit, advisory_explanation.as_deref());
         store::atomic(out_path, summary_md.as_bytes())?;
     }
 
-    if blocked {
-        return store::fail(
-            1,
-            format!(
-                "PR check blocked: policy_tamper_detected={policy_tamper_detected}, tamper_findings={}, evidence_failures={}",
-                findings.len(),
-                evidence_failures.len()
-            ),
-        );
-    }
+    let error_message = if blocked {
+        Some(format!(
+            "PR check blocked: policy_tamper_detected={policy_tamper_detected}, tamper_findings={}, evidence_failures={}, base_sha={base_sha}, head_sha={head_sha}",
+            findings.len(),
+            evidence_failures.len()
+        ))
+    } else {
+        None
+    };
 
-    Ok(audit)
+    Ok(PrRunOutcome {
+        audit,
+        summary_md,
+        blocked,
+        error_message,
+    })
 }
 
 fn validate_git_ref(value: &str, name: &str) -> Result<()> {
@@ -861,6 +907,96 @@ fn git_merge_base(root: &Path, base_sha: &str, head_sha: &str) -> Option<String>
     is_hex_sha(&sha).then_some(sha)
 }
 
+fn detect_default_base_ref(root: &Path) -> Result<String> {
+    if let Ok(out) = run_git(
+        root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    ) {
+        if out.status.success() {
+            let candidate = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !candidate.is_empty()
+                && validate_git_ref(&candidate, "base_ref").is_ok()
+                && git_rev_parse_commit(root, &candidate, "base_ref").is_ok()
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    for candidate in ["origin/main", "main", "origin/master", "master"] {
+        if git_rev_parse_commit(root, candidate, "base_ref").is_ok() {
+            return Ok(candidate.to_owned());
+        }
+    }
+    store::fail(
+        2,
+        "unable to auto-detect base branch; pass --base-ref <ref> or a PR number",
+    )
+}
+
+fn verify_clean_head_checkout(root: &Path, expected_head_sha: &str) -> Result<()> {
+    let actual_head = git_rev_parse_commit(root, "HEAD", "HEAD")?;
+    if actual_head != expected_head_sha {
+        return store::fail(
+            2,
+            format!(
+                "refusing to execute checks locally: checkout HEAD ({}) does not match target head commit ({}); check out the exact PR commit in a clean working tree first",
+                short_sha(&actual_head),
+                short_sha(expected_head_sha)
+            ),
+        );
+    }
+    let out = run_git(
+        root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+        ],
+    )?;
+    if !out.status.success() {
+        return store::fail(3, "git status failed while verifying clean checkout");
+    }
+    let mut dirty = Vec::new();
+    let mut iter = out.stdout.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = normalize_rel_path(&String::from_utf8_lossy(&entry[3..]));
+        // For renames/copies in porcelain v1 -z, consume the secondary path entry too.
+        if matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C') {
+            let _ = iter.next();
+        }
+        // Ignore Kineti runtime artifacts under `.kineti/` except tracked `.kineti/gate.json`.
+        if path != ".kineti/gate.json"
+            && (path == ".kineti" || path == ".kineti/" || path.starts_with(".kineti/"))
+        {
+            continue;
+        }
+        dirty.push(path);
+    }
+    if !dirty.is_empty() {
+        let preview = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        return store::fail(
+            2,
+            format!(
+                "refusing to execute checks locally: working tree has uncommitted or untracked changes ({preview}); commit or stash changes so checkout matches exact head commit {}",
+                short_sha(expected_head_sha)
+            ),
+        );
+    }
+    Ok(())
+}
+
 fn load_base_policy(root: &Path, base_sha: &str) -> Result<(Value, String, BasePolicy)> {
     let ls = run_git(root, &["ls-tree", base_sha, "--", ".kineti/gate.json"])?;
     if !ls.status.success() {
@@ -869,7 +1005,13 @@ fn load_base_policy(root: &Path, base_sha: &str) -> Result<(Value, String, BaseP
     let ls_text = String::from_utf8_lossy(&ls.stdout);
     let ls_line = ls_text.trim();
     if ls_line.is_empty() {
-        return store::fail(1, "base-branch .kineti/gate.json is missing");
+        return store::fail(
+            1,
+            format!(
+                "base-branch .kineti/gate.json is missing on base commit {}. First-run bootstrap: (1) run `kineti setup` and validate your check locally with `kineti test run ...`, (2) merge `.kineti/gate.json` and `.github/workflows/kineti-pr-gate.yml` into your protected base branch, (3) run `kineti review` on PRs. Kineti never issues a base-locked pass from an unmerged branch.",
+                short_sha(base_sha)
+            ),
+        );
     }
     if ls_line.starts_with("120000 ") {
         return store::fail(1, "base-branch .kineti/gate.json must not be a symlink");
@@ -1856,6 +1998,7 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         format!("{}/{} passed", ev_checks.len(), total_evidence)
     };
 
+    let base_ref = audit["base_ref"].as_str().unwrap_or("");
     let mut out = String::new();
     let _ = writeln!(out, "## Kineti PR Verification Gate — {badge}\n");
     if verdict == "passed" {
@@ -1867,6 +2010,9 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     let _ = writeln!(out, "| Check | Result |");
     let _ = writeln!(out, "| --- | --- |");
     let _ = writeln!(out, "| Verdict | **{badge}** |");
+    if !base_ref.is_empty() {
+        let _ = writeln!(out, "| Base Ref | `{}` |", md_cell(base_ref));
+    }
     let _ = writeln!(
         out,
         "| Base Commit | `{}` (`{}`) |",

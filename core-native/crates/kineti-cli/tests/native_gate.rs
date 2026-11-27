@@ -2472,7 +2472,14 @@ fn pr_review_agent_scrubs_credentials_enforces_five_part_reuse_redacts_secrets_a
         .unwrap(),
     )
     .unwrap();
-    git(&["add", ".kineti/gate.json", "tests/test_app.py"]);
+    let _ = fs::remove_file(p.0.join("test.txt"));
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    git(&[
+        "add",
+        ".gitignore",
+        ".kineti/gate.json",
+        "tests/test_app.py",
+    ]);
     git(&["commit", "-m", "base policy"]);
 
     git(&["checkout", "-b", "feature"]);
@@ -2653,15 +2660,27 @@ fn pr_flag_resolves_via_gh_and_fetches_missing_commits() {
         .unwrap(),
     )
     .unwrap();
+    let _ = fs::remove_file(origin.0.join("test.txt"));
+    fs::write(
+        origin.0.join(".gitignore"),
+        ".kineti/*\n!.kineti/gate.json\n",
+    )
+    .unwrap();
     git_in(
         &origin.0,
-        &["add", ".kineti/gate.json", "tests/test_app.py"],
+        &[
+            "add",
+            ".gitignore",
+            ".kineti/gate.json",
+            "tests/test_app.py",
+        ],
     );
     git_in(&origin.0, &["commit", "-m", "base"]);
     let base_sha = git_in(&origin.0, &["rev-parse", "HEAD"]);
 
     // Clone only `main` into `clone_proj`, then create `pr-branch` on `origin` so `head_sha` is initially missing locally.
     let clone_proj = Project::new();
+    let _ = fs::remove_file(clone_proj.0.join("test.txt"));
     git_in(&clone_proj.0, &["init", "-b", "main"]);
     git_in(
         &clone_proj.0,
@@ -2694,16 +2713,45 @@ fn pr_flag_resolves_via_gh_and_fetches_missing_commits() {
         bin_dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    // 1. Sitting on `main` (HEAD != head_sha): must fetch refs and refuse local check execution (exit 2).
+    let refused_mismatch = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .current_dir(&clone_proj.0)
+        .env("PATH", &path_env)
+        .args(["review", "42"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_mismatch.status.code(), Some(2));
+    assert!(value(&refused_mismatch)["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not match target head commit"));
+
+    // 2. Check out exact `head_sha` in a clean tree: positional `kineti review 42` succeeds.
+    git_in(&clone_proj.0, &["checkout", "--quiet", &head_sha]);
     let out = Command::new(env!("CARGO_BIN_EXE_kineti"))
         .current_dir(&clone_proj.0)
-        .env("PATH", path_env)
-        .args(["review", "--pr", "42"])
+        .env("PATH", &path_env)
+        .args(["review", "42"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", value(&out));
     assert_eq!(value(&out)["result"]["verdict"], "passed");
     assert_eq!(value(&out)["result"]["base_sha"], base_sha);
     assert_eq!(value(&out)["result"]["head_sha"], head_sha);
+
+    // 3. Uncommitted working-tree edit must refuse local check execution (exit 2).
+    fs::write(clone_proj.0.join("feature.txt"), "dirty local edit\n").unwrap();
+    let refused_dirty = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .current_dir(&clone_proj.0)
+        .env("PATH", &path_env)
+        .args(["review", "42"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_dirty.status.code(), Some(2));
+    assert!(value(&refused_dirty)["error"]
+        .as_str()
+        .unwrap()
+        .contains("uncommitted or untracked changes"));
 }
 
 #[test]
@@ -2918,4 +2966,165 @@ fn setup_fails_closed_on_missing_state_with_historical_records_and_symlink_desti
     std::os::unix::fs::symlink(&_out_guard.0, p2.0.join(".github")).unwrap();
     let sym_blocked = p2.run(&["setup", "--goal", "Safe goal", "--no-codex", "--apply"]);
     assert_eq!(sym_blocked.status.code(), Some(3));
+}
+
+#[test]
+fn one_step_review_defaults_bootstrap_guidance_blocked_json_and_setup_raw_argv() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    let p = Project(dir.canonicalize().unwrap());
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&p.0)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Kineti Test"]);
+    git(&["config", "user.email", "test@kineti.invalid"]);
+    fs::create_dir_all(p.0.join("tests")).unwrap();
+    fs::write(
+        p.0.join("tests/test_app.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    git(&["add", "tests/test_app.py"]);
+    git(&["commit", "-m", "initial commit without gate policy"]);
+
+    // 1. Setup on a feature branch using raw `-- <argv...>` (no JSON escaping).
+    git(&["checkout", "-b", "setup-pr"]);
+    let raw_setup = p.run(&[
+        "setup",
+        "--goal",
+        "One-step verified PRs",
+        "--label",
+        "unit",
+        "--required-test",
+        "tests/test_app.py",
+        "--parser",
+        "exit-code",
+        "--no-codex",
+        "--apply",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo ok",
+    ]);
+    assert!(raw_setup.status.success(), "{}", value(&raw_setup));
+    let gate_doc: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/gate.json")).unwrap()).unwrap();
+    assert_eq!(
+        gate_doc["commands"]["unit"],
+        json!(["/bin/sh", "-c", "echo ok"])
+    );
+
+    // Reject simultaneous `--command` and `-- <argv...>`.
+    let both_cmds = p.run(&[
+        "setup",
+        "--label",
+        "unit",
+        "--command",
+        "[\"true\"]",
+        "--required-test",
+        "tests/test_app.py",
+        "--no-codex",
+        "--",
+        "true",
+    ]);
+    assert_eq!(both_cmds.status.code(), Some(2));
+
+    // Commit setup-pr; `main` still lacks `.kineti/gate.json` -> first-run bootstrap must fail closed with guidance.
+    git(&[
+        "add",
+        ".gitignore",
+        ".kineti/gate.json",
+        ".github/workflows/kineti-pr-gate.yml",
+        ".agents/skills/kineti-pr-review/SKILL.md",
+    ]);
+    git(&["commit", "-m", "chore: setup kineti"]);
+    let bootstrap_fail = p.run(&["review"]);
+    assert_eq!(bootstrap_fail.status.code(), Some(1));
+    let bf_json = value(&bootstrap_fail);
+    assert_eq!(bf_json["schema"], "kineti-cli-v1");
+    assert_eq!(bf_json["ok"], false);
+    assert_eq!(bf_json["code"], 1);
+    let bf_err = bf_json["error"].as_str().unwrap();
+    assert!(bf_err.contains("base-branch .kineti/gate.json is missing"));
+    assert!(bf_err.contains("First-run bootstrap"));
+    assert!(bf_err.contains("never issues a base-locked pass"));
+
+    // 2. Merge setup-pr into `main` so base branch holds `.kineti/gate.json`.
+    git(&["checkout", "main"]);
+    git(&["merge", "--ff-only", "setup-pr"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // 3. Create a clean feature PR branch and run zero-flag `kineti review`.
+    git(&["checkout", "-b", "feature-clean"]);
+    fs::write(p.0.join("app.txt"), "clean feature\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-m", "feat: clean"]);
+
+    let rev1 = p.run(&["review"]);
+    assert!(rev1.status.success(), "{}", value(&rev1));
+    let rev1_json = value(&rev1);
+    assert_eq!(rev1_json["schema"], "kineti-cli-v1");
+    assert_eq!(rev1_json["ok"], true);
+    assert_eq!(rev1_json["result"]["verdict"], "passed");
+    assert_eq!(rev1_json["result"]["base_ref"], "main");
+    assert_eq!(rev1_json["result"]["base_sha"], base_sha);
+
+    // Default artifacts are created automatically and include resolved base ref + full base SHA.
+    assert!(p.0.join(".kineti/pr-audit.json").is_file());
+    assert!(p.0.join(".kineti/pr-summary.md").is_file());
+    assert!(p.0.join(".kineti/pr-investigation.json").is_file());
+    let summary_pass = fs::read_to_string(p.0.join(".kineti/pr-summary.md")).unwrap();
+    assert!(summary_pass.contains("| Base Ref | `main` |"));
+    assert!(summary_pass.contains(&base_sha));
+    assert!(summary_pass.contains("Configured checks passed"));
+
+    // Second consecutive zero-flag `kineti review` must succeed (generated `.kineti/pr-*` artifacts ignored).
+    let rev2 = p.run(&["review"]);
+    assert!(rev2.status.success(), "{}", value(&rev2));
+
+    // 4. Introduce a skipped test and verify blocked JSON output + artifacts on zero-flag `kineti review`.
+    fs::write(
+        p.0.join("tests/test_app.py"),
+        "import pytest\n@pytest.mark.skip(reason='bypass')\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    git(&["add", "tests/test_app.py"]);
+    git(&["commit", "-m", "bad: skip test"]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+
+    let rev_blocked = p.run(&["review", "--json"]);
+    assert_eq!(rev_blocked.status.code(), Some(1));
+    let blocked_json = value(&rev_blocked);
+    assert_eq!(blocked_json["schema"], "kineti-cli-v1");
+    assert_eq!(blocked_json["ok"], false);
+    assert_eq!(blocked_json["code"], 1);
+    let err_str = blocked_json["error"].as_str().unwrap();
+    assert!(err_str.contains("tamper_findings=1"));
+    assert!(err_str.contains(&format!("base_sha={base_sha}")));
+    assert!(err_str.contains(&format!("head_sha={head_sha}")));
+
+    let audit_blocked: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/pr-audit.json")).unwrap())
+            .unwrap();
+    assert_eq!(audit_blocked["verdict"], "blocked");
+    let summary_blocked = fs::read_to_string(p.0.join(".kineti/pr-summary.md")).unwrap();
+    assert!(summary_blocked.contains("What's Blocking a Safe Merge"));
 }
