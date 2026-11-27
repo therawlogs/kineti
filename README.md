@@ -54,31 +54,18 @@ Run the self-contained 4-scene offline demo (zero network access, cleans up auto
 ./examples/pilot-demo/run-demo.sh
 ```
 
-### Option 2 — GitHub Actions PR Gate (`action.yml`)
+### Option 2 — One-Command Repo & GitHub Actions Setup (`kineti setup`)
 
-Commit `.kineti/gate.json` on your protected `main` branch, then add Kineti to `.github/workflows/kineti-pr-gate.yml`:
+Preview setup first (read-only: inspects files, shows exact diffs and backups, runs **no** tests, and never guesses required policy):
 
-```yaml
-name: Kineti PR Gate
-on:
-  pull_request:
-permissions:
-  contents: read
-jobs:
-  kineti:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: therawlogs/kineti@v1
-        with:
-          base-ref: ${{ github.event.pull_request.base.sha }}
-          head-ref: ${{ github.event.pull_request.head.sha }}
-          audit-out: .kineti/pr-audit.json
-          summary-out: .kineti/pr-summary.md
-          write-step-summary: "true"
+```sh
+kineti setup --goal "Ship verified pull requests"
+kineti setup --goal "Ship verified pull requests" --apply
 ```
+
+This generates `.kineti/state.json`, a fail-closed starter `.kineti/gate.json` (or accepts explicit `--label` / `--command` / `--required-test`), `.gitignore` rules keeping `.kineti/` runtime state out of Git, one portable agent skill (`.agents/skills/kineti-pr-review/SKILL.md`), optional Codex MCP registration, and a commit-pinned `.github/workflows/kineti-pr-gate.yml` that downloads `kineti-1.0.1.tgz`, verifies its exact SHA-256 and target binary checksum, and runs `therawlogs/kineti@de407ee559d4828e390e166fc30cbbf4c79fa43c` (`v1.0.1`) with `permissions: contents: read`.
+
+> **Honest host status:** Generating a workflow, skill, or MCP config does **not** verify host integration and does **not** guarantee an agent will call MCP tools. Linux GitHub Actions and historically pinned macOS arm64 Codex runs are verified; Cursor, Antigravity, and other skill hosts remain unverified.
 
 ### Option 3 — Cargo / npm (`1.0.1` Live)
 
@@ -96,16 +83,24 @@ npm install -g kineti@1.0.1
 
 ## Quickstart
 
-### 1. Initialize a repository
+### 1. Set up a repository (`kineti setup` or `kineti init`)
 
-Preview initialization first (Kineti requires an explicit goal and never overwrites an existing locked goal):
+Preview setup first (Kineti requires an explicit goal, never overwrites an existing locked goal, and never silently guesses required test paths):
 
 ```sh
-kineti init --goal "Ship verified pull requests"
-kineti init --goal "Ship verified pull requests" --apply
+# Read-only preview (shows exact diffs + advisory stack suggestions; runs zero tests)
+kineti setup --goal "Ship verified pull requests"
+
+# Apply with an explicit base-branch check, or edit .kineti/gate.json afterward
+kineti setup --goal "Ship verified pull requests" \
+  --label unit \
+  --command '["pytest","-q","tests/"]' \
+  --parser exit-code \
+  --required-test tests/test_auth.py \
+  --apply
 ```
 
-Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs) out of Git commits. Commit **only** `.kineti/gate.json` on your protected base branch:
+Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs) out of Git commits. Commit `.kineti/gate.json` and `.github/workflows/kineti-pr-gate.yml` on your protected base branch:
 
 ```json
 {
@@ -123,6 +118,8 @@ Keep `.kineti/` runtime state (`state.json`, `evidence.jsonl`, keys, spend logs)
   "max_age_minutes": 240
 }
 ```
+
+Then validate your test command explicitly as a separate step (`kineti test run` or `kineti review`).
 
 ### 2. Verify a PR in one command (`kineti review`)
 

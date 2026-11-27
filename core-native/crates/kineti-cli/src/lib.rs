@@ -8,6 +8,7 @@ pub mod pr_guard;
 pub mod receipt;
 pub mod sanitize;
 pub mod self_test;
+pub mod setup;
 pub mod spend;
 pub mod store;
 pub mod undo;

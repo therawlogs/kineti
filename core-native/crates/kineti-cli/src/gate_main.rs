@@ -1,6 +1,6 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    gate, init, mcp, pr_guard, receipt, self_test, spend,
+    gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -95,10 +95,11 @@ impl Args {
     }
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["review","pr-check","init","test run/check","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.0.1 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","test run/check","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.0.1 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
+        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --command <json-argv> --required-test <path> [--parser auto|cargo|bun|junit|exit-code]] [--apply] [--uninstall]",
         "review" => "kineti review (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test fingerprint",
@@ -146,6 +147,65 @@ fn dispatch(root: &Path, args: &[String]) -> Result<Value> {
                 .unwrap_or(root.into());
             mcp::serve(&r)?;
             Ok(json!({"server":"stopped"}))
+        }
+        "setup" => {
+            let a = Args::parse(
+                rest,
+                &[
+                    "--goal",
+                    "--codex-home",
+                    "--label",
+                    "--command",
+                    "--parser",
+                    "--required-test",
+                ],
+                &[
+                    "--apply",
+                    "--uninstall",
+                    "--no-codex",
+                    "--no-github-workflow",
+                    "--no-skill",
+                ],
+            )?;
+            a.clean()?;
+            if a.yes("--no-codex") && a.one("--codex-home")?.is_some() {
+                return store::fail(2, "provide --codex-home or --no-codex, not both");
+            }
+            let home = if a.yes("--no-codex") {
+                None
+            } else {
+                let detected = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .any(|p| p.join("codex").is_file());
+                a.one("--codex-home")?
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        if detected {
+                            std::env::var_os("CODEX_HOME")
+                                .map(std::path::PathBuf::from)
+                                .or_else(|| {
+                                    std::env::var_os("HOME")
+                                        .map(|p| std::path::PathBuf::from(p).join(".codex"))
+                                })
+                        } else {
+                            None
+                        }
+                    })
+            };
+            setup::run(
+                root,
+                setup::SetupOpts {
+                    goal: a.one("--goal")?,
+                    codex_home: home.as_deref(),
+                    github_workflow: !a.yes("--no-github-workflow"),
+                    skill: !a.yes("--no-skill"),
+                    label: a.one("--label")?,
+                    command_json: a.one("--command")?,
+                    parser: a.one("--parser")?,
+                    required_tests: a.list("--required-test"),
+                    apply: a.yes("--apply"),
+                    uninstall: a.yes("--uninstall"),
+                },
+            )
         }
         "init" => {
             let a = Args::parse(

@@ -2705,3 +2705,217 @@ fn pr_flag_resolves_via_gh_and_fetches_missing_commits() {
     assert_eq!(value(&out)["result"]["base_sha"], base_sha);
     assert_eq!(value(&out)["result"]["head_sha"], head_sha);
 }
+
+#[test]
+fn setup_preview_is_read_only_never_guesses_policy_and_apply_writes_verified_workflow_codex_and_skill(
+) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    let p = Project(dir.canonicalize().unwrap());
+
+    // Place repo markers; preview must only emit advisory suggestions and never guess policy.
+    fs::write(p.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(p.0.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+
+    // 1. Missing --goal fails with exit 2 and writes nothing.
+    let no_goal = p.run(&["setup", "--no-codex"]);
+    assert_eq!(no_goal.status.code(), Some(2));
+    assert!(!p.0.join(".kineti").exists());
+
+    // 2. Read-only preview: zero disk writes, no guessed policy, honest host labels.
+    let preview = p.run(&["setup", "--goal", "Ship verified PRs", "--no-codex"]);
+    assert!(preview.status.success(), "{}", value(&preview));
+    let pv = value(&preview)["result"].clone();
+    assert_eq!(pv["applied"], false);
+    assert_eq!(pv["policy_guessed"], false);
+    assert_eq!(pv["tests_executed"], false);
+    assert_eq!(pv["mcp_invocation_guaranteed"], false);
+    assert_eq!(pv["config_generation_proves_host_verification"], false);
+    assert_eq!(pv["host_verification"]["github_actions_linux"], "verified");
+    assert_eq!(
+        pv["host_verification"]["portable_skill_hosts"],
+        "unverified_config_only"
+    );
+    assert_eq!(pv["host_verification"]["cursor"], "unverified");
+    assert_eq!(pv["host_verification"]["antigravity"], "unverified");
+
+    let suggestions = pv["detected_suggestions"].as_array().unwrap();
+    assert!(suggestions.iter().any(|s| s["stack"] == "rust"
+        && s["advisory_only"] == true
+        && s["applied_to_policy"] == false));
+    assert!(suggestions.iter().any(|s| s["stack"] == "python"
+        && s["advisory_only"] == true
+        && s["applied_to_policy"] == false));
+
+    // Confirm previewed .kineti/gate.json keeps required_checks empty (never guessed).
+    let gate_change = pv["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["destination"]
+                .as_str()
+                .unwrap()
+                .ends_with(".kineti/gate.json")
+        })
+        .unwrap();
+    let gate_after: Value = serde_json::from_str(gate_change["after"].as_str().unwrap()).unwrap();
+    assert_eq!(gate_after["required_checks"], json!([]));
+
+    // Confirm preview made zero writes on disk.
+    assert!(!p.0.join(".kineti").exists());
+    assert!(!p.0.join(".gitignore").exists());
+    assert!(!p.0.join(".github").exists());
+    assert!(!p.0.join(".agents").exists());
+
+    // 3. Apply with explicit check configuration + isolated Codex home.
+    let codex_home = p.0.join("isolated-codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let applied = p.run(&[
+        "setup",
+        "--goal",
+        "Ship verified PRs",
+        "--label",
+        "unit",
+        "--command",
+        "[\"pytest\",\"-q\",\"tests/\"]",
+        "--parser",
+        "exit-code",
+        "--required-test",
+        "tests/test_app.py",
+        "--codex-home",
+        codex_home.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert!(applied.status.success(), "{}", value(&applied));
+    assert_eq!(value(&applied)["result"]["applied"], true);
+    assert_eq!(value(&applied)["result"]["tests_executed"], false);
+
+    // Verify .kineti/gate.json carries the explicit check only.
+    let gate_disk: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/gate.json")).unwrap()).unwrap();
+    assert_eq!(gate_disk["required_checks"], json!(["unit"]));
+    assert_eq!(
+        gate_disk["commands"]["unit"],
+        json!(["pytest", "-q", "tests/"])
+    );
+    assert_eq!(
+        gate_disk["required_tests"]["unit"],
+        json!(["tests/test_app.py"])
+    );
+
+    // Verify commit-pinned GitHub workflow with SHA-256 verified binary install and zero mutable tags.
+    let wf = fs::read_to_string(p.0.join(".github/workflows/kineti-pr-gate.yml")).unwrap();
+    assert!(wf.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"));
+    assert!(wf.contains("therawlogs/kineti@de407ee559d4828e390e166fc30cbbf4c79fa43c"));
+    assert!(wf.contains("81c5729a51d21fe7f414c33433f6055bdc0dcfe498ab25fee7c94612dc08f886"));
+    assert!(wf.contains("executable: ${{ steps.install-kineti.outputs.bin }}"));
+    assert!(wf.contains("executable-sha256: ${{ steps.install-kineti.outputs.sha256 }}"));
+    assert!(!wf.contains("@v1"));
+    assert!(!wf.contains("@v4"));
+
+    // Verify portable skill and honest host/MCP disclaimers.
+    let skill = fs::read_to_string(p.0.join(".agents/skills/kineti-pr-review/SKILL.md")).unwrap();
+    assert!(skill.contains("Configured checks passed"));
+    assert!(skill.contains("does **not** verify host integration"));
+    assert!(skill.contains("does **not** guarantee"));
+
+    // Verify Codex registration + .gitignore block.
+    assert!(fs::read_to_string(codex_home.join("config.toml"))
+        .unwrap()
+        .contains("[mcp_servers.kineti]"));
+    assert!(codex_home.join("skills/kineti-gate/SKILL.md").is_file());
+    let gi = fs::read_to_string(p.0.join(".gitignore")).unwrap();
+    assert!(gi.contains(".kineti/*") && gi.contains("!.kineti/gate.json"));
+
+    // 4. Repeat setup --apply is idempotent (0 changes).
+    let repeat = p.run(&[
+        "setup",
+        "--codex-home",
+        codex_home.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert!(repeat.status.success(), "{}", value(&repeat));
+    assert_eq!(
+        value(&repeat)["result"]["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 5. User edit to generated workflow blocks overwrite and uninstall (exit 3).
+    let edited_wf = format!("{wf}\n# user custom edit\n");
+    fs::write(p.0.join(".github/workflows/kineti-pr-gate.yml"), &edited_wf).unwrap();
+    let blocked_edit = p.run(&[
+        "setup",
+        "--codex-home",
+        codex_home.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert_eq!(blocked_edit.status.code(), Some(3));
+    let blocked_uninstall = p.run(&[
+        "setup",
+        "--codex-home",
+        codex_home.to_str().unwrap(),
+        "--uninstall",
+        "--apply",
+    ]);
+    assert_eq!(blocked_uninstall.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(p.0.join(".github/workflows/kineti-pr-gate.yml")).unwrap(),
+        edited_wf
+    );
+
+    // 6. Restore unmodified workflow and uninstall cleanly; state.json and gate.json remain preserved.
+    fs::write(p.0.join(".github/workflows/kineti-pr-gate.yml"), &wf).unwrap();
+    let uninstalled = p.run(&[
+        "setup",
+        "--codex-home",
+        codex_home.to_str().unwrap(),
+        "--uninstall",
+        "--apply",
+    ]);
+    assert!(uninstalled.status.success(), "{}", value(&uninstalled));
+    assert!(!p.0.join(".github/workflows/kineti-pr-gate.yml").exists());
+    assert!(!p
+        .0
+        .join(".agents/skills/kineti-pr-review/SKILL.md")
+        .exists());
+    assert!(!codex_home.join("skills/kineti-gate/SKILL.md").exists());
+    assert!(!fs::read_to_string(codex_home.join("config.toml"))
+        .unwrap()
+        .contains("[mcp_servers.kineti]"));
+    assert!(p.0.join(".kineti/state.json").is_file());
+    assert!(p.0.join(".kineti/gate.json").is_file());
+}
+
+#[test]
+fn setup_fails_closed_on_missing_state_with_historical_records_and_symlink_destinations() {
+    // 1. Missing state.json alongside spend.json fails closed with exit 3 (G09).
+    let dir1 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(dir1.join(".kineti")).unwrap();
+    let p1 = Project(dir1.canonicalize().unwrap());
+    fs::write(p1.0.join(".kineti/spend.json"), "{}").unwrap();
+    let blocked = p1.run(&["setup", "--goal", "Fresh goal", "--no-codex"]);
+    assert_eq!(blocked.status.code(), Some(3));
+
+    // 2. Symlinked .github directory is refused (exit 3).
+    let dir2 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    let outside = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(&dir2).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let p2 = Project(dir2.canonicalize().unwrap());
+    let _out_guard = Project(outside.canonicalize().unwrap());
+    std::os::unix::fs::symlink(&_out_guard.0, p2.0.join(".github")).unwrap();
+    let sym_blocked = p2.run(&["setup", "--goal", "Safe goal", "--no-codex", "--apply"]);
+    assert_eq!(sym_blocked.status.code(), Some(3));
+}
