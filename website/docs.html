@@ -3,39 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f6f5f0">
-<meta name="description" content="Complete technical documentation for Kineti 1.0 (Open-Core MIT): installation, base-branch .kineti/gate.json policy, kineti pr-check, kineti test run/check, action.yml, exit codes, and signed kineti-pr-audit-v1 schema.">
+<meta name="theme-color" content="#ffffff">
+<meta name="description" content="Complete technical documentation for Kineti 1.1 (Open-Core MIT): kineti setup, base-branch .kineti/gate.json policy, kineti review, --sandbox docker, action.yml, exit codes, and signed kineti-pr-audit-v1 schema.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <link rel="stylesheet" href="/styles.css">
-<title>Kineti 1.0 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
+<title>Kineti 1.1 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="site-header">
-  <div class="shell header-inner">
+  <div class="shell-docs header-inner">
     <a class="brand" href="/" aria-label="Kineti home">
       <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none"><path d="M4 5h4v14H4V5zm10 0h6v5h-3V8h-3V5zm3 9h3v5h-6v-3h3v-2z" fill="#f6f5f0"/><path d="M10.5 13l2.5 2.5 5.5-6" stroke="#22c57e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg viewBox="0 0 24 24" fill="none"><path d="M4 5h4v14H4V5zm10 0h6v5h-3V8h-3V5zm3 9h3v5h-6v-3h3v-2z" fill="#ffffff"/><path d="M10.5 13l2.5 2.5 5.5-6" stroke="#4ade80" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </span>
       <span>kineti</span>
-      <span class="brand-ver">1.1 · MIT</span>
     </a>
     <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="docs-nav" aria-label="Open navigation">☰</button>
     <nav class="nav" id="docs-nav" aria-label="Main navigation">
       <a href="/">Home</a>
       <a href="/#install">Install</a>
-      <a href="/#pilot">Open-Core &amp; Pilot</a>
       <a href="/docs.html" aria-current="page">Docs</a>
-      <a href="/terms.html">Terms</a>
-      <a class="btn btn-primary btn-sm" href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Book a Pilot</a>
+      <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
+      <a class="nav-accent" href="/#rollout">Team rollout</a>
     </nav>
   </div>
 </header>
 
-<div class="shell docs-layout">
+<div class="shell-docs docs-layout">
   <aside class="docs-toc" aria-label="Documentation sections">
     <p class="docs-toc-title">On this page</p>
     <a href="#install">1. Install &amp; Init</a>
@@ -50,9 +48,9 @@
   </aside>
 
   <main id="main" class="docs-main">
-    <p class="section-label">Technical Reference · Kineti 1.1.0 (Open-Core MIT)</p>
+    <p class="section-label">Technical reference, Kineti 1.1.0 (MIT)</p>
     <h1>AI-PR verification &amp; anti-tampering gate.</h1>
-    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code>--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive Ed25519-signed <code>kineti-pr-audit-v1</code> bundles.</p>
+    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code class="nowrap">--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive Ed25519-signed <code>kineti-pr-audit-v1</code> bundles.</p>
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
@@ -367,20 +365,20 @@ jobs:
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>
       <div class="callout">
-        <strong>Open-Core (MIT) + Founding Team Pilot:</strong> The Kineti <code>1.1.0</code> CLI, <code>action.yml</code>, and offline demo are open-core under the MIT License. Want Week 1 hands-on org rollout, custom base-branch policy design, and ongoing tuning? Email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or review <a href="/#pilot">pilot options</a>.
+        <strong>Open-Core (MIT) + Founding Team Pilot:</strong> The Kineti <code>1.1.0</code> CLI, <code>action.yml</code>, and offline demo are open-core under the MIT License. Want Week 1 hands-on org rollout, custom base-branch policy design, and ongoing tuning? Email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or review <a href="/#rollout">team rollout options</a>.
       </div>
     </section>
   </main>
 </div>
 
-<footer class="site-footer" style="border-top:1px solid var(--line)">
-  <div class="shell footer-inner">
-    <span>© 2026 Kineti · Open-Core MIT (v1.1.0) · Updated November 28, 2026</span>
+<footer class="site-footer">
+  <div class="shell-docs footer-inner">
+    <span>© 2026 Kineti, MIT license, v1.1.0</span>
     <div class="footer-links">
       <a href="/">Home</a>
+      <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
       <a href="/terms.html">Terms</a>
       <a href="/privacy.html">Privacy</a>
-      <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Pilot Inquiry</a>
       <a href="mailto:security@getkineti.com">Security</a>
     </div>
   </div>
@@ -405,7 +403,7 @@ jobs:
     });
     nav.addEventListener('click', (e) => { if (e.target.closest('a')) closeNav(); });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') { closeNav(); toggle.focus(); } });
-    window.addEventListener('resize', () => { if (window.innerWidth > 720) closeNav(); });
+    window.addEventListener('resize', () => { if (window.innerWidth > 760) closeNav(); });
     header.classList.add('nav-ready');
   }
   document.querySelectorAll('.copy-btn').forEach((btn) => {
