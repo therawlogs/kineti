@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Published version to verify (e.g. 1.0.1)"
+        description: "Published version to verify (e.g. 1.1.0)"
         type: string
         required: true
-        default: "1.0.1"
+        default: "1.1.0"
       expected_cargo_sha256:
         description: "Exact separately approved SHA-256 of kineti-cli-<version>.crate"
         type: string
