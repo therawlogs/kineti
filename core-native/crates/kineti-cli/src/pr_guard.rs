@@ -3,7 +3,7 @@
 use crate::{
     compat::{canonical, digest, public_key},
     receipt::{self, sign_object},
-    sanitize, spend,
+    sandbox, sanitize, spend,
     store::{self, Error, Result},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -59,6 +59,10 @@ pub struct PrCheckOpts {
     pub execution_profile: Option<String>,
     /// Auto-detect default base branch when both `base_ref` and `pr_ref` are empty.
     pub auto_base_ref: bool,
+    /// Optional isolated execution backend (`Some("docker")`).
+    pub sandbox: Option<String>,
+    /// Optional digest-pinned container image (`<name>@sha256:<64-hex>`) when base policy omits `sandbox.image`.
+    pub sandbox_image: Option<String>,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -422,6 +426,32 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             return store::fail(2, "execution_profile must be ci, sandbox, or local");
         }
     }
+    let use_docker_sandbox = match opts.sandbox.as_deref() {
+        None => false,
+        Some("docker") => true,
+        Some(_) => return store::fail(2, "unsupported --sandbox backend; supported: docker"),
+    };
+    if opts.sandbox_image.is_some() && !use_docker_sandbox {
+        return store::fail(2, "--sandbox-image requires --sandbox docker");
+    }
+    if use_docker_sandbox
+        && opts
+            .execution_profile
+            .as_deref()
+            .is_some_and(|p| p != "sandbox")
+    {
+        return store::fail(2, "--sandbox docker requires execution_profile sandbox");
+    }
+    if use_docker_sandbox
+        && !root.join(".kineti/state.json").exists()
+        && (root.join(".kineti/spend.json").exists()
+            || root.join(".kineti/evidence.jsonl").exists())
+    {
+        return store::fail(
+            3,
+            "missing state alongside historical records; reviewed recovery required",
+        );
+    }
     for label in &opts.require_evidence {
         if label.is_empty() || label.contains('\0') {
             return store::fail(2, "evidence label must be nonempty without NUL bytes");
@@ -450,7 +480,15 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         git_merge_base(root, &base_sha, &head_sha).unwrap_or_else(|| base_sha.clone());
 
     let (base_policy_value, base_policy_sha256, policy) = load_base_policy(root, &base_sha)?;
-    if opts.run_checks {
+    let sandbox_cfg = if use_docker_sandbox {
+        Some(sandbox::SandboxConfig::from_base_policy(
+            &base_policy_value,
+            opts.sandbox_image.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    if opts.run_checks && !use_docker_sandbox {
         verify_clean_head_checkout(root, &head_sha)?;
     }
     let changed_files = git_diff_name_status(root, &diff_base_sha, &head_sha)?;
@@ -512,13 +550,17 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     } else {
         policy.max_age_minutes.unwrap_or(240)
     };
-    let active_profile = opts
-        .execution_profile
-        .clone()
-        .unwrap_or_else(receipt::detect_execution_profile);
+    let effective_run_checks = opts.run_checks || use_docker_sandbox;
+    let active_profile = if use_docker_sandbox {
+        "sandbox".to_owned()
+    } else {
+        opts.execution_profile
+            .clone()
+            .unwrap_or_else(receipt::detect_execution_profile)
+    };
     let required_labels: Vec<String> = if !opts.require_evidence.is_empty() {
         opts.require_evidence.clone()
-    } else if opts.run_checks {
+    } else if effective_run_checks {
         base_policy_value
             .get("required_checks")
             .and_then(Value::as_array)
@@ -535,126 +577,266 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let mut evidence_checks = Vec::new();
     let mut evidence_failures = Vec::new();
     let mut check_logs: Vec<(String, String)> = Vec::new();
+    let mut sandbox_tree_sha256: Option<String> = None;
+    let mut sandbox_image_used: Option<String> = None;
     let base_commands = base_policy_value.get("commands").and_then(Value::as_object);
-    for label in &required_labels {
-        let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
-            evidence_failures.push(json!({
-                "label": label,
-                "code": 1,
-                "error": "required command mapping missing in base-branch .kineti/gate.json",
-            }));
-            continue;
-        };
-        if !validate_argv(expected) {
-            evidence_failures.push(json!({
-                "label": label,
-                "code": 1,
-                "error": "base-branch command mapping must be a nonempty argv string array",
-            }));
-            continue;
-        }
-
-        let check_result: Result<Value> = if opts.run_checks {
-            match receipt::can_reuse_receipt(
-                root,
-                label,
-                expected,
-                effective_max_age,
-                &base_policy_value,
-                &base_policy_sha256,
-                Some(&head_sha),
-                &active_profile,
-                &opts.trusted_producer_keys,
-                opts.allow_local_reuse,
-            )? {
-                Some(reused) => Ok(reused),
-                None => {
-                    let argv: Vec<String> = expected
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect();
-                    let parser = base_policy_value
-                        .get("parsers")
-                        .and_then(|p| p.get(label))
-                        .and_then(Value::as_str)
-                        .unwrap_or("auto")
-                        .to_owned();
-                    let min_passed = base_policy_value
-                        .get("min_passed")
-                        .and_then(|m| m.get(label))
-                        .and_then(Value::as_u64);
-                    let tests_for_label = tests_for_check_label(&base_policy_value, &policy, label);
-                    let (run_res, raw_out) = receipt::run_with_output(
-                        root,
-                        receipt::Run {
-                            label: label.clone(),
-                            argv,
-                            tests: tests_for_label,
-                            timeout: 300,
-                            kind: "test".to_owned(),
-                            parser,
-                            min_passed,
-                            base_policy_sha256: Some(base_policy_sha256.clone()),
-                            head_sha: Some(head_sha.clone()),
-                            execution_profile: Some(active_profile.clone()),
-                            ..Default::default()
-                        },
-                    );
-                    if !raw_out.is_empty() {
-                        check_logs.push((label.clone(), raw_out));
+    if let Some(ref sbx_cfg) = sandbox_cfg {
+        sandbox_image_used = Some(sbx_cfg.image.clone());
+        sandbox::with_verified_staging(root, &head_sha, |tree| {
+            sandbox_tree_sha256 = Some(tree.tree_sha256.clone());
+            for label in &required_labels {
+                let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 1,
+                        "error": "required command mapping missing in base-branch .kineti/gate.json",
+                    }));
+                    continue;
+                };
+                if !validate_argv(expected) {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 1,
+                        "error": "base-branch command mapping must be a nonempty argv string array",
+                    }));
+                    continue;
+                }
+                let argv: Vec<String> = expected
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                let parser = base_policy_value
+                    .get("parsers")
+                    .and_then(|p| p.get(label))
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_owned();
+                if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser.as_str()) {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 2,
+                        "error": format!("invalid configured parser: {parser}"),
+                    }));
+                    continue;
+                }
+                let min_passed = base_policy_value
+                    .get("min_passed")
+                    .and_then(|m| m.get(label))
+                    .and_then(Value::as_u64);
+                let tests_for_label = tests_for_check_label(&base_policy_value, &policy, label);
+                let mut missing_test: Option<String> = None;
+                for rel in &tests_for_label {
+                    if rel == "." {
+                        continue;
                     }
-                    match run_res {
-                        Ok(_) => receipt::check_with_policy(
-                            root,
-                            label,
-                            effective_max_age,
-                            Some(expected),
-                            &base_policy_value,
-                        ),
-                        Err(e) => Err(e),
+                    let clean_rel = match sandbox::validate_tree_rel_path(rel) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            missing_test = Some(rel.clone());
+                            break;
+                        }
+                    };
+                    let candidate = tree.dir.join(clean_rel);
+                    if fs::symlink_metadata(&candidate).is_err() {
+                        missing_test = Some(rel.clone());
+                        break;
                     }
                 }
-            }
-        } else {
-            receipt::check_with_policy(
-                root,
-                label,
-                effective_max_age,
-                Some(expected),
-                &base_policy_value,
-            )
-        };
+                if let Some(missing) = missing_test {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 1,
+                        "error": format!("required test path '{missing}' is missing in verified head commit tree"),
+                    }));
+                    continue;
+                }
 
-        match check_result {
-            Ok(check_val) => {
-                let r = &check_val["receipt"];
-                let ver = &r["verification"];
-                let count_observed = ver["count_observed"]
-                    .as_bool()
-                    .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
-                evidence_checks.push(json!({
-                    "label": label,
-                    "run_id": r["run_id"],
-                    "status": check_val["status"],
-                    "parser": ver["parser"],
-                    "passed": ver["passed"],
-                    "failed": ver["failed"],
-                    "skipped": ver["skipped"],
-                    "count_observed": count_observed,
-                    "command": r["manifest"]["command"],
-                    "execution_profile": r["manifest"]["execution_profile"],
-                    "signature": r["signature"],
-                    "at": r["at"],
-                }));
+                let exec =
+                    sandbox::run_command_in_docker(root, "docker", sbx_cfg, tree, &argv, None)?;
+                if exec.cancelled {
+                    return store::fail(
+                        3,
+                        format!(
+                            "sandbox execution cancelled while running check '{label}'; container {} cleaned up",
+                            exec.container_name
+                        ),
+                    );
+                }
+                if !exec.output.is_empty() {
+                    check_logs.push((label.clone(), exec.output.clone()));
+                }
+                let (observed, ver) = receipt::evaluate_test_output(
+                    &parser,
+                    &exec.output,
+                    exec.truncated,
+                    "test",
+                    min_passed,
+                    false,
+                    json!(tests_for_label),
+                );
+                let passed = exec.exit_code == Some(0)
+                    && !exec.timed_out
+                    && !exec.cancelled
+                    && !exec.truncated
+                    && observed;
+                if passed {
+                    let count_observed = ver["count_observed"]
+                        .as_bool()
+                        .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
+                    evidence_checks.push(json!({
+                        "label": label,
+                        "run_id": exec.container_name,
+                        "status": "fresh",
+                        "parser": ver["parser"],
+                        "passed": ver["passed"],
+                        "failed": ver["failed"],
+                        "skipped": ver["skipped"],
+                        "count_observed": count_observed,
+                        "command": argv,
+                        "execution_profile": "sandbox",
+                        "network_policy": "isolated",
+                        "sandbox_image": sbx_cfg.image,
+                        "sandbox_tree_sha256": tree.tree_sha256,
+                        "container_cleaned": exec.container_cleaned,
+                        "at": store::now(),
+                    }));
+                } else {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 1,
+                        "error": format!(
+                            "sandbox check failed: exit={:?}, timed_out={}, cancelled={}, truncated={}, output_supported={}",
+                            exec.exit_code, exec.timed_out, exec.cancelled, exec.truncated, observed
+                        ),
+                    }));
+                }
             }
-            Err(err) => {
+            Ok(())
+        })?;
+    } else {
+        for label in &required_labels {
+            let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
                 evidence_failures.push(json!({
                     "label": label,
-                    "code": err.0,
-                    "error": err.1,
+                    "code": 1,
+                    "error": "required command mapping missing in base-branch .kineti/gate.json",
                 }));
+                continue;
+            };
+            if !validate_argv(expected) {
+                evidence_failures.push(json!({
+                    "label": label,
+                    "code": 1,
+                    "error": "base-branch command mapping must be a nonempty argv string array",
+                }));
+                continue;
+            }
+
+            let check_result: Result<Value> = if opts.run_checks {
+                match receipt::can_reuse_receipt(
+                    root,
+                    label,
+                    expected,
+                    effective_max_age,
+                    &base_policy_value,
+                    &base_policy_sha256,
+                    Some(&head_sha),
+                    &active_profile,
+                    &opts.trusted_producer_keys,
+                    opts.allow_local_reuse,
+                )? {
+                    Some(reused) => Ok(reused),
+                    None => {
+                        let argv: Vec<String> = expected
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        let parser = base_policy_value
+                            .get("parsers")
+                            .and_then(|p| p.get(label))
+                            .and_then(Value::as_str)
+                            .unwrap_or("auto")
+                            .to_owned();
+                        let min_passed = base_policy_value
+                            .get("min_passed")
+                            .and_then(|m| m.get(label))
+                            .and_then(Value::as_u64);
+                        let tests_for_label =
+                            tests_for_check_label(&base_policy_value, &policy, label);
+                        let (run_res, raw_out) = receipt::run_with_output(
+                            root,
+                            receipt::Run {
+                                label: label.clone(),
+                                argv,
+                                tests: tests_for_label,
+                                timeout: 300,
+                                kind: "test".to_owned(),
+                                parser,
+                                min_passed,
+                                base_policy_sha256: Some(base_policy_sha256.clone()),
+                                head_sha: Some(head_sha.clone()),
+                                execution_profile: Some(active_profile.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        if !raw_out.is_empty() {
+                            check_logs.push((label.clone(), raw_out));
+                        }
+                        match run_res {
+                            Ok(_) => receipt::check_with_policy(
+                                root,
+                                label,
+                                effective_max_age,
+                                Some(expected),
+                                &base_policy_value,
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            } else {
+                receipt::check_with_policy(
+                    root,
+                    label,
+                    effective_max_age,
+                    Some(expected),
+                    &base_policy_value,
+                )
+            };
+
+            match check_result {
+                Ok(check_val) => {
+                    let r = &check_val["receipt"];
+                    let ver = &r["verification"];
+                    let count_observed = ver["count_observed"]
+                        .as_bool()
+                        .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
+                    evidence_checks.push(json!({
+                        "label": label,
+                        "run_id": r["run_id"],
+                        "status": check_val["status"],
+                        "parser": ver["parser"],
+                        "passed": ver["passed"],
+                        "failed": ver["failed"],
+                        "skipped": ver["skipped"],
+                        "count_observed": count_observed,
+                        "command": r["manifest"]["command"],
+                        "execution_profile": r["manifest"]["execution_profile"],
+                        "signature": r["signature"],
+                        "at": r["at"],
+                    }));
+                }
+                Err(err) => {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": err.0,
+                        "error": err.1,
+                    }));
+                }
             }
         }
     }
@@ -743,6 +925,12 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         "automatic_interception": false,
         "provider_billing": "unknown",
     });
+    if use_docker_sandbox {
+        audit["network_policy"] = json!("isolated");
+        audit["sandbox_image"] = json!(sandbox_image_used);
+        audit["sandbox_tree_sha256"] = json!(sandbox_tree_sha256);
+        audit["sandbox_cleanup_verified"] = json!(true);
+    }
 
     let _ = sign_object(root, &mut audit)?;
 
@@ -2027,6 +2215,13 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     );
     let _ = writeln!(out, "| Diff Base | `{}` |", short_sha(diff_base_sha));
     let _ = writeln!(out, "| Base Policy SHA-256 | `{}` |", md_cell(policy_sha));
+    if let Some(sbx_img) = audit["sandbox_image"].as_str() {
+        let _ = writeln!(out, "| Execution Profile | `sandbox` (`docker`) |");
+        if let Some(net) = audit["network_policy"].as_str() {
+            let _ = writeln!(out, "| Network Policy | `{}` |", md_cell(net));
+        }
+        let _ = writeln!(out, "| Sandbox Image | `{}` |", md_cell(sbx_img));
+    }
     let _ = writeln!(
         out,
         "| Protected Policy Status | {} |",

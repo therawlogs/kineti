@@ -6,6 +6,7 @@ mod journal;
 pub mod mcp;
 pub mod pr_guard;
 pub mod receipt;
+pub mod sandbox;
 pub mod sanitize;
 pub mod self_test;
 pub mod setup;

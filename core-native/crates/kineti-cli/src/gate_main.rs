@@ -106,11 +106,11 @@ fn help() -> Value {
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
         "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -296,6 +296,8 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--explainer",
                     "--trusted-producer-key",
                     "--execution-profile",
+                    "--sandbox",
+                    "--sandbox-image",
                 ],
                 &[
                     "--run",
@@ -359,6 +361,10 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 default_artifacts.then(|| PathBuf::from(".kineti/pr-investigation.json"))
             });
             let auto_base_ref = cmd == "review" && base_ref.is_empty() && pr_ref.is_none();
+            let sandbox = a.one("--sandbox")?.map(str::to_owned);
+            if sandbox.is_some() {
+                kineti_cli::sandbox::install_signal_handlers();
+            }
             let outcome = pr_guard::run_detailed(
                 root,
                 pr_guard::PrCheckOpts {
@@ -380,6 +386,8 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     explainer_cmd: a.one("--explainer")?.map(str::to_owned),
                     execution_profile: a.one("--execution-profile")?.map(str::to_owned),
                     auto_base_ref,
+                    sandbox,
+                    sandbox_image: a.one("--sandbox-image")?.map(str::to_owned),
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {

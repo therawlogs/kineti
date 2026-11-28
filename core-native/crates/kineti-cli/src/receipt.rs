@@ -914,45 +914,15 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
                 .unwrap()
                 .iter()
                 .all(|(k, v)| env_digest(k).ok().as_deref() == v.as_str());
-        let (observed, verification) = if opts.kind == "test" && parser_mode == "exit-code" {
-            (
-                true,
-                json!({
-                    "parser": "kineti-exit-code-v1",
-                    "count_observed": false,
-                    "status": "valid",
-                    "passed": Value::Null,
-                    "failed": Value::Null,
-                    "skipped": Value::Null,
-                    "inventory": tests,
-                    "output_sha256": digest(output.as_bytes()),
-                    "truncated": truncated,
-                }),
-            )
-        } else {
-            let parsed = summary(&output, parser_mode);
-            let min_passed = effective_min_opt.unwrap_or(1);
-            let observed = opts.kind != "test"
-                || parsed.is_some_and(|(p, f, s)| {
-                    p >= min_passed && f == 0 && (s == 0 || opts.allow_ignored)
-                });
-            (
-                observed,
-                json!({
-                    "parser": "kineti-native-summary-v1",
-                    "count_observed": opts.kind == "test" && parsed.is_some(),
-                    "allow_ignored": opts.allow_ignored,
-                    "min_passed": effective_min_opt,
-                    "status": if observed { "valid" } else { "unsupported" },
-                    "passed": parsed.map(|v| v.0),
-                    "failed": parsed.map(|v| v.1),
-                    "skipped": parsed.map(|v| v.2),
-                    "inventory": tests,
-                    "output_sha256": digest(output.as_bytes()),
-                    "truncated": truncated,
-                }),
-            )
-        };
+        let (observed, verification) = evaluate_test_output(
+            parser_mode,
+            &output,
+            truncated,
+            &opts.kind,
+            effective_min_opt,
+            opts.allow_ignored,
+            tests,
+        );
         let passed = exit == Some(0) && stable && observed && !truncated;
         let dependencies = files(
             root,
@@ -1014,6 +984,56 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         Ok(receipt)
     })();
     (res, captured_output)
+}
+
+/// Shared two-tier output verification used by both host `receipt::run` and `sandbox` execution.
+pub(crate) fn evaluate_test_output(
+    parser_mode: &str,
+    output: &str,
+    truncated: bool,
+    kind: &str,
+    effective_min_opt: Option<u64>,
+    allow_ignored: bool,
+    tests: Value,
+) -> (bool, Value) {
+    if kind == "test" && parser_mode == "exit-code" {
+        (
+            true,
+            json!({
+                "parser": "kineti-exit-code-v1",
+                "count_observed": false,
+                "status": "valid",
+                "passed": Value::Null,
+                "failed": Value::Null,
+                "skipped": Value::Null,
+                "inventory": tests,
+                "output_sha256": digest(output.as_bytes()),
+                "truncated": truncated,
+            }),
+        )
+    } else {
+        let parsed = summary(output, parser_mode);
+        let min_passed = effective_min_opt.unwrap_or(1);
+        let observed = kind != "test"
+            || parsed
+                .is_some_and(|(p, f, s)| p >= min_passed && f == 0 && (s == 0 || allow_ignored));
+        (
+            observed,
+            json!({
+                "parser": "kineti-native-summary-v1",
+                "count_observed": kind == "test" && parsed.is_some(),
+                "allow_ignored": allow_ignored,
+                "min_passed": effective_min_opt,
+                "status": if observed { "valid" } else { "unsupported" },
+                "passed": parsed.map(|v| v.0),
+                "failed": parsed.map(|v| v.1),
+                "skipped": parsed.map(|v| v.2),
+                "inventory": tests,
+                "output_sha256": digest(output.as_bytes()),
+                "truncated": truncated,
+            }),
+        )
+    }
 }
 
 /// Signature and freshness are separate. Legacy evidence remains readable without upgraded authority.

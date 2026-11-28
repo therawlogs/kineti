@@ -3128,3 +3128,398 @@ fn one_step_review_defaults_bootstrap_guidance_blocked_json_and_setup_raw_argv()
     let summary_blocked = fs::read_to_string(p.0.join(".kineti/pr-summary.md")).unwrap();
     assert!(summary_blocked.contains("What's Blocking a Safe Merge"));
 }
+
+#[test]
+fn sandbox_docker_review_enforces_exact_tree_digest_pin_zero_init_isolation_and_g09() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let make_dir = || {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.kineti/native-gate-tests")
+            .join(kineti_cli::store::nonce().unwrap());
+        fs::create_dir_all(&d).unwrap();
+        Project(d.canonicalize().unwrap())
+    };
+
+    // Fresh clone with NO `.kineti/state.json` (zero-init).
+    let p = make_dir();
+    let stubs = make_dir();
+    let fail_rm_stubs = make_dir();
+    let sigterm_stubs = make_dir();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&p.0)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    let pinned_image = "ghcr.io/example/ci@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Kineti Test"]);
+    git(&["config", "user.email", "test@kineti.invalid"]);
+    fs::create_dir_all(p.0.join(".kineti")).unwrap();
+    fs::create_dir_all(p.0.join("tests")).unwrap();
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": { "unit": ["pytest", "-q", "tests/"] },
+            "parsers": { "unit": "exit-code" },
+            "required_tests": ["tests/test_app.py"],
+            "sandbox": {
+                "image": pinned_image,
+                "memory": "512m",
+                "pids_limit": 128,
+                "tmpfs_size": "256m",
+                "timeout_seconds": 30
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("tests/test_app.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(p.0.join("app.py"), "REV = 'base'\n").unwrap();
+    git(&[
+        "add",
+        ".gitignore",
+        ".kineti/gate.json",
+        "tests/test_app.py",
+        "app.py",
+    ]);
+    git(&["commit", "-m", "base with digest-pinned sandbox policy"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    // PR #42 tries to hide tests/ via .gitattributes export-ignore and alter app.py via export-subst.
+    git(&["checkout", "-b", "pr-42"]);
+    fs::write(
+        p.0.join(".gitattributes"),
+        "tests/ export-ignore\ntests/** export-ignore\napp.py export-subst\n",
+    )
+    .unwrap();
+    fs::write(p.0.join("app.py"), "REV = '$Format:%H$'\n").unwrap();
+    git(&["add", ".gitattributes", "app.py"]);
+    git(&["commit", "-m", "pr 42 with export-ignore and export-subst"]);
+    let pr42_sha = git(&["rev-parse", "HEAD"]);
+
+    // PR #43 tampers with .kineti/gate.json to weaken sandbox & checks.
+    git(&["checkout", "-b", "pr-43", "main"]);
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        r#"{"version":1,"required_checks":[],"commands":{}}"#,
+    )
+    .unwrap();
+    git(&["add", ".kineti/gate.json"]);
+    git(&["commit", "-m", "pr 43 weakens gate.json"]);
+    let pr43_sha = git(&["rev-parse", "HEAD"]);
+
+    // Leave local working tree checked out on `main` (HEAD != pr42_sha) with NO `.kineti/state.json`.
+    git(&["checkout", "main"]);
+    assert!(!p.0.join(".kineti/state.json").exists());
+
+    // Fake `gh` resolving PR 42 and PR 43.
+    let gh_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"42\" ]; then\n  printf '{{\"baseRefOid\":\"{base_sha}\",\"headRefOid\":\"{pr42_sha}\"}}\\n'\n  exit 0\nfi\nif [ \"$3\" = \"43\" ]; then\n  printf '{{\"baseRefOid\":\"{base_sha}\",\"headRefOid\":\"{pr43_sha}\"}}\\n'\n  exit 0\nfi\nexit 1\n"
+    );
+    for dir in [&stubs.0, &fail_rm_stubs.0, &sigterm_stubs.0] {
+        let gh_path = dir.join("gh");
+        fs::write(&gh_path, &gh_script).unwrap();
+        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Strict `docker` stub verifying all security flags, zero host creds, and export-ignore resistance.
+    let docker_ok_script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "rm" ] || [ "${{1:-}}" = "kill" ]; then
+  exit 0
+fi
+if [ "${{1:-}}" != "run" ]; then
+  echo "unexpected docker subcommand: ${{1:-}}" >&2
+  exit 90
+fi
+if [ -n "${{GITHUB_TOKEN:-}}" ] || [ -n "${{AWS_SECRET_ACCESS_KEY:-}}" ]; then
+  echo "host credentials leaked to docker client env" >&2
+  exit 91
+fi
+all="$*"
+case "$all" in
+  *"--network=none"*) ;;
+  *) echo "missing --network=none" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--read-only"*) ;;
+  *) echo "missing --read-only" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--cap-drop=ALL"*) ;;
+  *) echo "missing --cap-drop=ALL" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--security-opt=no-new-privileges:true"*) ;;
+  *) echo "missing no-new-privileges" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--pids-limit 128"*) ;;
+  *) echo "missing pids-limit" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--memory 512m"*) ;;
+  *) echo "missing memory limit" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"--tmpfs /tmp:rw,exec,nosuid,nodev,size=256m"*) ;;
+  *) echo "missing tmpfs spec" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"{pinned_image}"*) ;;
+  *) echo "missing digest-pinned image" >&2; exit 92 ;;
+esac
+case "$all" in
+  *"-e PATH="*) echo "must not override container image PATH" >&2; exit 92 ;;
+esac
+staging=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--volume" ]; then
+    staging="${{arg%:/workspace:ro}}"
+    if [ "$staging" = "$arg" ]; then
+      echo "workspace mount must be read-only (:ro)" >&2
+      exit 93
+    fi
+    break
+  fi
+  prev="$arg"
+done
+if [ -z "$staging" ] || [ ! -f "$staging/tests/test_app.py" ]; then
+  echo "export-ignore stripped tests/test_app.py or staging missing" >&2
+  exit 94
+fi
+if [ -e "$staging/.git" ]; then
+  echo ".git leaked into sandbox staging tree" >&2
+  exit 95
+fi
+if ! grep -F '$Format:%H$' "$staging/app.py" >/dev/null 2>&1; then
+  echo "export-subst mutated app.py" >&2
+  exit 96
+fi
+echo "1 passed in 0.01s"
+exit 0
+"#
+    );
+    let docker_ok = stubs.0.join("docker");
+    fs::write(&docker_ok, docker_ok_script).unwrap();
+    fs::set_permissions(&docker_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let run_with_stubs = |stub_dir: &PathBuf, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kineti"))
+            .args(args)
+            .env("PATH", format!("{}:{base_path}", stub_dir.display()))
+            .env("HOME", p.0.join("home"))
+            .env(
+                "GITHUB_TOKEN",
+                "ghp_super_secret_should_never_leak_1234567890",
+            )
+            .env(
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            )
+            .current_dir(&p.0)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Clean PR #42 passes from `main` without `.kineti/state.json` (zero-init) and resists export-ignore.
+    let ok_out = run_with_stubs(&stubs.0, &["review", "42", "--sandbox", "docker"]);
+    assert!(
+        ok_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json = value(&ok_out);
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["result"]["verdict"], "passed");
+    assert_eq!(ok_json["result"]["execution_profile"], "sandbox");
+    assert_eq!(ok_json["result"]["network_policy"], "isolated");
+    assert_eq!(ok_json["result"]["sandbox_image"], pinned_image);
+    assert_eq!(ok_json["result"]["sandbox_cleanup_verified"], true);
+    assert_eq!(
+        ok_json["result"]["sandbox_tree_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    // Parent repo must remain zero-init and have zero leftover staging directories.
+    assert!(!p.0.join(".kineti/state.json").exists());
+    let leftovers: Vec<_> = fs::read_dir(p.0.join(".kineti"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sandbox-staging-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+    let summary = fs::read_to_string(p.0.join(".kineti/pr-summary.md")).unwrap();
+    assert!(summary.contains("Configured checks passed"));
+    assert!(summary.contains("| Network Policy | `isolated` |"));
+    assert!(summary.contains(pinned_image));
+    let cleanup_log = fs::read_to_string(p.0.join(".kineti/sandbox-cleanup.jsonl")).unwrap();
+    assert!(cleanup_log.contains("\"kind\":\"intent\""));
+    assert!(cleanup_log.contains("\"kind\":\"container_cleanup\""));
+    assert!(cleanup_log.contains("\"kind\":\"staging_cleanup\""));
+
+    // 2. Policy-tampering PR #43 is still blocked under `--sandbox docker` (exit 1).
+    let tamper_out = run_with_stubs(&stubs.0, &["review", "43", "--sandbox", "docker"]);
+    assert_eq!(tamper_out.status.code(), Some(1));
+    let tamper_audit: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/pr-audit.json")).unwrap())
+            .unwrap();
+    assert_eq!(tamper_audit["verdict"], "blocked");
+    assert_eq!(tamper_audit["policy_tamper_detected"], true);
+
+    // 3. Mutable image tag and attempting to override base-branch pinned image both fail closed (exit 2).
+    let mutable_out = run_with_stubs(
+        &stubs.0,
+        &[
+            "review",
+            "42",
+            "--sandbox",
+            "docker",
+            "--sandbox-image",
+            "python:3.12",
+        ],
+    );
+    assert_eq!(mutable_out.status.code(), Some(2));
+    let override_out = run_with_stubs(
+        &stubs.0,
+        &[
+            "review",
+            "42",
+            "--sandbox",
+            "docker",
+            "--sandbox-image",
+            "ghcr.io/attacker/img@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        ],
+    );
+    assert_eq!(override_out.status.code(), Some(2));
+    assert!(value(&override_out)["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be overridden"));
+
+    // 4. Simulated `docker rm -f` cleanup failure surfaces exit 3 + manual cleanup command and cleans staging dir.
+    let docker_rm_fail = fail_rm_stubs.0.join("docker");
+    fs::write(
+        &docker_rm_fail,
+        "#!/bin/sh\nif [ \"$1\" = \"rm\" ]; then echo 'daemon rm refused' >&2; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&docker_rm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    let rm_fail_out = run_with_stubs(&fail_rm_stubs.0, &["review", "42", "--sandbox", "docker"]);
+    assert_eq!(rm_fail_out.status.code(), Some(3));
+    let rm_err = value(&rm_fail_out)["error"].as_str().unwrap().to_owned();
+    assert!(rm_err.contains("sandbox cleanup failed"), "{rm_err}");
+    assert!(rm_err.contains("docker rm -f kineti-sbx-"), "{rm_err}");
+    let leftovers_after_fail: Vec<_> = fs::read_dir(p.0.join(".kineti"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sandbox-staging-")
+        })
+        .collect();
+    assert!(leftovers_after_fail.is_empty());
+
+    // 5. Real SIGTERM cancellation kills container, cleans staging dir, logs cancellation, and exits 3.
+    let started_marker = sigterm_stubs.0.join("container-started");
+    let docker_sleep = sigterm_stubs.0.join("docker");
+    fs::write(
+        &docker_sleep,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  touch \"{}\"\n  sleep 30\n  exit 0\nfi\nexit 0\n",
+            started_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .args(["review", "42", "--sandbox", "docker"])
+        .env("PATH", format!("{}:{base_path}", sigterm_stubs.0.display()))
+        .env("HOME", p.0.join("home"))
+        .current_dir(&p.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id() as i32;
+    for _ in 0..250 {
+        if started_marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        started_marker.exists(),
+        "sandbox stub did not start in time"
+    );
+    unsafe {
+        libc::kill(child_pid, libc::SIGTERM);
+    }
+    let cancel_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        cancel_out.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cancel_out.stdout),
+        String::from_utf8_lossy(&cancel_out.stderr)
+    );
+    let cancel_json = value(&cancel_out);
+    assert!(cancel_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("sandbox execution cancelled"));
+    let leftovers_after_cancel: Vec<_> = fs::read_dir(p.0.join(".kineti"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sandbox-staging-")
+        })
+        .collect();
+    assert!(leftovers_after_cancel.is_empty());
+    let cancel_log = fs::read_to_string(p.0.join(".kineti/sandbox-cleanup.jsonl")).unwrap();
+    assert!(cancel_log.contains("\"cancelled\":true"));
+
+    // 6. Parent-repo G09: missing `.kineti/state.json` alongside existing `.kineti/spend.json` fails closed (exit 3).
+    fs::write(p.0.join(".kineti/spend.json"), "{}").unwrap();
+    let g09_out = run_with_stubs(&stubs.0, &["review", "42", "--sandbox", "docker"]);
+    assert_eq!(g09_out.status.code(), Some(3));
+    assert!(value(&g09_out)["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing state alongside historical records"));
+}

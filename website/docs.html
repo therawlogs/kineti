@@ -130,6 +130,7 @@ kineti init --goal "Enforce verified AI pull requests" --apply</code></pre>
         <li><code>required_tests</code>: Test files or directories that must exist and cannot be deleted or renamed away in a PR.</li>
         <li><code>protected_paths</code>: Files and directory prefixes guarded against unauthorized PR modification.</li>
         <li><code>max_deleted_tests</code>: Maximum net test-function deletions permitted before blocking (default <code>0</code>).</li>
+        <li><code>sandbox</code>: Optional configuration for <code>--sandbox docker</code>: immutable digest-pinned <code>image</code> (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code>; when pinned in base-branch policy, <code>--sandbox-image</code> cannot override it), <code>memory</code> (default <code>"2g"</code>), <code>pids_limit</code> (default <code>256</code>), <code>tmpfs_size</code> (default <code>"1g"</code>), and <code>timeout_seconds</code> (default <code>300</code>).</li>
         <li><code>exclude</code>: Additional Tier 2 (non-Git) walker exclusions when <code>git</code> is unavailable.</li>
       </ul>
     </section>
@@ -189,13 +190,11 @@ kineti test check --label unit</code></pre>
           <span>kineti review / pr-check commands</span>
           <button class="copy-btn" type="button" data-copy-target="doc-prcheck">Copy</button>
         </div>
-        <pre id="doc-prcheck"><code># Unified PR verification front door (runs checks + PR guard + blocker summary)
-kineti review \
-  --base-ref main \
-  --head-ref HEAD \
-  --audit-out .kineti/pr-audit.json \
-  --summary-out .kineti/pr-summary.md \
-  --packet-out .kineti/pr-investigation.json
+        <pre id="doc-prcheck"><code># 1-step local PR verification on a clean PR branch (auto-detects base branch &amp; writes .kineti/pr-* artifacts)
+kineti review
+
+# Isolated PR-head verification from main / fresh clone (digest-pinned image, --network=none, /workspace:ro)
+kineti review 123 --sandbox docker
 
 # Or evaluate pre-recorded receipts explicitly
 kineti pr-check \
@@ -208,6 +207,7 @@ kineti pr-check \
       </div>
       <ul>
         <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> (for example, after CODEOWNER review).</li>
+        <li><strong>Strict local checkout guard &amp; isolated <code>--sandbox docker</code>:</strong> Without <code>--sandbox docker</code>, <code>kineti review</code> refuses to execute checks locally (exit <code>2</code>) unless <code>HEAD</code> matches the resolved <code>head_sha</code> and the working tree is clean. With <code>--sandbox docker</code>, Kineti materializes and verifies the exact <code>head_sha</code> Git tree via <code>git ls-tree -r -z</code> + <code>git cat-file --batch</code> (immune to PR <code>.gitattributes</code> <code>export-ignore</code>/<code>export-subst</code>, excluding <code>.git/</code> and rejecting escaping symlinks), requires an immutable digest-pinned image (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code> in base-branch <code>sandbox.image</code> or <code>--sandbox-image</code>), runs with <code>--network=none</code>, <code>--read-only</code>, <code>--cap-drop=ALL</code>, bounded writable <code>/tmp</code> tmpfs build outputs, and zero host credentials (dependencies come from the pinned image or vendored in-repo), and logs explicit cleanup intent/outcomes in <code>.kineti/sandbox-cleanup.jsonl</code> (surfacing exit <code>3</code> with manual cleanup commands on cleanup failure).</li>
         <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist and Unix resource limits.</li>
         <li><strong>Polyglot test-tampering diff scanner:</strong> Scans shell-free <code>git diff --unified=0 --no-color &lt;base&gt;...&lt;head&gt;</code> (hardened against <code>diff.noprefix=true</code>, inline/multi-line block-comment smuggling, and spaced filenames) and returns structured <code>{file, line, rule, snippet}</code> findings (exit <code>1</code>) for:
           <ul>

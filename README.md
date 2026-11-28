@@ -126,12 +126,18 @@ kineti setup --goal "Ship verified pull requests" \
 
 On a clean checkout matching the PR's head commit, run `kineti review` (auto-detects your default base branch, locks `.kineti/gate.json` from the resolved `base_sha`, runs checks with scrubbed credentials, writes `.kineti/pr-audit.json`, `.kineti/pr-summary.md`, and `.kineti/pr-investigation.json`, and prints a readable blocker report in terminals or `kineti-cli-v1` JSON when piped/`--json`). Fixed rules decide pass or fail; an optional `--explainer` or MCP agent (`kineti_pr_investigate`) investigates and explains without altering the signed verdict.
 
+To verify a PR directly from `main` or a fresh clone without checking out PR code into your working tree, add `--sandbox docker`. Kineti materializes and SHA-256-verifies the exact `head_sha` Git tree via `git ls-tree` + `git cat-file --batch` (never `git archive`, so PR `.gitattributes` `export-ignore`/`export-subst` cannot strip tests or alter files), mounts it read-only (`/workspace:ro`) with no `.git/` directory into a digest-pinned (`<name>@sha256:<64-hex>`) `--network=none` container with bounded writable `/tmp` tmpfs build outputs (`CARGO_TARGET_DIR`, `TMPDIR`, `HOME`, `GOCACHE`), zero host credentials, and explicit cleanup tracking in `.kineti/sandbox-cleanup.jsonl` (dependencies must come from the pinned image or be vendored in-repo; cleanup failures exit `3` with exact manual cleanup commands rather than assuming `Drop` succeeds).
+
 ```sh
 # 1-step PR verification on the current PR branch (auto-detects base branch)
 kineti review
 
-# Or target a GitHub PR number/URL (requires clean checkout matching PR head commit)
+# Target a GitHub PR number/URL on a clean checkout matching the PR head commit
 kineti review 123
+
+# Or verify a PR from main / fresh clone in a digest-pinned, --network=none Docker sandbox
+# (requires `sandbox.image` pinned by @sha256:... in base-branch .kineti/gate.json or --sandbox-image)
+kineti review 123 --sandbox docker
 ```
 
 ### 3. Underlying Verification Primitives & Additional Commands
