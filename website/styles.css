@@ -455,9 +455,10 @@ summary:focus-visible {
 
 .advisory-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
   margin-bottom: 6px;
 }
 
@@ -523,6 +524,23 @@ summary:focus-visible {
 
 .two-col .col-action {
   margin-top: 16px;
+}
+
+.plain-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink-soft);
+  max-width: 52ch;
+}
+
+.plain-list strong {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 /* Single-Line Install Workbench */
