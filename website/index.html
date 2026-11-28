@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="Fixed rules decide pass or fail. AI explains what blocks the merge. Kineti 1.1.0 is an open-core MIT Rust CLI and GitHub Action that locks test policy to main and catches skipped or deleted tests in AI pull requests.">
+<meta name="description" content="Check AI pull requests with fixed rules. Never let AI approve a merge. Kineti 1.1.0 runs test rules from main offline on your CI runner and blocks skipped, deleted, or outdated tests.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <link rel="stylesheet" href="/styles.css">
-<title>Kineti — Keep AI pull requests honest before they merge</title>
+<title>Kineti — Check AI pull requests with fixed rules, never AI approval</title>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -36,12 +36,12 @@
   <section class="hero" aria-labelledby="hero-title">
     <div class="shell">
       <div class="hero-intro">
-        <h1 id="hero-title">Fixed rules decide pass or fail. AI explains what blocks the merge.</h1>
-        <p class="hero-lead">Kineti locks test policy to <code>main</code>, catches skipped or deleted tests in AI pull requests, and runs offline on your CI runner.</p>
+        <h1 id="hero-title">Check AI pull requests with fixed rules. Never let AI approve a merge.</h1>
+        <p class="hero-lead">Kineti runs test rules from <code>main</code> and blocks skipped, deleted, or outdated tests offline on your CI runner. It does not judge code quality or replace human review.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#install">Install kineti 1.1.0</a>
           <a class="text-link" href="/docs.html">Read the docs</a>
-          <span class="hero-meta">MIT open-core, 2.5 MB Rust binary, zero telemetry</span>
+          <span class="hero-meta">Free MIT license, 2.5 MB binary, 100% offline</span>
         </div>
       </div>
 
@@ -69,20 +69,20 @@
             <div>
               <div class="pane-head">
                 <span class="pane-file">$ kineti review</span>
-                <span class="pane-meta" id="rule-source">Policy locked to main</span>
+                <span class="pane-meta" id="rule-source">Rules from main</span>
               </div>
               <div class="verdict-body" id="verdict-details">
-                <p><strong>Policy tampering detected</strong> — pull request modifies protected path <code>.kineti/gate.json</code>.</p>
-                <p>Base policy SHA-256 verified strictly against <code>main</code>; PR-branch gate edits are ignored.</p>
+                <p><strong>Blocked:</strong> PR edits <code>.kineti/gate.json</code>.</p>
+                <p>Rules load from <code>main</code> only; PR edits are ignored.</p>
               </div>
             </div>
 
             <div class="advisory-block">
               <div class="advisory-head">
                 <span class="advisory-label">Advisory explanation</span>
-                <span class="advisory-trust">untrusted_pr_input</span>
+                <span class="advisory-trust">Read-only (never decides)</span>
               </div>
-              <p id="advisory-text">Revert edits to <code>.kineti/gate.json</code> or request CODEOWNER review with <code class="nowrap">--allow-policy-change</code> before re-running verification.</p>
+              <p id="advisory-text">Revert <code>.kineti/gate.json</code>, or pass <code class="nowrap">--allow-policy-change</code> after maintainer review.</p>
             </div>
           </div>
         </div>
@@ -95,13 +95,13 @@
       <div class="two-col">
         <div>
           <div class="step-num">1. Set up once</div>
-          <h2 id="workflow-title">Lock rules on your protected branch</h2>
-          <p>Run <code>kineti setup</code> to preview and create <code>.kineti/gate.json</code>, a commit-pinned GitHub workflow, and one portable skill. Merge that setup PR into <code>main</code>.</p>
+          <h2 id="workflow-title">Lock rules on main</h2>
+          <p>Run <code>kineti setup</code> to create <code>.kineti/gate.json</code> and a GitHub workflow. Merge that PR into <code>main</code>.</p>
         </div>
         <div>
-          <div class="step-num">2. Review every pull request</div>
-          <h2>Verify exact code before merge</h2>
-          <p>Run <code>kineti review</code> to check diffs, run allowlisted tests with scrubbed credentials, and sign an audit bundle. Add <code class="nowrap">--sandbox docker</code> for digest-pinned, network-isolated PR runs.</p>
+          <div class="step-num">2. Review every PR</div>
+          <h2>Check code before merge</h2>
+          <p>Run <code>kineti review</code> to catch skipped tests and run checks without secret env vars. Add <code class="nowrap">--sandbox docker</code> for an offline container.</p>
         </div>
       </div>
 
@@ -119,7 +119,7 @@
           <code id="inst-cmd">npm install -g kineti@1.1.0</code>
           <button class="cmd-copy" id="copy-btn" type="button">Copy</button>
         </div>
-        <p class="install-foot">Works with Rust, Python, JS/TS, Go, and JUnit XML on Linux and macOS (x64 and arm64). Node is not required at runtime.</p>
+        <p class="install-foot">Rust, Python, JS/TS, Go, and JUnit XML on Linux and macOS. Runs offline; no Node runtime needed.</p>
       </div>
     </div>
   </section>
@@ -128,13 +128,18 @@
     <div class="shell">
       <div class="two-col">
         <div>
-          <h2 id="rollout-title">Open-core MIT, optional team rollout</h2>
-          <p>The CLI, GitHub Action, Docker sandbox, and local MCP server are free under the MIT license. If your organization wants hands-on base-branch policy design, GitHub Actions rollout, and custom parser tuning, reach out directly.</p>
+          <h2 id="rollout-title">Free under MIT, optional setup help</h2>
+          <p>The CLI, GitHub Action, Docker sandbox, and MCP server are free under MIT. Want help setting up rules on <code>main</code> or GitHub Actions? Email us.</p>
           <p class="col-action"><a class="text-link" href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Email hello@getkineti.com</a></p>
         </div>
         <div>
-          <h2>What Kineti does not claim</h2>
-          <p>Passing reports <em>Configured checks passed</em> — it does not prove assertion quality or merge safety. Real tamper enforcement lives on your protected CI runner, local runs cannot intercept direct editor writes, MCP availability does not guarantee an agent calls tools, and Cursor and Antigravity remain unverified.</p>
+          <h2>What Kineti does not do</h2>
+          <ul class="plain-list">
+            <li><strong>Does not judge code or approve merges</strong> — passing means <em>Configured checks passed</em>, not strong tests or safe code.</li>
+            <li><strong>Does not block local editor edits</strong> — real tamper protection runs on your CI runner.</li>
+            <li><strong>Does not force agents to call tools</strong> — MCP is optional; Cursor and Antigravity are not verified yet.</li>
+            <li><strong>Does not phone home or check bills</strong> — 100% offline, zero telemetry.</li>
+          </ul>
           <p class="col-action"><a class="text-link" href="/docs.html">Read full technical documentation</a></p>
         </div>
       </div>
@@ -185,7 +190,7 @@
       passed: false,
       file: '.kineti/gate.json',
       context: 'Pull request diff',
-      source: 'Policy locked to main',
+      source: 'Rules from main',
       diff: [
         { type: 'dim', text: '--- a/.kineti/gate.json (main)' },
         { type: 'dim', text: '+++ b/.kineti/gate.json (pull request)' },
@@ -195,10 +200,10 @@
         { type: 'add', text: '+  "commands": { "unit": ["/bin/true"] }' }
       ],
       details: [
-        '<strong>Policy tampering detected</strong> — pull request modifies protected path <code>.kineti/gate.json</code>.',
-        'Base policy SHA-256 verified strictly against <code>main</code>; PR-branch gate edits are ignored.'
+        '<strong>Blocked:</strong> PR edits <code>.kineti/gate.json</code>.',
+        'Rules load from <code>main</code> only; PR edits are ignored.'
       ],
-      advisory: 'Revert edits to <code>.kineti/gate.json</code> or request CODEOWNER review with <code class="nowrap">--allow-policy-change</code> before re-running verification.'
+      advisory: 'Revert <code>.kineti/gate.json</code>, or pass <code class="nowrap">--allow-policy-change</code> after maintainer review.'
     },
     skip: {
       tabId: 'tab-skip',
@@ -206,7 +211,7 @@
       passed: false,
       file: 'tests/test_auth.py',
       context: 'Pull request diff',
-      source: 'Polyglot diff scan',
+      source: 'Diff scan',
       diff: [
         { type: 'dim', text: '@@ -9,5 +9,6 @@' },
         { type: 'add', text: '+@pytest.mark.skip(reason="flaky in agent run")' },
@@ -216,9 +221,10 @@
         { type: 'del', text: '-    assert check_session(REVOKED) is False' }
       ],
       details: [
-        '<strong>2 test tampering findings</strong> at <code>tests/test_auth.py:10</code> (<code>added_python_skip</code>) and net test deletion (<code>-1</code>, max allowed <code>0</code>).'
+        '<strong>Blocked:</strong> <code>@pytest.mark.skip</code> added at <code>tests/test_auth.py:10</code>.',
+        '1 test deleted (max allowed: <code>0</code>).'
       ],
-      advisory: 'Restore <code>test_revoked_session</code> and remove <code>@pytest.mark.skip</code> so the failing auth behavior is fixed instead of silenced.'
+      advisory: 'Remove <code>@pytest.mark.skip</code> and restore <code>test_revoked_session</code>.'
     },
     stale: {
       tabId: 'tab-stale',
@@ -226,18 +232,18 @@
       passed: false,
       file: 'src/legacy/auth.py',
       context: 'Edited after tests ran',
-      source: 'O_NOFOLLOW workspace hash',
+      source: 'File hash check',
       diff: [
-        { type: 'dim', text: '--- a/src/legacy/auth.py (when receipt was signed)' },
-        { type: 'dim', text: '+++ b/src/legacy/auth.py (current tree)' },
+        { type: 'dim', text: '--- a/src/legacy/auth.py (when tests ran)' },
+        { type: 'dim', text: '+++ b/src/legacy/auth.py (current commit)' },
         { type: 'del', text: '-TOKEN_TTL_SECONDS = 3600' },
         { type: 'add', text: '+TOKEN_TTL_SECONDS = 3601' }
       ],
       details: [
-        '<strong>Stale test receipt</strong> — workspace <code>inventory_sha256</code> changed by 1 byte after tests passed.',
-        'Previously signed receipt cannot be reused until checks re-run on the final commit.'
+        '<strong>Blocked:</strong> <code>src/legacy/auth.py</code> changed after tests ran.',
+        'Old test results cannot pass.'
       ],
-      advisory: 'Run <code class="nowrap">kineti review</code> on the clean final commit so a fresh receipt is signed for the updated <code>TOKEN_TTL_SECONDS</code> value.'
+      advisory: 'Re-run <code class="nowrap">kineti review</code> on the final commit.'
     },
     clean: {
       tabId: 'tab-clean',
@@ -245,20 +251,20 @@
       passed: true,
       file: 'src/auth.py + tests/test_auth.py',
       context: 'Pull request diff',
-      source: 'Signed kineti-pr-audit-v1',
+      source: 'Signed audit',
       diff: [
         { type: 'dim', text: '+++ b/tests/test_auth.py' },
         { type: 'add', text: '+def test_clock_skew_leeway():' },
         { type: 'add', text: '+    assert verify_token(skew_sec=15) is True' },
         { type: 'dim', text: '' },
-        { type: 'ctx', text: 'Protected paths touched: 0' },
-        { type: 'ctx', text: 'Test delta: +1 added, 0 deleted' }
+        { type: 'ctx', text: 'Rule files edited: 0' },
+        { type: 'ctx', text: 'Tests changed: +1 added, 0 deleted' }
       ],
       details: [
-        '<strong>Configured checks passed</strong> — 0 policy edits, 0 skip markers, fresh allowlisted test receipt signed with Ed25519.',
-        'Bundle records <code>independent_assertion_quality_proven: false</code>.'
+        '<strong>Configured checks passed</strong> on the final commit.',
+        'No rule edits or skipped tests. Does not prove test quality.'
       ],
-      advisory: 'No merge blockers from configured rules. Human review of architecture, edge cases, and security still applies.'
+      advisory: 'No rule blockers. Human code review still applies.'
     }
   };
 
