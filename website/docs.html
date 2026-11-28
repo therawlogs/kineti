@@ -21,7 +21,7 @@
         <svg viewBox="0 0 24 24" fill="none"><path d="M4 5h4v14H4V5zm10 0h6v5h-3V8h-3V5zm3 9h3v5h-6v-3h3v-2z" fill="#f6f5f0"/><path d="M10.5 13l2.5 2.5 5.5-6" stroke="#22c57e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </span>
       <span>kineti</span>
-      <span class="brand-ver">1.0 · MIT</span>
+      <span class="brand-ver">1.1 · MIT</span>
     </a>
     <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="docs-nav" aria-label="Open navigation">☰</button>
     <nav class="nav" id="docs-nav" aria-label="Main navigation">
@@ -50,13 +50,13 @@
   </aside>
 
   <main id="main" class="docs-main">
-    <p class="section-label">Technical Reference · Kineti 1.0.1 (Open-Core MIT)</p>
+    <p class="section-label">Technical Reference · Kineti 1.1.0 (Open-Core MIT)</p>
     <h1>AI-PR verification &amp; anti-tampering gate.</h1>
     <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code>--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive Ed25519-signed <code>kineti-pr-audit-v1</code> bundles.</p>
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
-      <p>Kineti <code>1.0.1</code> ships as a single offline MIT-licensed Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime.</p>
+      <p>Kineti <code>1.1.0</code> ships as a single offline MIT-licensed Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime.</p>
 
       <div class="code-wrap">
         <div class="code-head">
@@ -71,7 +71,7 @@
       </div>
 
       <div class="callout">
-        <strong>Cargo &amp; npm <code>1.0.1</code> are live:</strong> Install directly via <code>cargo install kineti-cli --version '=1.0.1' --locked</code> (<a href="https://crates.io/crates/kineti-cli/1.0.1" rel="noopener noreferrer">crates.io</a>) or <code>npm install -g kineti@1.0.1</code> (<a href="https://www.npmjs.com/package/kineti/v/1.0.1" rel="noopener noreferrer">npm</a>), or download verified archives from <a href="https://github.com/therawlogs/kineti/releases/tag/v1.0.1" rel="noopener noreferrer">GitHub Release v1.0.1</a>. Published installs are verified across <code>linux-x64</code>, <code>linux-arm64</code>, <code>darwin-x64</code>, and <code>darwin-arm64</code>. Historical <code>0.6.1</code> packages remain retired (yanked on crates.io, deprecated on npm).
+        <strong>Cargo &amp; npm <code>1.1.0</code> are live:</strong> Install directly via <code>cargo install kineti-cli --version '=1.1.0' --locked</code> (<a href="https://crates.io/crates/kineti-cli/1.1.0" rel="noopener noreferrer">crates.io</a>) or <code>npm install -g kineti@1.1.0</code> (<a href="https://www.npmjs.com/package/kineti/v/1.1.0" rel="noopener noreferrer">npm</a>), or download verified archives from <a href="https://github.com/therawlogs/kineti/releases/tag/v1.1.0" rel="noopener noreferrer">GitHub Release v1.1.0</a>. Published installs are verified across <code>linux-x64</code>, <code>linux-arm64</code>, <code>darwin-x64</code>, and <code>darwin-arm64</code>. Historical <code>0.6.1</code> packages remain retired (yanked on crates.io, deprecated on npm).
       </div>
 
       <p>Set up a repository in one preview-first command (Kineti never invents a goal, never silently guesses required policy, and runs zero tests during setup):</p>
@@ -229,7 +229,7 @@ kineti pr-check \
 
     <section class="docs-section" id="ci">
       <h2>5. One-Command Setup, Participating CI &amp; GitHub Action (<code>kineti setup</code> &amp; <code>action.yml</code>)</h2>
-      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.0.1 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter, optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
+      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.1.0 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter, optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
       <div class="code-wrap">
         <div class="code-head">
           <span>.github/workflows/kineti-pr-gate.yml (generated by kineti setup)</span>
@@ -250,12 +250,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install and SHA-256 verify native kineti 1.0.1 binary
+      - name: Install and SHA-256 verify native kineti 1.1.0 binary
         id: install-kineti
-        # Generated by `kineti setup`: verifies kineti-1.0.1.tgz SHA-256 and package/checksums.json
+        # Generated by `kineti setup`: verifies kineti-1.1.0.tgz SHA-256 and package/checksums.json
         run: echo "Run kineti setup --goal '...' --apply to generate the full verified install step"
       - name: Run Kineti PR Verification Gate
-        uses: therawlogs/kineti@de407ee559d4828e390e166fc30cbbf4c79fa43c
+        uses: therawlogs/kineti@3d70566f5c64c71eef48c37354d0686c202c71d3
         with:
           executable: ${{ steps.install-kineti.outputs.bin }}
           executable-sha256: ${{ steps.install-kineti.outputs.sha256 }}
@@ -367,7 +367,7 @@ jobs:
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>
       <div class="callout">
-        <strong>Open-Core (MIT) + Founding Team Pilot:</strong> The Kineti <code>1.0.1</code> CLI, <code>action.yml</code>, and offline demo are open-core under the MIT License. Want Week 1 hands-on org rollout, custom base-branch policy design, and ongoing tuning? Email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or review <a href="/#pilot">pilot options</a>.
+        <strong>Open-Core (MIT) + Founding Team Pilot:</strong> The Kineti <code>1.1.0</code> CLI, <code>action.yml</code>, and offline demo are open-core under the MIT License. Want Week 1 hands-on org rollout, custom base-branch policy design, and ongoing tuning? Email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or review <a href="/#pilot">pilot options</a>.
       </div>
     </section>
   </main>
@@ -375,7 +375,7 @@ jobs:
 
 <footer class="site-footer" style="border-top:1px solid var(--line)">
   <div class="shell footer-inner">
-    <span>© 2026 Kineti · Open-Core MIT (v1.0.1) · Updated November 28, 2026</span>
+    <span>© 2026 Kineti · Open-Core MIT (v1.1.0) · Updated November 28, 2026</span>
     <div class="footer-links">
       <a href="/">Home</a>
       <a href="/terms.html">Terms</a>
