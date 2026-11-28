@@ -37,6 +37,12 @@ pub struct Run {
     pub allow_ignored: bool,
     /// Optional minimum passed test count floor.
     pub min_passed: Option<u64>,
+    /// Optional base-branch .kineti/gate.json SHA-256 digest bound into the receipt.
+    pub base_policy_sha256: Option<String>,
+    /// Optional git head commit SHA bound into the receipt.
+    pub head_sha: Option<String>,
+    /// Optional execution profile override ("ci", "sandbox", or "local").
+    pub execution_profile: Option<String>,
 }
 
 fn pem(label: &str, der: &[u8]) -> String {
@@ -583,9 +589,87 @@ fn wait_control_supported() -> Result<()> {
         Ok(())
     }
 }
+/// Detect the active execution profile ("ci", "sandbox", or "local").
+pub fn detect_execution_profile() -> String {
+    if std::env::var("KINETI_SANDBOX").ok().as_deref() == Some("1") {
+        "sandbox".to_owned()
+    } else if std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
+        || std::env::var("CI").ok().as_deref() == Some("true")
+    {
+        "ci".to_owned()
+    } else {
+        "local".to_owned()
+    }
+}
+
+/// Report the active network isolation policy for subprocess execution.
+pub fn network_policy() -> &'static str {
+    if std::env::var("KINETI_NETWORK_ISOLATED").ok().as_deref() == Some("1") {
+        "isolated"
+    } else {
+        "unrestricted"
+    }
+}
+
+const SAFE_CHILD_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "TERM",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "NODE_ENV",
+    "NODE_PATH",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "RUST_BACKTRACE",
+    "LLVM_PROFILE_FILE",
+    "NO_COLOR",
+    "CI",
+];
+
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "KEY",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+        "SESSION",
+    ]
+    .iter()
+    .any(|s| upper.contains(s))
+}
+
 /// Execute exact argv with one deadline for child status and both output EOFs.
 /// Cleanup has a separate one-second bound; escaped descendants are not contained.
 pub fn execute(root: &Path, argv: &[String], timeout: u64) -> Result<(Option<i32>, String, bool)> {
+    execute_scrubbed(root, argv, timeout, &[])
+}
+
+/// Execute exact argv with credential scrubbing (`env_clear` + allowlist) and Unix resource limits.
+pub fn execute_scrubbed(
+    root: &Path,
+    argv: &[String],
+    timeout: u64,
+    extra_env_keys: &[String],
+) -> Result<(Option<i32>, String, bool)> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     wait_control_supported()?;
     let program = if argv[0].contains('/') && !Path::new(&argv[0]).is_absolute() {
@@ -598,15 +682,52 @@ pub fn execute(root: &Path, argv: &[String], timeout: u64) -> Result<(Option<i32
     } else {
         PathBuf::from(&argv[0])
     };
-    let child = Command::new(&program)
-        .arg0(&argv[0])
+    let mut cmd = Command::new(&program);
+    cmd.arg0(&argv[0])
         .args(&argv[1..])
         .current_dir(root)
+        .env_clear()
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+
+    for key in SAFE_CHILD_ENV_KEYS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    for key in extra_env_keys {
+        if !is_secret_env_name(key) {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+
+    unsafe {
+        cmd.pre_exec(|| {
+            // Prevent core dumps that could leak process memory.
+            let zero_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero_core);
+
+            // Cap open file descriptors at 4096 when the soft limit is higher.
+            let mut nofile = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) == 0 && nofile.rlim_cur > 4096 {
+                nofile.rlim_cur = 4096;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(error) => return Ok((Some(127), format!("command did not start: {error}"), false)),
@@ -706,76 +827,176 @@ pub fn execute(root: &Path, argv: &[String], timeout: u64) -> Result<(Option<i32
 }
 /// Record an observed command and bind it to exact declared/native inputs.
 pub fn run(root: &Path, opts: Run) -> Result<Value> {
-    let parser_mode = if opts.parser.is_empty() {
-        "auto"
-    } else {
-        opts.parser.as_str()
-    };
-    if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser_mode) {
-        return store::fail(2, format!("invalid parser: {parser_mode}"));
-    }
-    if opts.min_passed.is_some_and(|n| n == 0 || n > MAX_SAFE_INT) {
-        return store::fail(2, "min_passed must be 1..=9007199254740991");
-    }
-    if opts.label.is_empty()
-        || opts.argv.is_empty()
-        || opts.argv[0].is_empty()
-        || opts.argv.iter().any(|s| s.contains('\0'))
-        || opts.timeout == 0
-        || opts.timeout > 86400
-        || !["test", "check", "package"].contains(&opts.kind.as_str())
-    {
-        return store::fail(2, "invalid run options");
-    }
-    if opts.kind == "test" && opts.tests.is_empty() {
-        return store::fail(2, "test receipt requires --required-test");
-    }
-    let configured_min = if opts.kind == "test" {
-        configured_min_passed(root, &opts.label)?
-    } else {
-        None
-    };
-    let effective_min_opt = match (opts.min_passed, configured_min) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    if opts.kind == "test" && parser_mode == "exit-code" && effective_min_opt.is_some() {
-        return store::fail(2, "min_passed is unsupported with exit-code parser");
-    }
-    let tests = files(root, &opts.tests)?;
-    if opts.kind == "test" && tests.as_array().unwrap().is_empty() {
-        return store::fail(2, "test inventory is empty");
-    }
-    let artifacts = files(root, &opts.artifacts)?;
-    let before = store::inventory(root)?;
-    let before_digest = store::inventory_digest(&before)?;
-    let before_count = before.as_array().map_or(0, Vec::len);
-    let runtime_before = runtime(root, &opts.argv)?;
-    let mut environment = json!({});
-    let env_pattern = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
-    for name in opts.env.iter().chain(["PATH".to_string()].iter()) {
-        if !env_pattern.is_match(name)
-            || ["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"]
-                .iter()
-                .any(|s| name.to_uppercase().contains(s))
-        {
-            return store::fail(2, "invalid or secret-like environment input");
+    run_core(root, opts).0
+}
+
+/// Run a supervised command and return `(Result<Value>, captured_output)` so callers can inspect logs on failure.
+pub fn run_with_output(root: &Path, opts: Run) -> (Result<Value>, String) {
+    run_core(root, opts)
+}
+
+fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
+    let mut captured_output = String::new();
+    let res = (|| -> Result<Value> {
+        let parser_mode = if opts.parser.is_empty() {
+            "auto"
+        } else {
+            opts.parser.as_str()
+        };
+        if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser_mode) {
+            return store::fail(2, format!("invalid parser: {parser_mode}"));
         }
-        environment[name] = json!(env_digest(name)?);
-    }
-    store::state(root)?;
-    let (key, public) = keys(root)?;
-    let (exit, output, truncated) = execute(root, &opts.argv, opts.timeout)?;
-    let stable = store::inventory(root)? == before
-        && runtime(root, &opts.argv)? == runtime_before
-        && environment
-            .as_object()
-            .unwrap()
+        if opts.min_passed.is_some_and(|n| n == 0 || n > MAX_SAFE_INT) {
+            return store::fail(2, "min_passed must be 1..=9007199254740991");
+        }
+        if opts.label.is_empty()
+            || opts.argv.is_empty()
+            || opts.argv[0].is_empty()
+            || opts.argv.iter().any(|s| s.contains('\0'))
+            || opts.timeout == 0
+            || opts.timeout > 86400
+            || !["test", "check", "package"].contains(&opts.kind.as_str())
+        {
+            return store::fail(2, "invalid run options");
+        }
+        if opts.kind == "test" && opts.tests.is_empty() {
+            return store::fail(2, "test receipt requires --required-test");
+        }
+        let configured_min = if opts.kind == "test" {
+            configured_min_passed(root, &opts.label)?
+        } else {
+            None
+        };
+        let effective_min_opt = match (opts.min_passed, configured_min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if opts.kind == "test" && parser_mode == "exit-code" && effective_min_opt.is_some() {
+            return store::fail(2, "min_passed is unsupported with exit-code parser");
+        }
+        let tests = files(root, &opts.tests)?;
+        if opts.kind == "test" && tests.as_array().unwrap().is_empty() {
+            return store::fail(2, "test inventory is empty");
+        }
+        let artifacts = files(root, &opts.artifacts)?;
+        let before = store::inventory(root)?;
+        let before_digest = store::inventory_digest(&before)?;
+        let before_count = before.as_array().map_or(0, Vec::len);
+        let runtime_before = runtime(root, &opts.argv)?;
+        let mut environment = json!({});
+        let env_pattern = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
+        for name in opts.env.iter().chain(["PATH".to_string()].iter()) {
+            if !env_pattern.is_match(name)
+                || ["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"]
+                    .iter()
+                    .any(|s| name.to_uppercase().contains(s))
+            {
+                return store::fail(2, "invalid or secret-like environment input");
+            }
+            environment[name] = json!(env_digest(name)?);
+        }
+        store::state(root)?;
+        let (key, public) = keys(root)?;
+        let execution_profile = opts
+            .execution_profile
+            .clone()
+            .unwrap_or_else(detect_execution_profile);
+        let net_policy = network_policy();
+        let (exit, output, truncated) =
+            execute_scrubbed(root, &opts.argv, opts.timeout, &opts.env)?;
+        captured_output = output.clone();
+        let stable = store::inventory(root)? == before
+            && runtime(root, &opts.argv)? == runtime_before
+            && environment
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(k, v)| env_digest(k).ok().as_deref() == v.as_str());
+        let (observed, verification) = evaluate_test_output(
+            parser_mode,
+            &output,
+            truncated,
+            &opts.kind,
+            effective_min_opt,
+            opts.allow_ignored,
+            tests,
+        );
+        let passed = exit == Some(0) && stable && observed && !truncated;
+        let dependencies = files(
+            root,
+            &[
+                "Cargo.lock",
+                "core-native/Cargo.lock",
+                "package-lock.json",
+                "bun.lock",
+            ]
             .iter()
-            .all(|(k, v)| env_digest(k).ok().as_deref() == v.as_str());
-    let (observed, verification) = if opts.kind == "test" && parser_mode == "exit-code" {
+            .filter(|p| root.join(p).is_file())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        )?;
+        let mut receipt = json!({
+            "receipt_version": 3,
+            "encoding": "kineti-canonical-v2",
+            "run_id": store::nonce()?,
+            "at": store::now(),
+            "label": opts.label,
+            "cmd": opts.argv.join(" "),
+            "exit_code": exit,
+            "result_kind": opts.kind,
+            "outcome": if passed { "passed" } else { "failed" },
+            "fingerprint": before_digest.as_str(),
+            "manifest": {
+                "command": opts.argv,
+                "inventory_sha256": before_digest.as_str(),
+                "inventory_count": before_count,
+                "dependencies": dependencies,
+                "environment": environment,
+                "runtime": runtime_before,
+                "artifacts": artifacts,
+                "session_ref": std::env::var("KINETI_SESSION_ID").ok(),
+                "execution_profile": execution_profile,
+                "credential_scrubbing": true,
+                "network_policy": net_policy,
+                "parser_mode": parser_mode,
+                "base_policy_sha256": opts.base_policy_sha256,
+                "head_sha": opts.head_sha,
+            },
+            "verification": verification,
+            "mutated_during_run": !stable,
+            "issuer_key": public,
+        });
+        receipt["signature"] =
+            json!(STANDARD.encode(key.sign(unsigned(&receipt)?.as_bytes()).to_bytes()));
+        let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
+        store::lines(&root.join(".kineti/evidence.jsonl"))?;
+        store::append(&root.join(".kineti/evidence.jsonl"), &receipt)?;
+        if !passed {
+            return Err(Error(
+            1,
+            format!(
+                "command evidence recorded but failed: exit={exit:?}, stable={stable}, output_supported={observed}"
+            ),
+        ));
+        }
+        Ok(receipt)
+    })();
+    (res, captured_output)
+}
+
+/// Shared two-tier output verification used by both host `receipt::run` and `sandbox` execution.
+pub(crate) fn evaluate_test_output(
+    parser_mode: &str,
+    output: &str,
+    truncated: bool,
+    kind: &str,
+    effective_min_opt: Option<u64>,
+    allow_ignored: bool,
+    tests: Value,
+) -> (bool, Value) {
+    if kind == "test" && parser_mode == "exit-code" {
         (
             true,
             json!({
@@ -791,18 +1012,17 @@ pub fn run(root: &Path, opts: Run) -> Result<Value> {
             }),
         )
     } else {
-        let parsed = summary(&output, parser_mode);
+        let parsed = summary(output, parser_mode);
         let min_passed = effective_min_opt.unwrap_or(1);
-        let observed = opts.kind != "test"
-            || parsed.is_some_and(|(p, f, s)| {
-                p >= min_passed && f == 0 && (s == 0 || opts.allow_ignored)
-            });
+        let observed = kind != "test"
+            || parsed
+                .is_some_and(|(p, f, s)| p >= min_passed && f == 0 && (s == 0 || allow_ignored));
         (
             observed,
             json!({
                 "parser": "kineti-native-summary-v1",
-                "count_observed": opts.kind == "test" && parsed.is_some(),
-                "allow_ignored": opts.allow_ignored,
+                "count_observed": kind == "test" && parsed.is_some(),
+                "allow_ignored": allow_ignored,
                 "min_passed": effective_min_opt,
                 "status": if observed { "valid" } else { "unsupported" },
                 "passed": parsed.map(|v| v.0),
@@ -813,61 +1033,9 @@ pub fn run(root: &Path, opts: Run) -> Result<Value> {
                 "truncated": truncated,
             }),
         )
-    };
-    let passed = exit == Some(0) && stable && observed && !truncated;
-    let dependencies = files(
-        root,
-        &[
-            "Cargo.lock",
-            "core-native/Cargo.lock",
-            "package-lock.json",
-            "bun.lock",
-        ]
-        .iter()
-        .filter(|p| root.join(p).is_file())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>(),
-    )?;
-    let mut receipt = json!({
-        "receipt_version": 3,
-        "encoding": "kineti-canonical-v2",
-        "run_id": store::nonce()?,
-        "at": store::now(),
-        "label": opts.label,
-        "cmd": opts.argv.join(" "),
-        "exit_code": exit,
-        "result_kind": opts.kind,
-        "outcome": if passed { "passed" } else { "failed" },
-        "fingerprint": before_digest.as_str(),
-        "manifest": {
-            "command": opts.argv,
-            "inventory_sha256": before_digest.as_str(),
-            "inventory_count": before_count,
-            "dependencies": dependencies,
-            "environment": environment,
-            "runtime": runtime_before,
-            "artifacts": artifacts,
-            "session_ref": std::env::var("KINETI_SESSION_ID").ok(),
-        },
-        "verification": verification,
-        "mutated_during_run": !stable,
-        "issuer_key": public,
-    });
-    receipt["signature"] =
-        json!(STANDARD.encode(key.sign(unsigned(&receipt)?.as_bytes()).to_bytes()));
-    let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
-    store::lines(&root.join(".kineti/evidence.jsonl"))?;
-    store::append(&root.join(".kineti/evidence.jsonl"), &receipt)?;
-    if !passed {
-        return Err(Error(
-            1,
-            format!(
-                "command evidence recorded but failed: exit={exit:?}, stable={stable}, output_supported={observed}"
-            ),
-        ));
     }
-    Ok(receipt)
 }
+
 /// Signature and freshness are separate. Legacy evidence remains readable without upgraded authority.
 pub fn check(root: &Path, label: &str, max_age: u64, expected: Option<&Value>) -> Result<Value> {
     check_kind(root, label, max_age, expected, false)
@@ -882,6 +1050,80 @@ pub(crate) fn check_with_policy(
     policy: &Value,
 ) -> Result<Value> {
     check_internal(root, label, max_age, expected, false, Some(policy))
+}
+
+/// Enforce 5-part receipt reuse binding:
+/// 1. Exact code (`inventory_sha256` + `head_sha`)
+/// 2. Exact base policy (`base_policy_sha256` + `parser_mode` + `min_passed` + `allow_ignored`)
+/// 3. Exact command (`manifest.command`)
+/// 4. Exact environment & execution boundary (`manifest.environment` + `execution_profile`)
+/// 5. Trusted producer (`issuer_key` in `trusted_producer_keys`, or local issuer only when `allow_local_reuse && expected_profile == "local"`)
+///
+/// Returns `Ok(Some(check_result))` only if all 5 bindings verify; otherwise `Ok(None)` so caller re-runs.
+#[allow(clippy::too_many_arguments)]
+pub fn can_reuse_receipt(
+    root: &Path,
+    label: &str,
+    expected_argv: &Value,
+    max_age: u64,
+    base_policy: &Value,
+    base_policy_sha256: &str,
+    head_sha: Option<&str>,
+    expected_profile: &str,
+    trusted_producer_keys: &[String],
+    allow_local_reuse: bool,
+) -> Result<Option<Value>> {
+    let checked = match check_with_policy(root, label, max_age, Some(expected_argv), base_policy) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let receipt = &checked["receipt"];
+    let manifest = &receipt["manifest"];
+
+    // 1. Exact code binding (`head_sha` when known; `inventory_sha256` already checked by `check_with_policy`).
+    if let Some(expected_head) = head_sha {
+        if manifest["head_sha"].as_str() != Some(expected_head) {
+            return Ok(None);
+        }
+    }
+
+    // 2. Exact base policy binding (`base_policy_sha256` + `parser_mode`).
+    if manifest["base_policy_sha256"].as_str() != Some(base_policy_sha256) {
+        return Ok(None);
+    }
+    let expected_parser = parse_policy_parser(base_policy, label)?.unwrap_or_else(|| "auto".into());
+    if manifest["parser_mode"].as_str() != Some(expected_parser.as_str()) {
+        return Ok(None);
+    }
+
+    // 3. Exact command binding (`manifest.command == expected_argv`, already verified by `check_with_policy`).
+    if &manifest["command"] != expected_argv {
+        return Ok(None);
+    }
+
+    // 4. Exact environment & execution profile binding.
+    if manifest["execution_profile"].as_str() != Some(expected_profile) {
+        return Ok(None);
+    }
+    if manifest["credential_scrubbing"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+
+    // 5. Trusted producer binding (`issuer_key`).
+    let Some(issuer_key) = receipt["issuer_key"].as_str() else {
+        return Ok(None);
+    };
+    let producer_trusted = if !trusted_producer_keys.is_empty() {
+        trusted_producer_keys.iter().any(|k| k == issuer_key)
+    } else {
+        // Without explicit external producer keys, only allow reuse in local profile when explicitly requested.
+        allow_local_reuse && expected_profile == "local"
+    };
+    if !producer_trusted {
+        return Ok(None);
+    }
+
+    Ok(Some(checked))
 }
 /// Evidence may describe successful operational commands without test authority.
 pub fn check_kind(

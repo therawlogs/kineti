@@ -26,6 +26,7 @@
     <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Open navigation">☰</button>
     <nav class="nav" id="site-nav" aria-label="Main navigation">
       <a href="#why">What it catches</a>
+      <a href="#value">Who it helps</a>
       <a href="#how-it-works">Pipeline</a>
       <a href="#install">Install</a>
       <a href="#pilot">Open-Core &amp; Pilot</a>
@@ -41,21 +42,21 @@
       <div class="hero-copy">
         <p class="section-label">Open-Core AI-PR Verification Gate</p>
         <h1 id="hero-title">Keep AI pull requests honest before they merge.</h1>
-        <p class="hero-lead">Lock test rules to <code>main</code>, catch skipped or deleted tests in PR diffs, and sign verifiable audit packs right on your Linux CI runner.</p>
+        <p class="hero-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Lock test policy to <code>main</code>, catch skipped or deleted tests in PR diffs, run checks with scrubbed credentials or an isolated digest-pinned Docker sandbox, and sign audit packs on your own Linux CI runner.</p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#install">Install Kineti 1.0 (MIT) →</a>
+          <a class="btn btn-primary" href="#install">Start with kineti setup →</a>
           <a class="btn btn-secondary" href="#pilot">Team Rollout</a>
         </div>
         <div class="hero-facts" aria-label="Architecture summary">
-          <span><i class="dot-pass" aria-hidden="true"></i> ~2.4 MB offline Rust binary</span>
-          <span><i class="dot-pass" aria-hidden="true"></i> MIT open-core CLI &amp; Action</span>
+          <span><i class="dot-pass" aria-hidden="true"></i> ~2.5 MB offline Rust binary</span>
+          <span><i class="dot-pass" aria-hidden="true"></i> 2 commands: setup + review</span>
           <span><i class="dot-pass" aria-hidden="true"></i> Zero code leaves your runner</span>
         </div>
       </div>
 
       <div class="sim-card" aria-label="Interactive pull request gate simulator">
         <div class="sim-topbar">
-          <span class="sim-title">kineti pr-check · live gate verdicts</span>
+          <span class="sim-title">kineti review · live gate verdicts</span>
           <span class="sim-status is-blocked" id="sim-badge">Blocked · exit 1</span>
         </div>
         <div class="sim-tabs" role="tablist" aria-label="Sample PR scenarios">
@@ -68,7 +69,7 @@
           <button class="sim-tab" type="button" role="tab" id="tab-stale" aria-selected="false" aria-controls="panel-stale" data-status="blocked" data-label="Blocked · exit 4">
             <small>03 · Freshness</small>Stale edit
           </button>
-          <button class="sim-tab" type="button" role="tab" id="tab-clean" aria-selected="false" aria-controls="panel-clean" data-status="passed" data-label="Passed · exit 0">
+          <button class="sim-tab" type="button" role="tab" id="tab-clean" aria-selected="false" aria-controls="panel-clean" data-status="passed" data-label="Configured checks passed · exit 0">
             <small>04 · Verified</small>Clean PR
           </button>
         </div>
@@ -81,7 +82,7 @@
 <span class="hl-del">-  "commands": { "unit": ["pytest", "-q", "tests/"] }</span>
 <span class="hl-add">+  "required_checks": [],</span>
 <span class="hl-add">+  "commands": { "unit": ["/bin/true"] }</span></pre>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD</span>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review</span>
 <span class="hl-del">BLOCKED (exit 1)</span> policy_tamper_detected=true · protected_path: .kineti/gate.json</pre>
         </div>
 
@@ -94,7 +95,7 @@
 
 <span class="hl-dim">+++ b/tests/billing.test.js</span>
 <span class="hl-add">+it.skip("rejects negative invoice", () =&gt; {});</span></pre>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD</span>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review</span>
 <span class="hl-del">BLOCKED (exit 1)</span> tamper_findings=3 · net_deleted_tests=1
   <span class="hl-warn">tests/test_auth.py:14</span> added_python_skip · <span class="hl-warn">tests/billing.test.js:9</span> added_js_skip_or_only</pre>
         </div>
@@ -110,10 +111,9 @@
         </div>
 
         <div class="sim-panel" role="tabpanel" id="panel-clean" aria-labelledby="tab-clean" hidden>
-          <p class="sim-caption">Clean PR passes allowlisted tests on the final commit and emits a signed compliance bundle.</p>
-          <pre class="sim-block"><span class="hl-cmd">$ kineti test run --label unit --required-test tests/test_auth.py --parser junit -- pytest --junitxml=/dev/stdout -q</span>
-<span class="hl-cmd">$ kineti pr-check --base-ref main --head-ref HEAD --require-ci --require-evidence unit</span></pre>
-          <pre class="sim-block"><span class="hl-add">PASSED (exit 0)</span> verdict=passed · schema=kineti-pr-audit-v1
+          <p class="sim-caption">Clean PR passes allowlisted tests under scrubbed credentials (or <code>--sandbox docker</code>) and emits a signed compliance bundle.</p>
+          <pre class="sim-block"><span class="hl-cmd">$ kineti review</span></pre>
+          <pre class="sim-block"><span class="hl-add">Configured checks passed (exit 0)</span> verdict=passed · schema=kineti-pr-audit-v1
   base_policy_sha256: verified against main · signature: Ed25519 (kineti-canonical-v2)</pre>
         </div>
       </div>
@@ -124,7 +124,8 @@
     <div class="shell">
       <div class="band-head">
         <p class="section-label">What It Catches</p>
-        <h2 id="why-title">Three shortcuts AI agents take on red PRs.</h2>
+        <h2 id="why-title">Standard CI trusts the PR branch. AI-only reviewers grade their own homework.</h2>
+        <p>When AI coding agents hit red tests, standard CI happily turns green if tests or workflows are weakened on the PR branch—and asking an LLM alone to say “safe to merge” is prompt-injectable and non-deterministic.</p>
       </div>
       <div class="pillars">
         <article class="pillar">
@@ -158,46 +159,85 @@
     </div>
   </section>
 
-  <section class="band band-alt" id="how-it-works" aria-labelledby="flow-title">
+  <section class="band band-alt" id="value" aria-labelledby="value-title">
+    <div class="shell">
+      <div class="band-head">
+        <p class="section-label">Who It Helps</p>
+        <h2 id="value-title">Built for developers, reviewers, and security teams.</h2>
+        <p>AI coding agents made opening PRs cheap—shifting the bottleneck to trusting and reviewing them.</p>
+      </div>
+      <div class="pillars">
+        <article class="pillar">
+          <div class="pillar-num">01 · DEVELOPERS</div>
+          <h3>Catch agent shortcuts before push</h3>
+          <p>Run <code>kineti setup</code> once and <code>kineti review</code> before pushing. Blocked runs emit <strong>What’s Blocking a Safe Merge</strong> plus a redacted <code>kineti-investigation-packet-v1</code> so you or your agent fix the root cause fast.</p>
+          <div class="catch-snippet">
+            <code>kineti setup → kineti review</code>
+            <span class="catch-exit">1-step UX</span>
+          </div>
+        </article>
+        <article class="pillar">
+          <div class="pillar-num">02 · REVIEWERS &amp; LEADS</div>
+          <h3>End test-cheating review toil</h3>
+          <p>Stop hunting through 40-file AI PRs for subtle <code>it.skip</code>, <code>#[ignore]</code>, or deleted <code>def test_*</code>. GitHub Step Summary shows exact <code>base_sha</code>, <code>file:line</code> blockers, and honest <code>Configured checks passed</code> status.</p>
+          <div class="catch-snippet">
+            <code>file:line blockers</code>
+            <span class="catch-exit">no rubber stamps</span>
+          </div>
+        </article>
+        <article class="pillar">
+          <div class="pillar-num">03 · COMPANIES &amp; SECURITY</div>
+          <h3>Safe AI scale, zero SaaS lock-in</h3>
+          <p>Runs offline on your own Linux runner (<code>contents: read</code>) with credential scrubbing, optional digest-pinned <code>--sandbox docker</code> isolation, <code>untrusted_pr_input</code> labels, and Ed25519-signed SOC 2 audit archives.</p>
+          <div class="catch-snippet">
+            <code>kineti-pr-audit-v1</code>
+            <span class="catch-exit">zero egress</span>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="how-it-works" aria-labelledby="flow-title">
     <div class="shell">
       <div class="band-head">
         <p class="section-label">Verification Pipeline</p>
-        <h2 id="flow-title">Four checks on every pull request.</h2>
-        <p>Tamper checks fail closed before untrusted PR test commands ever execute. <a href="/docs.html" style="text-decoration:underline">Read full reference →</a></p>
+        <h2 id="flow-title">Four deterministic checks on every pull request.</h2>
+        <p>Run <code>kineti setup</code> once per repo, merge to <code>main</code>, then run <code>kineti review</code> on every PR. <a href="/docs.html" style="text-decoration:underline">Read full reference →</a></p>
       </div>
 
       <div class="pipeline-grid">
         <article class="pipe-card">
           <div class="pipe-head">
             <span class="pipe-num">1</span>
-            <span class="pipe-tag">preflight</span>
+            <span class="pipe-tag">base-locked</span>
           </div>
           <h3>Lock base policy</h3>
-          <p>Loads <code>.kineti/gate.json</code> from <code>main</code> and scans the PR diff for tampering.</p>
+          <p>Loads <code>.kineti/gate.json</code> strictly from <code>base_sha</code> and scans the PR diff for tampering.</p>
         </article>
         <article class="pipe-card">
           <div class="pipe-head">
             <span class="pipe-num">2</span>
-            <span class="pipe-tag">supervised</span>
+            <span class="pipe-tag">isolated</span>
           </div>
-          <h3>Run allowlisted tests</h3>
-          <p>Executes exact <code>main</code> commands under a POSIX deadline and hashes the tree.</p>
+          <h3>Run scrubbed or sandboxed tests</h3>
+          <p>Executes exact <code>main</code> commands with scrubbed creds—or inside a digest-pinned <code>--network=none</code> Docker sandbox.</p>
         </article>
         <article class="pipe-card">
           <div class="pipe-head">
             <span class="pipe-num">3</span>
             <span class="pipe-tag">fail-closed</span>
           </div>
-          <h3>Verify receipts</h3>
-          <p><code>kineti ci</code> checks every required label for fresh, untampered evidence.</p>
+          <h3>Verify freshness &amp; receipts</h3>
+          <p>Enforces 5-part receipt reuse binding, exact <code>argv</code>, required tests, and streaming <code>O_NOFOLLOW</code> hashing.</p>
         </article>
         <article class="pipe-card">
           <div class="pipe-head">
             <span class="pipe-num">4</span>
-            <span class="pipe-tag">Ed25519</span>
+            <span class="pipe-tag">Ed25519 + AI</span>
           </div>
-          <h3>Sign audit bundle</h3>
-          <p>Outputs <code>kineti-pr-audit-v1</code> JSON and a Markdown GitHub Step Summary.</p>
+          <h3>Sign audit &amp; explain blockers</h3>
+          <p>Signs <code>kineti-pr-audit-v1</code>, prints <strong>What’s Blocking a Safe Merge</strong>, and writes a redacted <code>untrusted_pr_input</code> packet.</p>
         </article>
       </div>
 
@@ -208,23 +248,23 @@
         <span class="stack-pill">JS / TS (bun · jest · vitest)</span>
         <span class="stack-pill">Go (go test)</span>
         <span class="stack-pill">JUnit XML (--parser junit)</span>
+        <span class="stack-pill">Docker sandbox (--sandbox docker)</span>
         <span class="stack-pill">Linux &amp; macOS (x64 · arm64)</span>
-        <span class="stack-pill">Zero Node/Bun at runtime</span>
       </div>
     </div>
   </section>
 
-  <section class="band" id="install" aria-labelledby="install-title">
+  <section class="band band-alt" id="install" aria-labelledby="install-title">
     <div class="shell">
       <div class="band-head">
         <p class="section-label">Install &amp; Quickstart · v1.0.1</p>
-        <h2 id="install-title">Try Kineti 1.0 in minutes.</h2>
+        <h2 id="install-title">Two 1-step commands from install to protected PRs.</h2>
       </div>
 
       <div class="install-shell">
         <div class="install-tabs" role="tablist" aria-label="Installation options">
           <button class="install-tab" type="button" role="tab" id="inst-tab-action" aria-selected="true" aria-controls="inst-panel-action">
-            GitHub Action <span class="tag tag-ready">Teams</span>
+            1-Step Setup &amp; Review <span class="tag tag-ready">Recommended</span>
           </button>
           <button class="install-tab" type="button" role="tab" id="inst-tab-pkg" aria-selected="false" aria-controls="inst-panel-pkg">
             Cargo &amp; npm (1.0.1) <span class="tag tag-ready">Live</span>
@@ -235,35 +275,23 @@
         </div>
 
         <div class="install-panel" role="tabpanel" id="inst-panel-action" aria-labelledby="inst-tab-action">
-          <p class="install-note">Commit <code>.kineti/gate.json</code> on <code>main</code>, then add this read-only workflow (<a href="/docs.html#policy" style="text-decoration:underline">policy schema →</a>):</p>
+          <p class="install-note"><code>kineti setup</code> previews exact diffs without running tests or guessing policy, generates a commit-pinned, SHA-256-verified GitHub Actions workflow (<code>permissions: contents: read</code>), starter <code>.kineti/gate.json</code>, and one portable skill (<a href="/docs.html#ci" style="text-decoration:underline">full CI guide →</a>):</p>
           <div class="code-wrap">
             <div class="code-head">
-              <span>.github/workflows/kineti-pr-gate.yml</span>
+              <span>Once per repo, then on every PR</span>
               <button class="copy-btn" type="button" data-copy-target="code-action">Copy</button>
             </div>
-            <pre id="code-action"><code>name: Kineti PR Gate
-on:
-  pull_request:
-    branches: [main]
+            <pre id="code-action"><code># 1. Once per repo: guided preview + explicit confirmation (runs zero tests)
+kineti setup
 
-permissions:
-  contents: read
+# 2. Validate locally, then merge the setup PR into protected main
+#    (.kineti/gate.json + commit-pinned .github/workflows/kineti-pr-gate.yml)
 
-jobs:
-  verify:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Run Kineti PR Gate
-        uses: therawlogs/kineti@v1
-        with:
-          base-ref: ${{ github.event.pull_request.base.sha }}
-          head-ref: ${{ github.event.pull_request.head.sha }}
-          audit-out: .kineti/pr-audit.json
-          summary-out: .kineti/pr-summary.md
-          write-step-summary: "true"</code></pre>
+# 3. Every PR: auto-detects base branch, locks policy, runs checks, explains blockers
+kineti review
+
+# Or review PR #42 directly from main in a digest-pinned, --network=none Docker sandbox
+kineti review 42 --sandbox docker</code></pre>
           </div>
         </div>
 
@@ -283,7 +311,7 @@ npm install -g kineti@1.0.1</code></pre>
         </div>
 
         <div class="install-panel" role="tabpanel" id="inst-panel-source" aria-labelledby="inst-tab-source" hidden>
-          <p class="install-note">Build the ~2.4 MB native binary with Rust and run the 15-second offline 4-scene demo:</p>
+          <p class="install-note">Build the ~2.5 MB native binary with Rust and run the 15-second offline 4-scene demo:</p>
           <div class="code-wrap">
             <div class="code-head">
               <span>Build &amp; run 4-scene offline demo</span>
@@ -297,7 +325,7 @@ npm install -g kineti@1.0.1</code></pre>
     </div>
   </section>
 
-  <section class="band band-alt" id="pilot" aria-labelledby="pilot-title">
+  <section class="band" id="pilot" aria-labelledby="pilot-title">
     <div class="shell">
       <div class="band-head">
         <p class="section-label">Open-Core &amp; Team Rollout</p>
@@ -311,10 +339,10 @@ npm install -g kineti@1.0.1</code></pre>
             <h3>Open-Core CLI &amp; Action</h3>
             <p class="tier-desc">Full offline verification gate for individual builders and self-serve teams.</p>
             <ul>
-              <li>Complete Rust <code>kineti</code> binary &amp; GitHub Action (<code>@v1</code>)</li>
-              <li>Base-branch policy lock &amp; polyglot PR diff scanner</li>
-              <li>Ed25519-signed <code>kineti-pr-audit-v1</code> &amp; Step Summary</li>
-              <li>4-scene offline demo &amp; local MCP server</li>
+              <li><code>kineti setup</code> &amp; <code>kineti review</code> with commit-pinned GitHub Action</li>
+              <li>Base-branch policy lock, polyglot diff scanner &amp; <code>--sandbox docker</code></li>
+              <li>Ed25519-signed <code>kineti-pr-audit-v1</code> &amp; redacted investigation packet</li>
+              <li>4-scene offline demo &amp; local MCP server (<code>kineti_pr_investigate</code>)</li>
             </ul>
           </div>
           <a class="btn btn-secondary" href="/docs.html">Read Documentation →</a>
@@ -338,26 +366,26 @@ npm install -g kineti@1.0.1</code></pre>
     </div>
   </section>
 
-  <section class="band" id="limits" aria-labelledby="limits-title">
+  <section class="band band-alt" id="limits" aria-labelledby="limits-title">
     <div class="shell">
       <details class="limits-box">
         <summary id="limits-title">Honest scope: what Kineti guarantees — and what it doesn’t</summary>
         <div class="limits-grid">
           <div class="limit-item">
             <h3>Signatures prove integrity, not assertion quality</h3>
-            <p>Ed25519 signatures bind exact commits, base policy digests, commands, and workspace hashes. Every audit pack sets <code>"independent_assertion_quality_proven": false</code>.</p>
+            <p>Ed25519 signatures bind exact commits, base policy digests, commands, and workspace hashes. Passing reports <code>Configured checks passed</code>—never “READY TO MERGE”—and sets <code>"independent_assertion_quality_proven": false</code>.</p>
           </div>
           <div class="limit-item">
             <h3>Count-aware vs. exit-code parsers</h3>
             <p><code>--parser auto</code> checks counts for <code>cargo test</code>, <code>bun test</code>, and JUnit XML (<code>--parser junit</code>). <code>--parser exit-code</code> verifies exit <code>0</code> and freshness while recording <code>"count_observed": false</code>.</p>
           </div>
           <div class="limit-item">
-            <h3>Protected CI runner is the trust boundary</h3>
-            <p>Kineti is not a kernel sandbox. Tamper-resistant enforcement comes from running on a protected CI runner reading base-branch <code>.kineti/gate.json</code>.</p>
+            <h3>Protected CI runner &amp; sandbox boundaries</h3>
+            <p>Real tamper resistance lives on a protected CI runner reading base-branch <code>.kineti/gate.json</code>. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container, while local laptop runs cannot block same-account edits outside Kineti.</p>
           </div>
           <div class="limit-item">
-            <h3>No hidden hooks, unverified hosts &amp; argv secrets</h3>
-            <p>No automatic command interception, protected writes, or provider-bill verification. Cursor and Antigravity remain unverified; never pass secrets in <code>argv</code>.</p>
+            <h3>No hidden hooks, guaranteed MCP calls, or argv secrets</h3>
+            <p>No automatic interception, protected writes, or provider-bill verification. Generating configs or skills does not verify host integration or guarantee an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>); Cursor and Antigravity remain unverified.</p>
           </div>
         </div>
       </details>
@@ -367,7 +395,7 @@ npm install -g kineti@1.0.1</code></pre>
 
 <footer class="site-footer">
   <div class="shell footer-inner">
-    <span>© 2026 Kineti · Open-Core MIT (v1.0.1) · Updated November 26, 2026</span>
+    <span>© 2026 Kineti · Open-Core MIT (v1.0.1) · Updated November 28, 2026</span>
     <div class="footer-links">
       <a href="/docs.html">Documentation</a>
       <a href="/terms.html">Terms</a>
