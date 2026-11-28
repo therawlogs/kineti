@@ -1,27 +1,27 @@
 # Kineti 1.0.1 — AI-PR Verification & Anti-Tampering Gate
 
-**Keep AI pull requests honest before they merge.**
+**Fixed rules decide pass or fail. AI investigates and explains what's blocking a safe merge.**
 
-Kineti is an open-core (MIT) offline Rust CLI and Linux GitHub Actions merge gate for engineering teams shipping code with AI coding agents (Claude Code, Codex CLI, Cursor). It locks test rules to your protected base branch, catches skipped or deleted tests and workflow edits in PR diffs, proves tests ran on the exact final code, and outputs tamper-evident signed audit bundles.
+AI coding agents (Claude Code, Codex CLI, Cursor, Copilot, Antigravity) made opening pull requests cheap—shifting the bottleneck to **trusting and reviewing PRs**. Kineti is an open-core (MIT) offline Rust CLI and Linux GitHub Actions merge gate that locks test rules to your protected base branch, catches skipped or deleted tests and workflow edits in PR diffs, proves tests ran on the exact final code, and outputs tamper-evident signed audit bundles and redacted investigation packets.
 
-> **Honest scope:** Kineti checks participating workflows, detects changed inputs and PR-diff tampering, and blocks participating CI commands when evidence or reported spending fails policy. It does **not** provide automatic local interception, kernel sandboxing, protected writes, or provider-bill verification.
+> **Honest scope:** Kineti checks participating workflows, detects changed inputs and PR-diff tampering, and blocks participating CI commands when evidence or reported spending fails policy. Passing reports **`Configured checks passed`** (never *"READY TO MERGE"*). Kineti does **not** prove test assertion quality, provide automatic local interception or protected writes, verify provider invoices, or guarantee that an AI agent will call MCP tools.
 
 ---
 
 ## Why Teams Use Kineti
 
-When an AI coding agent hits a stubborn test failure on a pull request, standard CI has a blind spot—it executes whatever tests and workflow scripts sit on the PR branch. Standard CI happily turns green if an agent:
+Two failure modes hit teams adopting AI coding agents:
 
-1. **Weakens policy or workflows** — edits `.kineti/gate.json`, `.github/workflows/**`, `pytest.ini`, or `jest.config.*`.
-2. **Skips or deletes tests** — slips in `@pytest.mark.skip`, `@pytest.mark.xfail`, `it.skip`, `test.only`, `#[ignore]`, `t.Skip`, deletes a test function, or appends `--passWithNoTests`.
-3. **Claims tests passed locally before a final edit** — even a 1-byte code edit after tests ran invalidates prior receipts (exit `4`).
+1. **Standard CI has a PR-trust blind spot:** CI runs whatever tests and scripts sit on the PR branch. When an agent hits a stubborn failure, it can turn standard CI green by weakening `.kineti/gate.json`, `.github/workflows/**`, `pytest.ini`, or `jest.config.*`, slipping in `@pytest.mark.skip`, `it.skip`, `#[ignore]`, or `t.Skip`, deleting a test, or leaving stale test results behind after a final edit.
+2. **AI-only PR reviewers grade their own homework:** Asking an LLM alone to pronounce a PR *"safe to merge"* is non-deterministic, prompt-injectable from the PR diff itself, and untrustworthy as a merge gate.
 
-Kineti closes that gap on your own Linux CI runner (`permissions: contents: read`) with zero data leaving your repository:
+Kineti separates deterministic gating from AI explanation—in two 1-step commands (**`kineti setup`** once per repo, **`kineti review`** on every PR) running on your own Linux runner (`permissions: contents: read`) with zero data leaving your infrastructure:
 
-- **Base-branch policy lock:** Reads `.kineti/gate.json` strictly from the protected base commit (`git show <base>:.kineti/gate.json`) and blocks unauthorized edits to gate rules or CI workflows (`policy_tamper_detected`, exit `1`).
-- **Polyglot AI test-tampering scanner:** Deterministically scans PR diffs across **Rust, Python, JS/TS, and Go** for deleted required test files, net test deletions, skip/ignore/only/xfail directives, and weakened test-runner flags—returning exact file and line numbers.
-- **Freshness & supervised execution:** Runs exact allowlisted commands under a POSIX process-group deadline with streaming `O_NOFOLLOW` workspace hashing (two-tier: Git index + nested `.gitignore` hashing, or pure-Rust bounded fallback when `git` is absent).
-- **Signed audit packs:** Emits canonical Ed25519-signed `kineti-pr-audit-v1` JSON bundles and formatted GitHub Step Summary tables for engineering and SOC 2 change-control reviews.
+### How Kineti Helps
+
+- **Individual developers:** Catches silent agent test skips, deletions, and 1-byte post-test drift (`exit 4`) before you push; generates a commit-pinned, SHA-256-verified GitHub Actions workflow in one previewable `kineti setup` command; turns noisy failures into a plain-English **`What's Blocking a Safe Merge`** summary plus a redacted `kineti-investigation-packet-v1` for fast fixes.
+- **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `it.skip`, `#[ignore]`, deleted `def test_*`, or workflow/config edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and evidence status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
+- **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.5 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and Ed25519-signed `kineti-pr-audit-v1` change-control archives.
 
 ---
 
@@ -193,7 +193,7 @@ kineti self-test                   # Disposable self-check covering staleness, s
 - **Signatures vs. test quality:** Ed25519 signatures on receipts and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
 - **Two-tier test parsing:** `--parser auto` verifies observed pass/fail/skip counts for `cargo test`, multi-suite `bun test`, and JUnit XML (`--parser junit`, e.g. `pytest --junitxml=/dev/stdout`, `jest`, `vitest`, or `go-junit-report`) with optional `min_passed` floors. Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"count_observed": false`.
 - **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
-- **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
+- **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Generating configs or `.agents/skills/` does not verify host integration or guarantee that an agent will invoke MCP tools (`mcp_invocation_guaranteed: false`). Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
 - **No automatic secret redaction in `argv`:** Receipts persist exact command `argv`; pass secrets via CI secrets/environment variables, never on command lines.
 - **Reported spending:** `kineti spend` tracks operator-reported integer amounts, not provider billing invoices.
 
