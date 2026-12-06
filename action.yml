@@ -39,9 +39,13 @@ inputs:
     required: false
     default: 'false'
   trusted-baseline-key:
-    description: Optional path to an Ed25519 SPKI PEM public key required to verify the baseline file signature.
+    description: Optional path to a SPKI PEM public key (ML-DSA-87, ML-DSA-65, or legacy Ed25519) required to verify the baseline file signature.
     required: false
     default: ''
+  require-pqc-signatures:
+    description: Set to 'true' to reject legacy 256-bit ECC Ed25519 signatures and require post-quantum ML-DSA signatures (exit 7 on Ed25519).
+    required: false
+    default: 'false'
   baseline-out:
     description: Optional output path to export a signed kineti-test-baseline-v1 JSON file after all checks pass.
     required: false
@@ -171,6 +175,7 @@ runs:
         INPUT_BASE_EXECUTED: ${{ inputs.base-executed }}
         INPUT_COMPARE_BASE: ${{ inputs.compare-base }}
         INPUT_TRUSTED_BASELINE_KEY: ${{ inputs.trusted-baseline-key }}
+        INPUT_REQUIRE_PQC_SIGNATURES: ${{ inputs.require-pqc-signatures }}
         INPUT_BASELINE_OUT: ${{ inputs.baseline-out }}
         INPUT_AUDIT_OUT: ${{ inputs.audit-out }}
         INPUT_SUMMARY_OUT: ${{ inputs.summary-out }}
@@ -238,6 +243,10 @@ runs:
         fi
         if [[ "$INPUT_COMPARE_BASE" != "true" && "$INPUT_COMPARE_BASE" != "false" ]]; then
           echo "::error::compare-base must be 'true' or 'false'." >&2
+          exit 2
+        fi
+        if [[ "$INPUT_REQUIRE_PQC_SIGNATURES" != "true" && "$INPUT_REQUIRE_PQC_SIGNATURES" != "false" ]]; then
+          echo "::error::require-pqc-signatures must be 'true' or 'false'." >&2
           exit 2
         fi
         if [[ "$INPUT_WRITE_STEP_SUMMARY" != "true" && "$INPUT_WRITE_STEP_SUMMARY" != "false" ]]; then
@@ -353,6 +362,9 @@ runs:
         fi
         if [[ "$INPUT_ALLOW_TEST_REDUCTION" == "true" ]]; then
           PREFLIGHT_CMD+=(--allow-test-reduction)
+        fi
+        if [[ "$INPUT_REQUIRE_PQC_SIGNATURES" == "true" ]]; then
+          PREFLIGHT_CMD+=(--require-pqc-signatures)
         fi
         PREFLIGHT_RC=0
         PR_CHECK_RAN=1
@@ -515,6 +527,9 @@ runs:
               if [[ "$INPUT_ALLOW_TEST_REDUCTION" == "true" && ( -n "$INPUT_BASELINE" || "${#BASE_EXECUTED_ARGS[@]}" -gt 0 || "$REQUIRE_BASELINE" == "true" ) ]]; then
                 CI_CMD+=(--allow-test-reduction)
               fi
+              if [[ "$INPUT_REQUIRE_PQC_SIGNATURES" == "true" ]]; then
+                CI_CMD+=(--require-pqc-signatures)
+              fi
               "${CI_CMD[@]}" || CI_RC=$?
             fi
           else
@@ -560,6 +575,9 @@ runs:
         fi
         if [[ "$INPUT_ALLOW_TEST_REDUCTION" == "true" ]]; then
           PR_CMD+=(--allow-test-reduction)
+        fi
+        if [[ "$INPUT_REQUIRE_PQC_SIGNATURES" == "true" ]]; then
+          PR_CMD+=(--require-pqc-signatures)
         fi
 
         PR_CHECK_RC=0

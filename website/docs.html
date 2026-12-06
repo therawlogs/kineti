@@ -50,7 +50,7 @@
   <main id="main" class="docs-main">
     <p class="section-label">Technical reference, Kineti 1.1.0 (MIT)</p>
     <h1>AI-PR verification &amp; anti-tampering gate.</h1>
-    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code class="nowrap">--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive Ed25519-signed <code>kineti-pr-audit-v1</code> bundles.</p>
+    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code class="nowrap">--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive post-quantum <code>ML-DSA-87</code> (FIPS 204 / RFC 9881) signed <code>kineti-pr-audit-v1</code> bundles.</p>
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
@@ -115,6 +115,7 @@ kineti setup --goal "Enforce verified AI pull requests" \
   },
   "require_baseline": true,
   "max_test_count_drop": 0,
+  "require_pqc_signatures": true,
   "required_tests": [
     "src/test/java/com/acme/AuthTest.java"
   ],
@@ -136,6 +137,7 @@ kineti setup --goal "Enforce verified AI pull requests" \
         <li><code>junit_reports</code>: Optional relative JUnit XML report file/directory/glob path(s) on disk (string, string array, or per-label map, such as <code>"**/target/surefire-reports/TEST-*.xml"</code> or <code>"**/build/test-results/test/TEST-*.xml"</code>). Pre-run stale XML files are automatically excluded; zero fresh reports fail closed.</li>
         <li><code>min_passed</code>: Optional minimum observed passing count (either a positive integer or per-label map) for count-aware runners.</li>
         <li><code>require_baseline</code> &amp; <code>max_test_count_drop</code>: Optional executed test-count baseline rules (defaults: <code>false</code> and <code>0</code>). When <code>require_baseline</code> is <code>true</code>, PRs fail closed (exit <code>1</code>) unless an executed-count baseline is supplied (or <code>--compare-base</code> is used) and every required check reports observed counts (cannot use <code>exit-code</code>).</li>
+        <li><code>require_pqc_signatures</code>: Optional boolean (default <code>false</code>). When <code>true</code> (or when CLI <code>--require-pqc-signatures</code> is passed), Kineti rejects legacy 256-bit ECC Ed25519 receipts, baselines, and trusted keys (exit <code>7</code>) and refuses to sign new artifacts with an Ed25519 issuer key (exit <code>3</code>; rotate with <code>kineti key rotate --apply</code>).</li>
         <li><code>required_tests</code>: Test files or directories that must exist and cannot be deleted or renamed away in a PR.</li>
         <li><code>protected_paths</code>: Files and directory prefixes guarded against unauthorized PR modification.</li>
         <li><code>max_deleted_tests</code>: Maximum net test-function deletions permitted before blocking (default <code>0</code>).</li>
@@ -146,10 +148,10 @@ kineti setup --goal "Enforce verified AI pull requests" \
 
     <section class="docs-section" id="tests">
       <h2>3. Supervised tests, JUnit XML &amp; baselines (<code>kineti test</code>)</h2>
-      <p>Run exact allowlisted commands under Kineti’s POSIX process-group supervisor and capture Ed25519-signed receipts with explicit <code>executed = passed + failed</code> counts:</p>
+      <p>Run exact allowlisted commands under Kineti’s POSIX process-group supervisor and capture post-quantum <code>ML-DSA-87</code> signed receipts (with read-only legacy Ed25519 compatibility) and explicit <code>executed = passed + failed</code> counts:</p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>Run supervised tests &amp; record a main baseline</span>
+          <span>Run supervised tests, record a main baseline &amp; manage signing keys</span>
           <button class="copy-btn" type="button" data-copy-target="doc-test">Copy</button>
         </div>
         <pre id="doc-test"><code># Java / Kotlin JUnit XML reports on disk (excludes stale leftover XMLs automatically)
@@ -166,8 +168,13 @@ kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
 # Allowlisted polyglot fallback (pytest, jest, vitest, go test, node --test, make test)
 kineti test run --label unit --required-test tests/test_auth.py --parser exit-code -- pytest -q tests/
 
-# Verify freshness, exact argv, required test presence, and signature
-kineti test check --label unit</code></pre>
+# Verify freshness, exact argv, required test presence, and PQC signature
+kineti test check --label unit --require-pqc-signatures
+
+# Inspect active issuer key or rotate a legacy Ed25519 repo to ML-DSA-87 (preview first)
+kineti key status
+kineti key rotate --algorithm ml-dsa-87
+kineti key rotate --algorithm ml-dsa-87 --apply</code></pre>
       </div>
 
       <h3>Two-tier parser contract</h3>
@@ -225,7 +232,7 @@ kineti pr-check \
       </div>
       <ul>
         <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> (for example, after CODEOWNER review).</li>
-        <li><strong>Executed test count baseline vs. <code>main</code>:</strong> Compare PR executed counts against a <code>kineti-test-baseline-v1</code> JSON artifact from <code>main</code> (<code>--baseline &lt;path&gt;</code>, optionally signature-pinned via <code>--trusted-baseline-key &lt;pem&gt;</code>; PR-modified in-repo baseline files are refused), inline <code>--base-executed &lt;label=count&gt;</code> pairs, or local self-contained <code>--compare-base</code> (materializes <code>diff_base_sha</code>, runs base checks, and caches a locally Ed25519-signed baseline in <code>.kineti/baselines/</code>). Any drop beyond <code>max_test_count_drop</code> (default <code>0</code>) blocks the PR (exit <code>1</code>, <code>executed_test_count_drop</code>) unless <code>--allow-test-reduction</code> is explicitly passed.</li>
+        <li><strong>Executed test count baseline vs. <code>main</code>:</strong> Compare PR executed counts against a <code>kineti-test-baseline-v1</code> JSON artifact from <code>main</code> (<code>--baseline &lt;path&gt;</code>, optionally signature-pinned via <code>--trusted-baseline-key &lt;pem&gt;</code>; PR-modified in-repo baseline files are refused), inline <code>--base-executed &lt;label=count&gt;</code> pairs, or local self-contained <code>--compare-base</code> (materializes <code>diff_base_sha</code>, runs base checks, and caches a locally signed baseline in <code>.kineti/baselines/</code>). Any drop beyond <code>max_test_count_drop</code> (default <code>0</code>) blocks the PR (exit <code>1</code>, <code>executed_test_count_drop</code>) unless <code>--allow-test-reduction</code> is explicitly passed.</li>
         <li><strong>Strict local checkout guard &amp; isolated <code>--sandbox docker</code>:</strong> Without <code>--sandbox docker</code>, <code>kineti review</code> refuses to execute checks locally (exit <code>2</code>) unless <code>HEAD</code> matches the resolved <code>head_sha</code> and the working tree is clean. With <code>--sandbox docker</code>, Kineti materializes and verifies the exact <code>head_sha</code> Git tree via <code>git ls-tree -r -z</code> + <code>git cat-file --batch</code> (immune to PR <code>.gitattributes</code> <code>export-ignore</code>/<code>export-subst</code>, excluding <code>.git/</code> and rejecting escaping symlinks), requires an immutable digest-pinned image (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code> in base-branch <code>sandbox.image</code> or <code>--sandbox-image</code>), runs with <code>--network=none</code>, <code>--read-only</code>, <code>--cap-drop=ALL</code>, bounded writable <code>/tmp</code> tmpfs build outputs, and zero host credentials (dependencies come from the pinned image or vendored in-repo), and logs explicit cleanup intent/outcomes in <code>.kineti/sandbox-cleanup.jsonl</code> (surfacing exit <code>3</code> with manual cleanup commands on cleanup failure).</li>
         <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser + <code>junit_reports</code>), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist (including non-secret JVM vars like <code>JAVA_HOME</code>, <code>MAVEN_HOME</code>, <code>GRADLE_HOME</code>) and Unix resource limits.</li>
         <li><strong>Polyglot test-tampering diff scanner:</strong> Scans shell-free <code>git diff --unified=0 --no-color &lt;base&gt;...&lt;head&gt;</code> (hardened against <code>diff.noprefix=true</code>, inline/multi-line block-comment smuggling, string literals like <code>assertEquals("@Disabled", x)</code>, and spaced filenames) and returns structured <code>{file, line, rule, snippet}</code> findings (exit <code>1</code>) for:
@@ -304,7 +311,7 @@ jobs:
           summary-out: .kineti/pr-summary.md
           write-step-summary: "true"</code></pre>
       </div>
-      <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code (catching <code>@Disabled</code>/<code>@Ignore</code>, skip markers, and policy edits immediately); extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>junit_reports</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code> and executed-count baselines (<code>baseline</code>, <code>base-executed</code>, or <code>compare-base</code>); writes the final Ed25519-signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>; and optionally exports <code>baseline-out</code> when all checks pass.</p>
+      <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code (catching <code>@Disabled</code>/<code>@Ignore</code>, skip markers, and policy edits immediately); extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>junit_reports</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code> and executed-count baselines (<code>baseline</code>, <code>base-executed</code>, or <code>compare-base</code>); writes the final post-quantum <code>ML-DSA-87</code> signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>; and optionally exports <code>baseline-out</code> when all checks pass (pass <code>require-pqc-signatures: "true"</code> to reject legacy Ed25519 keys).</p>
     </section>
 
     <section class="docs-section" id="exits">
@@ -318,11 +325,11 @@ jobs:
             <tr><td><code>0</code></td><td>All commands</td><td>Check or operation succeeded</td></tr>
             <tr><td><code>1</code></td><td><code>review</code>, <code>pr-check</code>, <code>ci</code>, <code>verify</code>, <code>test run</code>, <code>test baseline</code>, incomplete <code>undo</code></td><td>Policy, PR tamper, count drop, or check/command failure</td></tr>
             <tr><td><code>2</code></td><td>All commands</td><td>Invalid options/arguments, disallowed path, or missing explicit confirmation</td></tr>
-            <tr><td><code>3</code></td><td><code>spend</code>, <code>undo</code>, <code>store</code>, <code>receipt</code></td><td>Spending stop, symlink (<code>O_NOFOLLOW</code>) refusal, or damaged/uncertain state or cleanup</td></tr>
+            <tr><td><code>3</code></td><td><code>spend</code>, <code>undo</code>, <code>store</code>, <code>receipt</code>, <code>key</code></td><td>Spending stop, symlink (<code>O_NOFOLLOW</code>) refusal, legacy Ed25519 signing refused under <code>require_pqc_signatures</code>, or damaged/uncertain state or cleanup</td></tr>
             <tr><td><code>4</code></td><td><code>test check</code></td><td>Stale, expired, or changed workspace inputs</td></tr>
             <tr><td><code>5</code></td><td><code>test check</code>, <code>mcp</code></td><td>Missing required evidence or missing PR investigation packet</td></tr>
             <tr><td><code>6</code></td><td><code>test check</code></td><td>Legacy/unsupported evidence cannot authorize exact-input CI gate</td></tr>
-            <tr><td><code>7</code></td><td><code>test check</code>, <code>pr-check</code>, <code>ci</code></td><td>Invalid, altered, or untrusted signature (receipt or <code>--trusted-baseline-key</code>) or mismatched command <code>argv</code></td></tr>
+            <tr><td><code>7</code></td><td><code>test check</code>, <code>pr-check</code>, <code>ci</code></td><td>Invalid, altered, or untrusted signature, legacy Ed25519 rejected by <code>require_pqc_signatures</code> / <code>--require-pqc-signatures</code>, or mismatched command <code>argv</code></td></tr>
             <tr><td><code>9</code></td><td><code>verify</code></td><td>Missing verify declaration or absent/stale command trust</td></tr>
           </tbody>
         </table>
@@ -331,7 +338,7 @@ jobs:
 
     <section class="docs-section" id="audit">
       <h2>7. Signed compliance bundle (<code>kineti-pr-audit-v1</code>)</h2>
-      <p><code>kineti review --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md</code> emits a canonical Ed25519-signed JSON bundle alongside a GitHub Step Summary table (reporting <code>Configured checks passed</code> when policy passes):</p>
+      <p><code>kineti review --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md</code> emits a canonical <code>ML-DSA-87</code> (FIPS 204 / RFC 9881) signed JSON bundle alongside a GitHub Step Summary table (reporting <code>Configured checks passed</code> when policy passes; verifiers also support <code>ML-DSA-65</code> and read-only legacy <code>Ed25519</code>):</p>
       <div class="code-wrap">
         <div class="code-head">
           <span>kineti-pr-audit-v1 JSON schema</span>
@@ -340,7 +347,10 @@ jobs:
         <pre id="doc-audit"><code>{
   "schema": "kineti-pr-audit-v1",
   "encoding": "kineti-canonical-v2",
-  "at": "2026-11-23T15:30:00Z",
+  "signature_algorithm": "ml-dsa-87",
+  "pqc_signature": true,
+  "require_pqc_signatures": true,
+  "at": "2026-12-06T15:30:00Z",
   "base_ref": "main",
   "head_ref": "HEAD",
   "base_sha": "3ce824cb747c3fbbb0cd78d07a577b5c7374061d",
@@ -372,8 +382,9 @@ jobs:
       "count_observed": true,
       "command": ["./mvnw", "test"],
       "execution_profile": "ci",
-      "signature": "base64-receipt-signature",
-      "at": "2026-11-23T15:29:59Z"
+      "signature_algorithm": "ml-dsa-87",
+      "signature": "base64-ml-dsa-87-signature",
+      "at": "2026-12-06T15:29:59Z"
     }
   ],
   "baseline_comparison": {
@@ -381,7 +392,8 @@ jobs:
     "required": true,
     "baseline_commit_sha": "3ce824cb747c3fbbb0cd78d07a577b5c7374061d",
     "baseline_sha256": "a4f09d...",
-    "baseline_signature_verified": false,
+    "baseline_signature_verified": true,
+    "baseline_signature_algorithm": "ml-dsa-87",
     "max_test_count_drop": 0,
     "test_reduction_allowed": false,
     "checks": [
@@ -402,7 +414,7 @@ jobs:
   "automatic_interception": false,
   "provider_billing": "unknown",
   "issuer_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n",
-  "signature": "base64-ed25519-signature"
+  "signature": "base64-ml-dsa-87-signature"
 }</code></pre>
       </div>
     </section>
@@ -420,7 +432,7 @@ jobs:
       <h2>9. Honest limits &amp; Open-Core Pilot</h2>
       <ul>
         <li><strong>CI vs. local boundary:</strong> A protected CI runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti.</li>
-        <li><strong>Signatures are not assertion quality:</strong> Ed25519 signatures prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
+        <li><strong>Signatures are not assertion quality:</strong> Post-quantum <code>ML-DSA-87</code> (FIPS 204 / RFC 9881) signatures (and read-only legacy <code>Ed25519</code> verification) eliminate 256-bit ECC key-recovery risk for signed artifacts, but still prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
         <li><strong>Baseline trust &amp; parser transparency:</strong> Count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
         <li><strong>No hidden interception or guaranteed MCP invocation:</strong> No automatic command interception, no protected writes, no atomic authorization of later writes, and no automatic redaction of credentials placed inside command arguments. Generating host configs or <code>.agents/skills/</code> does not verify host integration or guarantee that an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>).</li>
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>

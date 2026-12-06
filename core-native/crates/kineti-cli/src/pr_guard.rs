@@ -2,13 +2,12 @@
 
 use crate::{
     baseline,
-    compat::{canonical, digest, public_key},
-    receipt::{self, sign_object},
+    compat::digest,
+    crypto::{self, SigningAlgorithm, VerifyPolicy},
+    receipt::{self, sign_object_with_policy},
     sandbox, sanitize, spend,
     store::{self, glob_match, Error, Result},
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
-use ed25519_dalek::Signature;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -52,7 +51,7 @@ pub struct PrCheckOpts {
     pub run_checks: bool,
     /// Allow reusing local-profile receipts when producer/code/policy/command/env all match.
     pub allow_local_reuse: bool,
-    /// Optional list of trusted producer Ed25519 PEM public keys for receipt reuse.
+    /// Optional list of trusted producer SPKI PEM public keys (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`) for receipt reuse.
     pub trusted_producer_keys: Vec<String>,
     /// Optional external explainer command (receives sanitized packet on stdin after verdict is signed).
     pub explainer_cmd: Option<String>,
@@ -70,8 +69,10 @@ pub struct PrCheckOpts {
     pub base_executed: BTreeMap<String, u64>,
     /// Measure `diff_base_sha` directly in an isolated staging tree (cached locally) to compare executed counts.
     pub compare_base: bool,
-    /// Optional SPKI PEM public key required to verify `--baseline` Ed25519 signature.
+    /// Optional SPKI PEM public key (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`) required to verify `--baseline` signature.
     pub trusted_baseline_key: Option<String>,
+    /// Reject legacy Ed25519 receipts, baselines, and trusted keys (`exit 7`) and refuse Ed25519 signing (`exit 3`).
+    pub require_pqc_signatures: bool,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -95,6 +96,7 @@ struct BasePolicy {
     max_deleted_tests: Option<u64>,
     max_test_count_drop: Option<u64>,
     require_baseline: bool,
+    require_pqc_signatures: bool,
     max_age_minutes: Option<u64>,
 }
 
@@ -452,32 +454,20 @@ where
     }
 }
 
-/// Verify the Ed25519 signature of a `kineti-pr-audit-v1` bundle against a trusted SPKI PEM key.
+/// Verify the signature (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`) of a `kineti-pr-audit-v1` bundle against a trusted SPKI PEM key.
 ///
 /// A valid signature binds the bundle to the local runner's issuer key; it does not prove
 /// independent test assertion quality.
 pub fn verify_audit(audit: &Value, trusted_pem: &str) -> bool {
-    let check = || -> Option<()> {
-        let obj = audit.as_object()?;
-        if obj.get("schema")?.as_str()? != "kineti-pr-audit-v1"
-            || obj.get("encoding")?.as_str()? != "kineti-canonical-v2"
-            || obj.get("issuer_key")?.as_str()? != trusted_pem
-        {
-            return None;
-        }
-        let sig_b64 = obj.get("signature")?.as_str()?;
-        let sig_bytes = STANDARD.decode(sig_b64).ok()?;
-        if sig_bytes.len() != 64 || STANDARD.encode(&sig_bytes) != sig_b64 {
-            return None;
-        }
-        let mut unsigned = obj.clone();
-        unsigned.shift_remove("signature");
-        let payload = canonical(&Value::Object(unsigned)).ok()?;
-        let key = public_key(trusted_pem).ok()?;
-        let sig = Signature::from_slice(&sig_bytes).ok()?;
-        key.verify_strict(payload.as_bytes(), &sig).ok()
-    };
-    check().is_some()
+    verify_audit_with_policy(audit, trusted_pem, false)
+}
+
+/// Verify a `kineti-pr-audit-v1` signature with explicit post-quantum policy enforcement.
+pub fn verify_audit_with_policy(audit: &Value, trusted_pem: &str, require_pqc: bool) -> bool {
+    if audit.get("schema").and_then(Value::as_str) != Some("kineti-pr-audit-v1") {
+        return false;
+    }
+    crypto::verify_canonical_v2(audit, trusted_pem, VerifyPolicy { require_pqc })
 }
 
 /// Evaluate a pull request against protected base-branch policy, scan the diff for
@@ -593,6 +583,33 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         git_merge_base(root, &base_sha, &head_sha).unwrap_or_else(|| base_sha.clone());
 
     let (base_policy_value, base_policy_sha256, policy) = load_base_policy(root, &base_sha)?;
+    let require_pqc = opts.require_pqc_signatures || policy.require_pqc_signatures;
+    if require_pqc {
+        for key_pem in &opts.trusted_producer_keys {
+            match crypto::PublicKey::parse_spki_pem(key_pem) {
+                Ok(pk) if pk.algorithm().is_pqc() => {}
+                Ok(_) => {
+                    return store::fail(
+                        7,
+                        "legacy Ed25519 trusted producer key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                    );
+                }
+                Err(_) => return store::fail(7, "invalid --trusted-producer-key SPKI PEM"),
+            }
+        }
+        if let Some(ref key_pem) = opts.trusted_baseline_key {
+            match crypto::PublicKey::parse_spki_pem(key_pem) {
+                Ok(pk) if pk.algorithm().is_pqc() => {}
+                Ok(_) => {
+                    return store::fail(
+                        7,
+                        "legacy Ed25519 trusted baseline key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                    );
+                }
+                Err(_) => return store::fail(7, "invalid --trusted-baseline-key SPKI PEM"),
+            }
+        }
+    }
     let sandbox_cfg = if use_docker_sandbox {
         Some(sandbox::SandboxConfig::from_base_policy(
             &base_policy_value,
@@ -878,7 +895,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             }
 
             let check_result: Result<Value> = if opts.run_checks {
-                match receipt::can_reuse_receipt(
+                match receipt::can_reuse_receipt_with_pqc(
                     root,
                     label,
                     expected,
@@ -889,6 +906,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     &active_profile,
                     &opts.trusted_producer_keys,
                     opts.allow_local_reuse,
+                    require_pqc,
                 )? {
                     Some(reused) => Ok(reused),
                     None => {
@@ -925,6 +943,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                                 base_policy_sha256: Some(base_policy_sha256.clone()),
                                 head_sha: Some(head_sha.clone()),
                                 execution_profile: Some(active_profile.clone()),
+                                require_pqc_signatures: require_pqc,
                                 ..Default::default()
                             },
                         );
@@ -932,24 +951,26 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                             check_logs.push((label.clone(), raw_out));
                         }
                         match run_res {
-                            Ok(_) => receipt::check_with_policy(
+                            Ok(_) => receipt::check_with_policy_and_pqc(
                                 root,
                                 label,
                                 effective_max_age,
                                 Some(expected),
                                 &base_policy_value,
+                                require_pqc,
                             ),
                             Err(e) => Err(e),
                         }
                     }
                 }
             } else {
-                receipt::check_with_policy(
+                receipt::check_with_policy_and_pqc(
                     root,
                     label,
                     effective_max_age,
                     Some(expected),
                     &base_policy_value,
+                    require_pqc,
                 )
             };
 
@@ -975,11 +996,15 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                         "count_observed": count_observed,
                         "command": r["manifest"]["command"],
                         "execution_profile": r["manifest"]["execution_profile"],
+                        "signature_algorithm": check_val["signature_algorithm"],
                         "signature": r["signature"],
                         "at": r["at"],
                     }));
                 }
                 Err(err) => {
+                    if require_pqc && (err.0 == 7 || err.0 == 3) && err.1.contains("PQC policy") {
+                        return Err(err);
+                    }
                     evidence_failures.push(json!({
                         "label": label,
                         "code": err.0,
@@ -995,8 +1020,11 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     if !required_labels.is_empty() && (explicit_baseline_requested || policy.require_baseline) {
         if let Some(ref bpath) = opts.baseline_path {
             let resolved_bpath = resolve_baseline_input_path(root, bpath, &changed_files)?;
-            loaded_baseline =
-                baseline::load_file(&resolved_bpath, opts.trusted_baseline_key.as_deref())?;
+            loaded_baseline = baseline::load_file_with_policy(
+                &resolved_bpath,
+                opts.trusted_baseline_key.as_deref(),
+                require_pqc,
+            )?;
         } else if opts.compare_base {
             loaded_baseline = measure_or_load_base_baseline(
                 root,
@@ -1007,6 +1035,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                 &required_labels,
                 &active_profile,
                 sandbox_cfg.as_ref(),
+                require_pqc,
             )?;
         }
         if !opts.base_executed.is_empty() {
@@ -1091,6 +1120,15 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let blocked = policy_tamper_detected || !findings.is_empty() || !evidence_failures.is_empty();
     let finding_values: Vec<Value> = findings.iter().map(TamperFinding::to_json).collect();
 
+    let (issuer_key_obj, _) = crypto::load_or_create_issuer(root)?;
+    let issuer_alg = issuer_key_obj.algorithm();
+    if require_pqc && !issuer_alg.is_pqc() {
+        return store::fail(
+            3,
+            "legacy Ed25519 issuer key rejected by PQC policy; run 'kineti key rotate --apply' to migrate to ml-dsa-87",
+        );
+    }
+
     let mut audit = json!({
         "schema": "kineti-pr-audit-v1",
         "encoding": "kineti-canonical-v2",
@@ -1102,6 +1140,8 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         "diff_base_sha": diff_base_sha,
         "base_policy_sha256": base_policy_sha256,
         "execution_profile": active_profile,
+        "pqc_signature": issuer_alg.is_pqc(),
+        "require_pqc_signatures": require_pqc,
         "policy_tamper_detected": policy_tamper_detected,
         "policy_change_allowed": opts.allow_policy_change,
         "policy_tamper_files": policy_tamper_files,
@@ -1122,6 +1162,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         "automatic_interception": false,
         "provider_billing": "unknown",
     });
+    if !issuer_alg.is_pqc() {
+        audit["signature_deprecation_warning"] = json!(crypto::ED25519_DEPRECATION_WARNING);
+    }
     if use_docker_sandbox {
         audit["network_policy"] = json!("isolated");
         audit["sandbox_image"] = json!(sandbox_image_used);
@@ -1129,7 +1172,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         audit["sandbox_cleanup_verified"] = json!(true);
     }
 
-    let _ = sign_object(root, &mut audit)?;
+    let _ = sign_object_with_policy(root, &mut audit, require_pqc)?;
 
     if let Some(ref out_path) = resolved_audit_out {
         let pretty = format!("{}\n", serde_json::to_string_pretty(&audit)?);
@@ -1527,6 +1570,15 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
             .as_bool()
             .ok_or_else(|| Error(1, "base policy 'require_baseline' must be a boolean".into()))?,
     };
+    let require_pqc_signatures = match value.get("require_pqc_signatures") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            Error(
+                1,
+                "base policy 'require_pqc_signatures' must be a boolean".into(),
+            )
+        })?,
+    };
     let max_age_minutes = match value.get("max_age_minutes") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -1547,6 +1599,7 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
         max_deleted_tests,
         max_test_count_drop,
         require_baseline,
+        require_pqc_signatures,
         max_age_minutes,
     })
 }
@@ -1614,6 +1667,7 @@ struct BaseCacheQuery<'a> {
     required_labels: &'a [String],
     active_profile: &'a str,
     sandbox_image: Option<&'a str>,
+    require_pqc: bool,
 }
 
 fn try_load_cached_base_baseline(query: &BaseCacheQuery<'_>) -> Option<baseline::LoadedBaseline> {
@@ -1621,7 +1675,7 @@ fn try_load_cached_base_baseline(query: &BaseCacheQuery<'_>) -> Option<baseline:
     let pub_pem = store::read_text_nofollow(&pub_path).ok()?;
     let bytes = store::read_bytes_nofollow(query.cache_path).ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
-    if !baseline::verify_signature(&doc, &pub_pem) {
+    if !baseline::verify_signature_with_policy(&doc, &pub_pem, query.require_pqc) {
         return None;
     }
     if doc.get("commit_sha").and_then(Value::as_str) != Some(query.diff_base_sha)
@@ -1674,12 +1728,22 @@ fn try_load_cached_base_baseline(query: &BaseCacheQuery<'_>) -> Option<baseline:
             .filter(|n| *n <= baseline::MAX_SAFE_INT)?;
         loaded_checks.insert(label.clone(), executed);
     }
+    let sig_alg = doc
+        .get("signature_algorithm")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            crypto::PublicKey::parse_spki_pem(&pub_pem)
+                .ok()
+                .map(|k| k.algorithm().as_str().to_owned())
+        });
     Some(baseline::LoadedBaseline {
         source: "compare_base".to_owned(),
         commit_sha: Some(query.diff_base_sha.to_owned()),
         policy_sha256: Some(query.base_policy_sha256.to_owned()),
         baseline_sha256: Some(digest(&bytes)),
         signature_verified: true,
+        signature_algorithm: sig_alg,
         checks: loaded_checks,
     })
 }
@@ -1694,6 +1758,7 @@ fn measure_or_load_base_baseline(
     required_labels: &[String],
     active_profile: &str,
     sandbox_cfg: Option<&sandbox::SandboxConfig>,
+    require_pqc: bool,
 ) -> Result<baseline::LoadedBaseline> {
     let policy_prefix = base_policy_sha256.get(..16).unwrap_or(base_policy_sha256);
     let cache_path = root
@@ -1709,6 +1774,7 @@ fn measure_or_load_base_baseline(
         required_labels,
         active_profile,
         sandbox_image,
+        require_pqc,
     };
     if let Some(cached) = try_load_cached_base_baseline(&cache_query) {
         return Ok(cached);
@@ -1869,7 +1935,11 @@ fn measure_or_load_base_baseline(
         "sandbox_image": sandbox_image,
         "checks": Value::Object(checks_map),
     });
-    let _ = sign_object(root, &mut doc)?;
+    let _ = sign_object_with_policy(root, &mut doc, require_pqc)?;
+    let sig_alg = doc
+        .get("signature_algorithm")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let pretty = format!("{}\n", serde_json::to_string_pretty(&doc)?);
     let bytes = pretty.as_bytes();
     store::atomic(&cache_path, bytes)?;
@@ -1879,6 +1949,7 @@ fn measure_or_load_base_baseline(
         policy_sha256: Some(base_policy_sha256.to_owned()),
         baseline_sha256: Some(digest(bytes)),
         signature_verified: true,
+        signature_algorithm: sig_alg,
         checks: loaded_checks,
     })
 }
@@ -2616,6 +2687,8 @@ fn build_investigation_packet(
         "head_sha": audit["head_sha"],
         "base_policy_sha256": audit["base_policy_sha256"],
         "execution_profile": audit["execution_profile"],
+        "signature_algorithm": audit["signature_algorithm"],
+        "pqc_signature": audit["pqc_signature"],
         "policy_tamper_detected": audit["policy_tamper_detected"],
         "policy_tamper_files": audit["policy_tamper_files"],
         "test_tamper_findings": sanitized_findings,
@@ -2772,6 +2845,15 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     );
     let _ = writeln!(out, "| Diff Base | `{}` |", short_sha(diff_base_sha));
     let _ = writeln!(out, "| Base Policy SHA-256 | `{}` |", md_cell(policy_sha));
+    if let Some(sig_alg) = audit["signature_algorithm"].as_str() {
+        let label = match sig_alg {
+            "ml-dsa-87" => SigningAlgorithm::MlDsa87.label().to_owned(),
+            "ml-dsa-65" => SigningAlgorithm::MlDsa65.label().to_owned(),
+            "ed25519" => SigningAlgorithm::Ed25519.label().to_owned(),
+            other => format!("`{}`", md_cell(other)),
+        };
+        let _ = writeln!(out, "| Signature Algorithm | {label} |");
+    }
     if let Some(sbx_img) = audit["sandbox_image"].as_str() {
         let _ = writeln!(out, "| Execution Profile | `sandbox` (`docker`) |");
         if let Some(net) = audit["network_policy"].as_str() {

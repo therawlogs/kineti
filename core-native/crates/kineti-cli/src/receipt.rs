@@ -1,10 +1,10 @@
 //! Versioned native receipts. Output parsing never proves honest test execution.
 use crate::{
-    compat::{canonical, digest, public_key, verify_legacy},
+    compat::{canonical, digest, verify_legacy},
+    crypto::{self, VerifyPolicy},
     store::{self, Error, Lock, Result},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -46,61 +46,10 @@ pub struct Run {
     pub head_sha: Option<String>,
     /// Optional execution profile override ("ci", "sandbox", or "local").
     pub execution_profile: Option<String>,
+    /// Refuse signing with a legacy Ed25519 issuer key (`exit 3`).
+    pub require_pqc_signatures: bool,
 }
 
-fn pem(label: &str, der: &[u8]) -> String {
-    format!(
-        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
-        STANDARD.encode(der)
-    )
-}
-fn keys(root: &Path) -> Result<(SigningKey, String)> {
-    let pubpath = root.join(".kineti/evidence-issuer.pem");
-    let private = root.join(".kineti/evidence-issuer.pem.private");
-    let _lock = Lock::take(&root.join(".kineti/evidence-issuer.pem.init.lock"))?;
-    if !pubpath.exists() && !private.exists() {
-        let mut seed = [0; 32];
-        fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-        let key = SigningKey::from_bytes(&seed);
-        let mut der = vec![
-            0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
-        ];
-        der.extend(seed);
-        store::atomic(&private, pem("PRIVATE KEY", &der).as_bytes())?;
-        let mut der = vec![0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
-        der.extend(key.verifying_key().to_bytes());
-        store::atomic(&pubpath, pem("PUBLIC KEY", &der).as_bytes())?;
-    }
-    if fs::symlink_metadata(&pubpath).is_err() || fs::symlink_metadata(&private).is_err() {
-        return store::fail(
-            3,
-            "incomplete issuer identity; preserve originals and use reviewed recovery",
-        );
-    }
-    let raw = store::read_text_nofollow(&private)?;
-    let body = raw
-        .trim()
-        .strip_prefix("-----BEGIN PRIVATE KEY-----")
-        .and_then(|s| s.strip_suffix("-----END PRIVATE KEY-----"))
-        .ok_or_else(|| Error(3, "invalid private key".into()))?;
-    let der = STANDARD
-        .decode(body.split_whitespace().collect::<String>())
-        .map_err(|e| Error(3, e.to_string()))?;
-    if der.len() != 48
-        || der[..16]
-            != [
-                0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
-            ]
-    {
-        return store::fail(3, "unsupported issuer private-key format");
-    }
-    let key = SigningKey::from_bytes(der[16..].try_into().unwrap());
-    let public = store::read_text_nofollow(&pubpath)?;
-    if public_key(&public).map_err(|e| Error(3, e))? != key.verifying_key() {
-        return store::fail(3, "issuer keys do not match");
-    }
-    Ok((key, public))
-}
 fn unsigned(v: &Value) -> Result<String> {
     let mut v = v.clone();
     v.as_object_mut()
@@ -108,51 +57,44 @@ fn unsigned(v: &Value) -> Result<String> {
         .shift_remove("signature");
     canonical(&v).map_err(|e| Error(7, e))
 }
-/// Sign a canonical-v2 JSON object with the project's Ed25519 issuer key.
+/// Sign a canonical-v2 JSON object with the project's active issuer key (`ML-DSA-87` default, `ML-DSA-65`, or legacy `Ed25519`).
+#[cfg(test)]
 pub(crate) fn sign_object(root: &Path, value: &mut Value) -> Result<String> {
-    if !value.is_object() {
-        return store::fail(7, "receipt object required");
-    }
-    let (key, public) = keys(root)?;
-    value["encoding"] = json!("kineti-canonical-v2");
-    value["issuer_key"] = json!(public);
-    let payload = unsigned(value)?;
-    let sig = STANDARD.encode(key.sign(payload.as_bytes()).to_bytes());
-    value["signature"] = json!(sig);
-    Ok(sig)
+    crypto::sign_canonical_v2(root, value)
 }
-/// Verify a canonical-v2 Ed25519 signature on a JSON object against a trusted public key.
+/// Sign a canonical-v2 JSON object, optionally refusing legacy non-PQC issuer keys (`exit 3`).
+pub(crate) fn sign_object_with_policy(
+    root: &Path,
+    value: &mut Value,
+    require_pqc: bool,
+) -> Result<String> {
+    crypto::sign_canonical_v2_with_policy(root, value, require_pqc)
+}
+/// Verify a canonical-v2 signature (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`) against a trusted SPKI public key.
 pub fn verify_object_signature(value: &Value, trusted: &str) -> bool {
-    let check = || -> Option<()> {
-        if value.get("encoding")?.as_str()? != "kineti-canonical-v2"
-            || value.get("issuer_key")?.as_str()? != trusted
-        {
-            return None;
-        }
-        let text = value.get("signature")?.as_str()?;
-        let bytes = STANDARD.decode(text).ok()?;
-        if bytes.len() != 64 || STANDARD.encode(&bytes) != text {
-            return None;
-        }
-        public_key(trusted)
-            .ok()?
-            .verify_strict(
-                unsigned(value).ok()?.as_bytes(),
-                &Signature::from_slice(&bytes).ok()?,
-            )
-            .ok()
-    };
-    check().is_some()
+    crypto::verify_canonical_v2(value, trusted, VerifyPolicy::default())
+}
+/// Verify a canonical-v2 signature with explicit post-quantum enforcement policy.
+pub fn verify_object_signature_with_policy(
+    value: &Value,
+    trusted: &str,
+    require_pqc: bool,
+) -> bool {
+    crypto::verify_canonical_v2(value, trusted, VerifyPolicy { require_pqc })
 }
 /// Verify signature without treating parsed output as independent observation.
 pub fn signature(v: &Value, trusted: &str) -> bool {
+    signature_with_policy(v, trusted, false)
+}
+/// Verify signature with explicit post-quantum policy (`require_pqc` rejects legacy Ed25519).
+pub fn signature_with_policy(v: &Value, trusted: &str, require_pqc: bool) -> bool {
     if v.get("encoding").is_none() {
-        return verify_legacy(v, trusted);
+        return !require_pqc && verify_legacy(v, trusted);
     }
     if v["receipt_version"] != 3 || v["encoding"] != "kineti-canonical-v2" {
         return false;
     }
-    verify_object_signature(v, trusted)
+    verify_object_signature_with_policy(v, trusted, require_pqc)
 }
 fn resolve(root: &Path, command: &str) -> Result<PathBuf> {
     if command.contains('/') {
@@ -1268,7 +1210,15 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             environment[name] = json!(env_digest(name)?);
         }
         store::state(root)?;
-        let (key, public) = keys(root)?;
+        let require_pqc =
+            opts.require_pqc_signatures || crypto::configured_require_pqc_signatures(root)?;
+        let (key, public) = crypto::load_or_create_issuer(root)?;
+        if require_pqc && !key.algorithm().is_pqc() {
+            return store::fail(
+                3,
+                "legacy Ed25519 issuer key rejected by PQC policy; run 'kineti key rotate --apply' to migrate to ml-dsa-87",
+            );
+        }
         let execution_profile = opts
             .execution_profile
             .clone()
@@ -1348,6 +1298,7 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         let mut receipt = json!({
             "receipt_version": 3,
             "encoding": "kineti-canonical-v2",
+            "signature_algorithm": key.algorithm().as_str(),
             "run_id": store::nonce()?,
             "at": store::now(),
             "label": opts.label,
@@ -1361,8 +1312,8 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             "mutated_during_run": !stable,
             "issuer_key": public,
         });
-        receipt["signature"] =
-            json!(STANDARD.encode(key.sign(unsigned(&receipt)?.as_bytes()).to_bytes()));
+        let sig_bytes = key.sign(unsigned(&receipt)?.as_bytes())?;
+        receipt["signature"] = json!(STANDARD.encode(sig_bytes));
         let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
         store::lines(&root.join(".kineti/evidence.jsonl"))?;
         store::append(&root.join(".kineti/evidence.jsonl"), &receipt)?;
@@ -1469,16 +1420,24 @@ pub(crate) fn evaluate_test_output(
 pub fn check(root: &Path, label: &str, max_age: u64, expected: Option<&Value>) -> Result<Value> {
     check_kind(root, label, max_age, expected, false)
 }
-/// Check a test receipt strictly against an explicit base-branch policy JSON object
-/// instead of reading `min_passed`/`parsers` from working-tree `.kineti/gate.json`.
-pub(crate) fn check_with_policy(
+/// Check a test receipt against an explicit base-branch policy with optional CLI `--require-pqc-signatures`.
+pub(crate) fn check_with_policy_and_pqc(
     root: &Path,
     label: &str,
     max_age: u64,
     expected: Option<&Value>,
     policy: &Value,
+    require_pqc: bool,
 ) -> Result<Value> {
-    check_internal(root, label, max_age, expected, false, Some(policy))
+    check_internal(
+        root,
+        label,
+        max_age,
+        expected,
+        false,
+        Some(policy),
+        require_pqc,
+    )
 }
 
 /// Enforce 5-part receipt reuse binding:
@@ -1502,7 +1461,44 @@ pub fn can_reuse_receipt(
     trusted_producer_keys: &[String],
     allow_local_reuse: bool,
 ) -> Result<Option<Value>> {
-    let checked = match check_with_policy(root, label, max_age, Some(expected_argv), base_policy) {
+    can_reuse_receipt_with_pqc(
+        root,
+        label,
+        expected_argv,
+        max_age,
+        base_policy,
+        base_policy_sha256,
+        head_sha,
+        expected_profile,
+        trusted_producer_keys,
+        allow_local_reuse,
+        false,
+    )
+}
+
+/// Enforce 5-part receipt reuse binding with optional strict PQC signature enforcement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_reuse_receipt_with_pqc(
+    root: &Path,
+    label: &str,
+    expected_argv: &Value,
+    max_age: u64,
+    base_policy: &Value,
+    base_policy_sha256: &str,
+    head_sha: Option<&str>,
+    expected_profile: &str,
+    trusted_producer_keys: &[String],
+    allow_local_reuse: bool,
+    require_pqc: bool,
+) -> Result<Option<Value>> {
+    let checked = match check_with_policy_and_pqc(
+        root,
+        label,
+        max_age,
+        Some(expected_argv),
+        base_policy,
+        require_pqc,
+    ) {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
@@ -1575,7 +1571,26 @@ pub fn check_kind(
     expected: Option<&Value>,
     operational: bool,
 ) -> Result<Value> {
-    check_internal(root, label, max_age, expected, operational, None)
+    check_kind_with_pqc(root, label, max_age, expected, operational, false)
+}
+/// Check test or operational evidence with optional CLI `--require-pqc-signatures`.
+pub fn check_kind_with_pqc(
+    root: &Path,
+    label: &str,
+    max_age: u64,
+    expected: Option<&Value>,
+    operational: bool,
+    require_pqc: bool,
+) -> Result<Value> {
+    check_internal(
+        root,
+        label,
+        max_age,
+        expected,
+        operational,
+        None,
+        require_pqc,
+    )
 }
 fn parse_policy_parser(policy: &Value, label: &str) -> Result<Option<String>> {
     let Some(raw) = policy.get("parsers") else {
@@ -1605,11 +1620,17 @@ fn check_internal(
     expected: Option<&Value>,
     operational: bool,
     policy_override: Option<&Value>,
+    require_pqc_flag: bool,
 ) -> Result<Value> {
     if max_age == 0 || max_age > 5_256_000 {
         return store::fail(2, "receipt age must be 1..5256000 minutes");
     }
     store::state(root)?;
+    let require_pqc = require_pqc_flag
+        || match policy_override {
+            Some(policy) => crypto::policy_require_pqc_signatures(policy)?,
+            None => crypto::configured_require_pqc_signatures(root)?,
+        };
     let records = {
         let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
         store::lines(&root.join(".kineti/evidence.jsonl"))?
@@ -1628,12 +1649,32 @@ fn check_internal(
             Error(7, "trusted issuer missing".into())
         }
     })?;
-    if !signature(r, &trusted) {
-        return store::fail(7, "altered or untrusted receipt");
-    }
-    if r["receipt_version"] != 3 || r["encoding"] != "kineti-canonical-v2" {
+    let verified_alg = if r.get("encoding").is_none() {
+        if !verify_legacy(r, &trusted) {
+            return store::fail(7, "altered or untrusted receipt");
+        }
+        if require_pqc {
+            return store::fail(
+                7,
+                "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+            );
+        }
         return store::fail(6,"legacy signature is valid; exact legacy runtime/parser freshness is unsupported by this native installation, so it cannot authorize CI");
-    }
+    } else {
+        if r["receipt_version"] != 3 || r["encoding"] != "kineti-canonical-v2" {
+            return store::fail(7, "altered or untrusted receipt");
+        }
+        match crypto::verify_canonical_v2_detailed(r, &trusted, VerifyPolicy { require_pqc }) {
+            Ok(alg) => alg,
+            Err("pqc_required") => {
+                return store::fail(
+                    7,
+                    "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                );
+            }
+            Err(_) => return store::fail(7, "altered or untrusted receipt"),
+        }
+    };
     let at = time::OffsetDateTime::parse(
         r["at"]
             .as_str()
@@ -1799,9 +1840,15 @@ fn check_internal(
             }
         }
     }
-    Ok(
-        json!({"status":if is_test {"fresh"} else {"operational"},"signature_valid":true,"independent_test_execution":false,"gate_authorized":is_test,"receipt":r}),
-    )
+    Ok(json!({
+        "status": if is_test { "fresh" } else { "operational" },
+        "signature_valid": true,
+        "signature_algorithm": verified_alg.as_str(),
+        "pqc_signature": verified_alg.is_pqc(),
+        "independent_test_execution": false,
+        "gate_authorized": is_test,
+        "receipt": r
+    }))
 }
 
 // Test-only, thread-local syscall argument seams. None of this module or its

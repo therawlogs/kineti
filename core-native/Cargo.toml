@@ -13,6 +13,9 @@ repository = "https://github.com/therawlogs/kineti"
 
 [workspace.dependencies]
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = "z"
 lto = true

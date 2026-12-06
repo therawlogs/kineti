@@ -68,3 +68,57 @@
 If you ever prefer GitHub Pages instead of Cloudflare Pages:
 - On a personal GitHub Free plan, GitHub Pages requires a **public** repository (either making `therawlogs/kineti` public later, or copying only `website/` into a separate public `therawlogs/getkineti-site` repo with `CNAME` and `.nojekyll`).
 - All internal links in `website/` explicitly use `/docs.html`, `/terms.html`, and `/privacy.html`, so both Cloudflare Pages and GitHub Pages work cleanly with zero broken links.
+
+---
+
+## 5. Live TLS Certificate Chain Audit (Chrome & Edge March 15, 2027 P-256 CA Distrust)
+
+In December 2026, NSA issued guidance flagging 256-bit elliptic curves (NIST P-256 and Ed25519/X25519) and urging transition to NIST post-quantum algorithms (ML-DSA / ML-KEM), and Chrome/Edge announced distrust of HTTPS certificate chains containing **ECDSA P-256 (`prime256v1`) root or intermediate CA keys** starting **March 15, 2027** (affecting chains such as Google Trust Services `WE1`).
+
+Note that Kineti’s `kineti` CLI signs receipts and audit bundles completely offline using **FIPS 204 / RFC 9881 `ML-DSA-87`** (with read-only legacy Ed25519 verification), while `getkineti.com` HTTPS uses Cloudflare edge WebPKI certificates—so the website certificate chain must be audited separately.
+
+### Audit command (run for both `getkineti.com` and `www.getkineti.com`)
+
+```bash
+TMPDIR_TLS="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_TLS"' EXIT
+
+for host in getkineti.com www.getkineti.com; do
+  echo "================ $host ================"
+  openssl s_client -connect "${host}:443" -servername "$host" -showcerts </dev/null 2>/dev/null \
+    | tee "$TMPDIR_TLS/${host}-handshake.txt" \
+    | awk -v dir="$TMPDIR_TLS" -v h="$host" '
+        /BEGIN CERTIFICATE/,/END CERTIFICATE/ {
+          if (/BEGIN CERTIFICATE/) { a++ }
+          out = dir "/" h "-cert" a ".pem"
+          print > out
+        }'
+  grep -E "Protocol|Cipher|Server Temp Key|Peer signing digest" "$TMPDIR_TLS/${host}-handshake.txt" || true
+  for f in "$TMPDIR_TLS/${host}"-cert*.pem; do
+    echo "--- $(basename "$f") ---"
+    openssl x509 -in "$f" -noout -subject -issuer -dates -text \
+      | grep -E "Subject:|Issuer:|Public Key Algorithm:|ASN1 OID:|Not After"
+  done
+done
+```
+
+### Pass criteria
+
+1. **Zero P-256 CA keys in the served chain:** Inspect every intermediate and root CA certificate (`cert2.pem`, `cert3.pem`, etc.). None may report `ASN1 OID: prime256v1` (`P-256` / `secp256r1`)—all CA keys must be **P-384 (`secp384r1`)**, **RSA-3072+**, or a future WebPKI post-quantum CA chain before March 15, 2027.
+2. **Post-quantum hybrid TLS 1.3 key exchange:** `Server Temp Key` reports `X25519MLKEM768` (or a stronger NIST ML-KEM hybrid group) over TLS 1.3 on Cloudflare edge.
+
+### Remediation if `WE1` (or another P-256 CA) is present
+
+1. Open **Cloudflare Dashboard → `getkineti.com` → SSL/TLS → Edge Certificates**.
+2. Inspect the active **Universal SSL** certificate issuer and intermediate chain. Cloudflare and Google Trust Services are rolling off P-256 intermediates (`WE1`) ahead of March 15, 2027.
+3. If `WE1` (P-256) is still served as February 2027 approaches, trigger a Universal SSL CA rotation (or select a non-P-256 CA such as DigiCert / Let’s Encrypt P-384/RSA chain) and re-run the audit command above until every CA certificate in the served chain passes without `prime256v1`.
+4. Confirm **SSL/TLS → Edge Certificates → Post-Quantum Encryption** remains enabled (Cloudflare serves `X25519MLKEM768` by default; note that OpenSSL 3.5+ or modern Chrome/Firefox is required on the client side to negotiate and display `X25519MLKEM768`).
+
+### Baseline snapshot recorded December 6, 2026
+
+Both `getkineti.com` and `www.getkineti.com` served:
+- Leaf `CN=getkineti.com` (ECDSA 256-bit, valid `Nov 26 2026` – `Feb 24 2027 GMT`)
+- Intermediate `CN=WE1` (`O=Google Trust Services`, **ECDSA P-256 / 256-bit**, valid through `Feb 20 2029 GMT`) — **needs re-audit on renewal before March 15, 2027**
+- Root `CN=GTS Root R4` (ECDSA P-384 / 384-bit)
+
+
