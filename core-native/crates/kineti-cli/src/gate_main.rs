@@ -1,6 +1,6 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    baseline, gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
+    baseline, crypto, gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -111,16 +111,17 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.1.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.1.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
         "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
-        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
-        "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "key" => "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
+        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
+        "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -283,7 +284,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--base-executed",
                     "--trusted-baseline-key",
                 ],
-                &["--allow-test-reduction"],
+                &["--allow-test-reduction", "--require-pqc-signatures"],
             )?;
             a.clean()?;
             let commands = a
@@ -305,6 +306,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     base_executed,
                     trusted_baseline_key,
                     allow_test_reduction: a.yes("--allow-test-reduction"),
+                    require_pqc_signatures: a.yes("--require-pqc-signatures"),
                 },
             )?))
         }
@@ -337,6 +339,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--no-artifacts",
                     "--allow-policy-change",
                     "--allow-test-reduction",
+                    "--require-pqc-signatures",
                     "--require-ci",
                     "--allow-local-reuse",
                     "--compare-base",
@@ -431,6 +434,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     base_executed,
                     compare_base: a.yes("--compare-base"),
                     trusted_baseline_key,
+                    require_pqc_signatures: a.yes("--require-pqc-signatures"),
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
@@ -478,13 +482,40 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                 },
             )
         }
+        "key" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("status");
+            let args = if rest.is_empty() { rest } else { &rest[1..] };
+            match sub {
+                "status" => {
+                    let a = Args::parse(args, &[], &[])?;
+                    a.clean()?;
+                    crypto::key_status(root)
+                }
+                "rotate" => {
+                    let a = Args::parse(args, &["--algorithm"], &["--apply"])?;
+                    a.clean()?;
+                    let alg = match a.one("--algorithm")? {
+                        Some(raw) => crypto::SigningAlgorithm::parse_pqc(raw)?,
+                        None => crypto::SigningAlgorithm::MlDsa87,
+                    };
+                    crypto::key_rotate(root, alg, a.yes("--apply"))
+                }
+                _ => store::fail(2, "key supports status or rotate"),
+            }
+        }
         "status" => {
             let a = Args::parse(rest, &[], &["--project-only"])?;
             a.clean()?;
             if a.yes("--project-only") {
                 Ok(json!({"state":store::state(root)?}))
             } else {
-                Ok(json!({"state":store::state(root)?,"spend":spend::inspect(root,false)?}))
+                let state = store::state(root)?;
+                let spend = spend::inspect(root, false)?;
+                let issuer_key = match crypto::key_status(root) {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e.1, "code": e.0}),
+                };
+                Ok(json!({"state":state,"spend":spend,"issuer_key":issuer_key}))
             }
         }
         "test" | "evidence" => {
@@ -556,21 +587,29 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                         "--history",
                         "--trusted-key",
                     ],
-                    &["--signature-only"],
+                    &["--signature-only", "--require-pqc-signatures"],
                 )?;
                 a.clean()?;
                 if a.yes("--signature-only") {
+                    let require_pqc = a.yes("--require-pqc-signatures")
+                        || crypto::configured_require_pqc_signatures(root)?;
                     let trusted = store::read_text_nofollow(
                         &root.join(a.text("--trusted-key", ".kineti/evidence-issuer.pem")?),
                     )?;
                     if let Some(path) = a.one("--history")? {
                         let rows = store::lines(&root.join(path))?;
                         return Ok(
-                            json!({"signature_valid":rows.iter().map(|r|receipt::signature(r,&trusted)).collect::<Vec<_>>(),"independent_test_execution":false,"gate_authorized":false}),
+                            json!({"signature_valid":rows.iter().map(|r|receipt::signature_with_policy(r,&trusted,require_pqc)).collect::<Vec<_>>(),"independent_test_execution":false,"gate_authorized":false}),
                         );
                     }
                     let r = store::read(&root.join(a.text("--receipt", "")?))?;
-                    if !receipt::signature(&r, &trusted) {
+                    if !receipt::signature_with_policy(&r, &trusted, require_pqc) {
+                        if require_pqc && receipt::signature(&r, &trusted) {
+                            return store::fail(
+                                7,
+                                "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                            );
+                        }
                         return store::fail(7, "invalid signature or issuer");
                     }
                     return Ok(
@@ -582,12 +621,13 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                     .map(serde_json::from_str::<Value>)
                     .transpose()
                     .map_err(|e| Error(2, e.to_string()))?;
-                receipt::check_kind(
+                receipt::check_kind_with_pqc(
                     root,
                     &a.text("--label", "test")?,
                     a.number("--max-age-min", 240)?,
                     expected.as_ref(),
                     cmd == "evidence",
+                    a.yes("--require-pqc-signatures"),
                 )
             } else {
                 store::fail(2, "test supports run, check, baseline, or fingerprint")

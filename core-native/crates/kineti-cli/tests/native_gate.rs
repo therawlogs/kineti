@@ -779,17 +779,12 @@ fn named_saga_begin_and_commit_are_preserved() {
 
 fn resign(p: &Project, r: &mut Value) {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use ed25519_dalek::{Signer, SigningKey};
     let pem = fs::read_to_string(p.0.join(".kineti/evidence-issuer.pem.private")).unwrap();
-    let encoded = pem
-        .lines()
-        .filter(|s| !s.starts_with("-----"))
-        .collect::<String>();
-    let der = STANDARD.decode(encoded).unwrap();
-    let key = SigningKey::from_bytes(der[16..].try_into().unwrap());
+    let key = kineti_cli::crypto::PrivateKey::parse_pkcs8_pem(&pem).unwrap();
     r.as_object_mut().unwrap().shift_remove("signature");
     let bytes = kineti_cli::compat::canonical(r).unwrap();
-    r["signature"] = json!(STANDARD.encode(key.sign(bytes.as_bytes()).to_bytes()));
+    let sig = key.sign(bytes.as_bytes()).unwrap();
+    r["signature"] = json!(STANDARD.encode(sig));
 }
 
 #[test]
@@ -4178,4 +4173,558 @@ fn setup_maven_and_junit_report_cli_and_help_checks() {
     assert!(p_text.contains("--baseline"), "{p_text}");
     assert!(p_text.contains("--base-executed"), "{p_text}");
     assert!(p_text.contains("--compare-base"), "{p_text}");
+    assert!(p_text.contains("--require-pqc-signatures"), "{p_text}");
+
+    let key_help = p.run(&["key", "--help"]);
+    assert!(key_help.status.success());
+    let k_text = String::from_utf8_lossy(&key_help.stdout);
+    assert!(k_text.contains("rotate"), "{k_text}");
+}
+
+#[test]
+fn pqc_ml_dsa_87_default_end_to_end_across_cli_commands() {
+    let p = Project::new();
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    fs::write(p.0.join("src_test.txt"), "test input\n").unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {
+                "unit": ["/bin/sh", "-c", "printf '[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0\\n'"]
+            },
+            "parsers": { "unit": "maven" },
+            "required_tests": ["src_test.txt"],
+            "require_pqc_signatures": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    run_git_checked(&p.0, &["config", "user.email", "test@example.com"]);
+    run_git_checked(&p.0, &["config", "user.name", "Test"]);
+    run_git_checked(
+        &p.0,
+        &["add", ".gitignore", ".kineti/gate.json", "src_test.txt"],
+    );
+    run_git_checked(&p.0, &["commit", "-m", "base"]);
+
+    let before_key = p.run(&["key", "status"]);
+    assert!(before_key.status.success(), "{}", value(&before_key));
+    assert_eq!(value(&before_key)["result"]["initialized"], false);
+    assert_eq!(
+        value(&before_key)["result"]["default_new_algorithm"],
+        "ml-dsa-87"
+    );
+
+    let run_out = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src_test.txt",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0\\n'",
+    ]);
+    assert!(run_out.status.success(), "{}", value(&run_out));
+    assert_eq!(
+        value(&run_out)["result"]["signature_algorithm"],
+        "ml-dsa-87"
+    );
+
+    let key_status = p.run(&["key", "status"]);
+    assert!(key_status.status.success(), "{}", value(&key_status));
+    let ks = &value(&key_status)["result"];
+    assert_eq!(ks["initialized"], true);
+    assert_eq!(ks["algorithm"], "ml-dsa-87");
+    assert_eq!(ks["pqc"], true);
+    assert!(ks["deprecation_warning"].is_null());
+    assert_eq!(ks["require_pqc_signatures"], true);
+
+    let status = p.run(&["status"]);
+    assert!(status.status.success(), "{}", value(&status));
+    assert_eq!(
+        value(&status)["result"]["issuer_key"]["algorithm"],
+        "ml-dsa-87"
+    );
+    assert_eq!(value(&status)["result"]["issuer_key"]["pqc"], true);
+
+    let check = p.run(&[
+        "test",
+        "check",
+        "--label",
+        "unit",
+        "--require-pqc-signatures",
+    ]);
+    assert!(check.status.success(), "{}", value(&check));
+    assert_eq!(value(&check)["result"]["signature_algorithm"], "ml-dsa-87");
+    assert_eq!(value(&check)["result"]["pqc_signature"], true);
+
+    let base_out = p.run(&[
+        "test",
+        "baseline",
+        "--out",
+        ".kineti/main-baseline.json",
+        "--label",
+        "unit",
+        "--ref",
+        "main",
+    ]);
+    assert!(base_out.status.success(), "{}", value(&base_out));
+    let base_doc = &value(&base_out)["result"];
+    assert_eq!(base_doc["signature_algorithm"], "ml-dsa-87");
+    let pub_pem = fs::read_to_string(p.0.join(".kineti/evidence-issuer.pem")).unwrap();
+    assert!(kineti_cli::baseline::verify_signature_with_policy(
+        base_doc, &pub_pem, true
+    ));
+
+    let ci = p.run(&[
+        "ci",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        ".kineti/main-baseline.json",
+        "--trusted-baseline-key",
+        ".kineti/evidence-issuer.pem",
+        "--require-pqc-signatures",
+    ]);
+    assert!(ci.status.success(), "{}", value(&ci));
+    assert_eq!(
+        value(&ci)["result"]["checks"][0]["signature_algorithm"],
+        "ml-dsa-87"
+    );
+
+    let pr = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        ".kineti/main-baseline.json",
+        "--trusted-baseline-key",
+        ".kineti/evidence-issuer.pem",
+        "--require-pqc-signatures",
+        "--audit-out",
+        ".kineti/pr-audit.json",
+        "--summary-out",
+        ".kineti/pr-summary.md",
+        "--packet-out",
+        ".kineti/pr-packet.json",
+    ]);
+    assert!(pr.status.success(), "{}", value(&pr));
+    let audit = &value(&pr)["result"];
+    assert_eq!(audit["signature_algorithm"], "ml-dsa-87");
+    assert_eq!(audit["pqc_signature"], true);
+    assert_eq!(
+        audit["evidence_checks"][0]["signature_algorithm"],
+        "ml-dsa-87"
+    );
+    assert!(kineti_cli::pr_guard::verify_audit_with_policy(
+        audit, &pub_pem, true
+    ));
+    let summary = fs::read_to_string(p.0.join(".kineti/pr-summary.md")).unwrap();
+    assert!(summary.contains("`ml-dsa-87` (FIPS 204 PQC)"), "{summary}");
+    let packet: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/pr-packet.json")).unwrap())
+            .unwrap();
+    assert_eq!(packet["signature_algorithm"], "ml-dsa-87");
+    assert_eq!(packet["pqc_signature"], true);
+
+    let st = p.run(&["self-test"]);
+    assert!(st.status.success(), "{}", value(&st));
+}
+
+#[test]
+fn legacy_ed25519_repo_warns_rejects_under_pqc_policy_and_rotates_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = Project::new();
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    fs::write(p.0.join("src_test.txt"), "test input\n").unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {
+                "unit": ["/bin/sh", "-c", "printf '[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\\n'"]
+            },
+            "parsers": { "unit": "maven" },
+            "required_tests": ["src_test.txt"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    run_git_checked(&p.0, &["config", "user.email", "test@example.com"]);
+    run_git_checked(&p.0, &["config", "user.name", "Test"]);
+    run_git_checked(
+        &p.0,
+        &["add", ".gitignore", ".kineti/gate.json", "src_test.txt"],
+    );
+    run_git_checked(&p.0, &["commit", "-m", "base"]);
+
+    // Seed a pre-existing legacy Ed25519 issuer keypair.
+    let ed_key =
+        kineti_cli::crypto::PrivateKey::generate(kineti_cli::crypto::SigningAlgorithm::Ed25519)
+            .unwrap();
+    let ed_pub = ed_key.public_key().to_spki_pem();
+    kineti_cli::store::atomic(
+        &p.0.join(".kineti/evidence-issuer.pem.private"),
+        ed_key.to_pkcs8_pem().as_bytes(),
+    )
+    .unwrap();
+    kineti_cli::store::atomic(&p.0.join(".kineti/evidence-issuer.pem"), ed_pub.as_bytes()).unwrap();
+
+    // Key status surfaces deprecation warning.
+    let ks = p.run(&["key", "status"]);
+    assert!(ks.status.success(), "{}", value(&ks));
+    assert_eq!(value(&ks)["result"]["algorithm"], "ed25519");
+    assert_eq!(value(&ks)["result"]["pqc"], false);
+    assert!(value(&ks)["result"]["deprecation_warning"]
+        .as_str()
+        .unwrap()
+        .contains("kineti key rotate --apply"));
+
+    // Existing Ed25519 repo continues passing under default policy (require_pqc_signatures: false).
+    let run_ed = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src_test.txt",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\\n'",
+    ]);
+    assert!(run_ed.status.success(), "{}", value(&run_ed));
+    assert_eq!(value(&run_ed)["result"]["signature_algorithm"], "ed25519");
+
+    assert!(p
+        .run(&["test", "check", "--label", "unit"])
+        .status
+        .success());
+    let base_ed = p.run(&[
+        "test",
+        "baseline",
+        "--out",
+        ".kineti/ed-baseline.json",
+        "--label",
+        "unit",
+    ]);
+    assert!(base_ed.status.success(), "{}", value(&base_ed));
+    assert_eq!(value(&base_ed)["result"]["signature_algorithm"], "ed25519");
+
+    let pr_ed = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--audit-out",
+        ".kineti/ed-audit.json",
+        "--summary-out",
+        ".kineti/ed-summary.md",
+    ]);
+    assert!(pr_ed.status.success(), "{}", value(&pr_ed));
+    assert_eq!(value(&pr_ed)["result"]["signature_algorithm"], "ed25519");
+    assert_eq!(value(&pr_ed)["result"]["pqc_signature"], false);
+    assert!(value(&pr_ed)["result"]["signature_deprecation_warning"]
+        .as_str()
+        .unwrap()
+        .contains("deprecated"));
+    let ed_summary = fs::read_to_string(p.0.join(".kineti/ed-summary.md")).unwrap();
+    assert!(ed_summary.contains("legacy 256-bit ECC"), "{ed_summary}");
+
+    // Strict PQC CLI flag rejects legacy Ed25519 verification with exit 7 and signing with exit 3.
+    let chk_pqc = p.run(&[
+        "test",
+        "check",
+        "--label",
+        "unit",
+        "--require-pqc-signatures",
+    ]);
+    assert_eq!(chk_pqc.status.code(), Some(7), "{}", value(&chk_pqc));
+
+    let ci_pqc = p.run(&[
+        "ci",
+        "--require-evidence",
+        "unit",
+        "--require-pqc-signatures",
+    ]);
+    assert_eq!(ci_pqc.status.code(), Some(7), "{}", value(&ci_pqc));
+
+    let pr_ev_pqc = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--require-pqc-signatures",
+    ]);
+    assert_eq!(pr_ev_pqc.status.code(), Some(7), "{}", value(&pr_ev_pqc));
+
+    let pr_base_pqc = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        ".kineti/ed-baseline.json",
+        "--trusted-baseline-key",
+        ".kineti/evidence-issuer.pem",
+        "--require-pqc-signatures",
+    ]);
+    assert_eq!(
+        pr_base_pqc.status.code(),
+        Some(7),
+        "{}",
+        value(&pr_base_pqc)
+    );
+
+    let pr_sign_pqc = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-pqc-signatures",
+    ]);
+    assert_eq!(
+        pr_sign_pqc.status.code(),
+        Some(3),
+        "{}",
+        value(&pr_sign_pqc)
+    );
+
+    // Preview-only key rotate writes zero files.
+    let preview = p.run(&["key", "rotate"]);
+    assert!(preview.status.success(), "{}", value(&preview));
+    assert_eq!(value(&preview)["result"]["applied"], false);
+    assert_eq!(value(&preview)["result"]["preview"], true);
+    assert!(!p.0.join(".kineti/keys").exists());
+    assert_eq!(
+        fs::read_to_string(p.0.join(".kineti/evidence-issuer.pem")).unwrap(),
+        ed_pub
+    );
+
+    // Apply key rotation -> archives Ed25519 key (0o600), rotates to ML-DSA-87, logs rotation.
+    let rotated = p.run(&["key", "rotate", "--algorithm", "ml-dsa-87", "--apply"]);
+    assert!(rotated.status.success(), "{}", value(&rotated));
+    let rot_res = &value(&rotated)["result"];
+    assert_eq!(rot_res["applied"], true);
+    assert_eq!(rot_res["algorithm"], "ml-dsa-87");
+    assert_eq!(rot_res["pqc"], true);
+    let archived_pub_rel = rot_res["prior_key"]["archive_public_path"]
+        .as_str()
+        .unwrap();
+    let archived_priv_rel = rot_res["prior_key"]["archive_private_path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(p.0.join(archived_pub_rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(p.0.join(archived_priv_rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(p.0.join(".kineti/key-rotations.jsonl").exists());
+
+    // Historical Ed25519 receipt still verifies against the archived key (default policy),
+    // while --require-pqc-signatures rejects it.
+    let hist_default = p.run(&[
+        "test",
+        "check",
+        "--signature-only",
+        "--history",
+        ".kineti/evidence.jsonl",
+        "--trusted-key",
+        archived_pub_rel,
+    ]);
+    assert!(hist_default.status.success(), "{}", value(&hist_default));
+    assert_eq!(
+        value(&hist_default)["result"]["signature_valid"],
+        json!([true])
+    );
+
+    let hist_pqc = p.run(&[
+        "test",
+        "check",
+        "--signature-only",
+        "--history",
+        ".kineti/evidence.jsonl",
+        "--trusted-key",
+        archived_pub_rel,
+        "--require-pqc-signatures",
+    ]);
+    assert!(hist_pqc.status.success(), "{}", value(&hist_pqc));
+    assert_eq!(
+        value(&hist_pqc)["result"]["signature_valid"],
+        json!([false])
+    );
+
+    // Fresh run after rotation signs with ML-DSA-87 and passes strict PQC policy across all commands.
+    let run_pqc = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src_test.txt",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\\n'",
+    ]);
+    assert!(run_pqc.status.success(), "{}", value(&run_pqc));
+    assert_eq!(
+        value(&run_pqc)["result"]["signature_algorithm"],
+        "ml-dsa-87"
+    );
+
+    assert!(p
+        .run(&[
+            "test",
+            "check",
+            "--label",
+            "unit",
+            "--require-pqc-signatures"
+        ])
+        .status
+        .success());
+    assert!(p
+        .run(&[
+            "ci",
+            "--require-evidence",
+            "unit",
+            "--require-pqc-signatures"
+        ])
+        .status
+        .success());
+    assert!(p
+        .run(&[
+            "pr-check",
+            "--base-ref",
+            "main",
+            "--head-ref",
+            "HEAD",
+            "--require-evidence",
+            "unit",
+            "--require-pqc-signatures",
+        ])
+        .status
+        .success());
+}
+
+#[test]
+fn pqc_algorithm_downgrade_forged_sig_and_gate_json_policy_enforced() {
+    let p = Project::new();
+    fs::write(p.0.join("src_test.txt"), "test input\n").unwrap();
+    let run_out = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src_test.txt",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0\\n'",
+    ]);
+    assert!(run_out.status.success(), "{}", value(&run_out));
+
+    // Stripping signature_algorithm on an ML-DSA-87 receipt must fail closed (exit 7).
+    let ev_path = p.0.join(".kineti/evidence.jsonl");
+    let mut rows = kineti_cli::store::lines(&ev_path).unwrap();
+    rows[0]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("signature_algorithm");
+    resign(&p, &mut rows[0]);
+    fs::write(&ev_path, rows[0].to_string() + "\n").unwrap();
+    assert_eq!(
+        p.run(&["test", "check", "--label", "unit"]).status.code(),
+        Some(7)
+    );
+
+    // Base gate.json with require_pqc_signatures: true rejects Ed25519 signing (exit 3) without CLI flag.
+    let p2 = Project::new();
+    fs::write(p2.0.join("src_test.txt"), "test input\n").unwrap();
+    fs::write(
+        p2.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "require_pqc_signatures": true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ed_key =
+        kineti_cli::crypto::PrivateKey::generate(kineti_cli::crypto::SigningAlgorithm::Ed25519)
+            .unwrap();
+    kineti_cli::store::atomic(
+        &p2.0.join(".kineti/evidence-issuer.pem.private"),
+        ed_key.to_pkcs8_pem().as_bytes(),
+    )
+    .unwrap();
+    kineti_cli::store::atomic(
+        &p2.0.join(".kineti/evidence-issuer.pem"),
+        ed_key.public_key().to_spki_pem().as_bytes(),
+    )
+    .unwrap();
+    let blocked_run = p2.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src_test.txt",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0\\n'",
+    ]);
+    assert_eq!(
+        blocked_run.status.code(),
+        Some(3),
+        "{}",
+        value(&blocked_run)
+    );
 }

@@ -2,7 +2,7 @@
 use crate::{
     baseline,
     compat::digest,
-    receipt, spend,
+    crypto, receipt, spend,
     store::{self, Error, Result},
 };
 use serde_json::{json, Value};
@@ -13,17 +13,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Optional baseline comparison parameters for `kineti ci`.
+/// Optional baseline comparison and signature policy parameters for `kineti ci`.
 #[derive(Debug, Default, Clone)]
 pub struct CiBaselineOpts {
     /// Optional path to a `kineti-test-baseline-v1` JSON file from `main`.
     pub baseline_path: Option<PathBuf>,
     /// Optional inline per-label executed test counts (`--base-executed label=count`).
     pub base_executed: BTreeMap<String, u64>,
-    /// Optional SPKI PEM public key required to verify `--baseline` Ed25519 signature.
+    /// Optional SPKI PEM public key (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`) required to verify `--baseline` signature.
     pub trusted_baseline_key: Option<String>,
     /// Explicitly permit executed test-count drops below baseline.
     pub allow_test_reduction: bool,
+    /// Reject legacy Ed25519 receipts, baselines, and trusted keys (`exit 7`).
+    pub require_pqc_signatures: bool,
 }
 
 /// Check state, reported spending and every required exact-command receipt.
@@ -54,6 +56,22 @@ pub fn ci_with_baseline(
     } else {
         json!({})
     };
+    let require_pqc =
+        baseline_opts.require_pqc_signatures || crypto::policy_require_pqc_signatures(&config)?;
+    if require_pqc {
+        if let Some(ref pem) = baseline_opts.trusted_baseline_key {
+            match crypto::PublicKey::parse_spki_pem(pem) {
+                Ok(pk) if pk.algorithm().is_pqc() => {}
+                Ok(_) => {
+                    return store::fail(
+                        7,
+                        "legacy Ed25519 trusted baseline key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                    );
+                }
+                Err(_) => return store::fail(7, "invalid --trusted-baseline-key SPKI PEM"),
+            }
+        }
+    }
     let labels = if required.is_empty() {
         config["required_checks"]
             .as_array()
@@ -116,12 +134,18 @@ pub fn ci_with_baseline(
             )
         })?;
         validate_argv(expected)?;
-        let check = receipt::check(root, label, max_age, Some(expected)).map_err(|e| {
-            Error(
-                1,
-                format!("required check {label}: {} (evidence code {})", e.1, e.0),
-            )
-        })?;
+        let check =
+            receipt::check_kind_with_pqc(root, label, max_age, Some(expected), false, require_pqc)
+                .map_err(|e| {
+                    if require_pqc && e.0 == 7 && e.1.contains("PQC policy") {
+                        Error(7, format!("required check {label}: {}", e.1))
+                    } else {
+                        Error(
+                            1,
+                            format!("required check {label}: {} (evidence code {})", e.1, e.0),
+                        )
+                    }
+                })?;
         if let Some(min) = label_min_passed(root, label)? {
             let passed = check["receipt"]["verification"]["passed"].as_u64();
             if passed.is_none_or(|n| n < min) {
@@ -136,7 +160,12 @@ pub fn ci_with_baseline(
         }
         let executed = receipt::receipt_executed_count(&check["receipt"]);
         observed_executed.insert(label.clone(), executed);
-        checks.push(json!({"label":label,"status":check["status"],"executed":executed}));
+        checks.push(json!({
+            "label": label,
+            "status": check["status"],
+            "executed": executed,
+            "signature_algorithm": check["signature_algorithm"],
+        }));
     }
 
     let require_baseline = config
@@ -161,8 +190,11 @@ pub fn ci_with_baseline(
             if !full.exists() {
                 return store::fail(1, format!("baseline file not found: {}", bpath.display()));
             }
-            loaded_baseline =
-                baseline::load_file(&full, baseline_opts.trusted_baseline_key.as_deref())?;
+            loaded_baseline = baseline::load_file_with_policy(
+                &full,
+                baseline_opts.trusted_baseline_key.as_deref(),
+                require_pqc,
+            )?;
         }
         if !baseline_opts.base_executed.is_empty() {
             for (k, v) in &baseline_opts.base_executed {
