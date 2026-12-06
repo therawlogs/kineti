@@ -113,6 +113,14 @@ jobs:
           write-step-summary: "true"
 "#;
 
+/// Exact SHA-256 digests of prior unmodified Kineti-owned portable skill templates
+/// so fresh clones of earlier Kineti repositories upgrade cleanly (with backup)
+/// while still preserving any user-edited skill file.
+const PRIOR_PORTABLE_SKILL_SHA256S: &[&str] = &[
+    // Kineti 1.1.0 PORTABLE_SKILL_TEMPLATE
+    "d9805f320027cb51ac3cb3e0e2fb6222b3f8eae2bcf29513979d6ec5de64fd87",
+];
+
 /// One portable Agent Skill (`SKILL.md`) for compatible coding agents.
 /// Explicitly states honest host-verification and MCP limits.
 pub const PORTABLE_SKILL_TEMPLATE: &str = r#"---
@@ -127,7 +135,7 @@ Use Kineti's fixed rules to verify pull requests before claiming checks passed.
 
 ## Workflow
 
-1. Never edit `.kineti/gate.json`, `.github/workflows/`, test configs, or add test-skip/ignore directives (`@pytest.mark.skip`, `it.skip`, `#[ignore]`, `t.Skip`, `--passWithNoTests`) to bypass a failing check.
+1. Never edit `.kineti/gate.json`, `.github/workflows/`, test configs, or add test-skip/ignore directives (`@pytest.mark.skip`, `it.skip`, `#[ignore]`, `t.Skip`, `@Disabled`, `@Ignore`, `--passWithNoTests`, `-DskipTests`) to bypass a failing check.
 2. Run configured verification explicitly:
    - `kineti test run --label <label> --required-test <path> -- <argv...>`
    - `kineti review --base-ref <base-ref> --head-ref HEAD --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md --packet-out .kineti/pr-investigation.json`
@@ -159,10 +167,12 @@ pub struct SetupOpts<'a> {
     pub command_json: Option<&'a str>,
     /// Optional explicit check command raw argv passed after `--` (never executed during `setup`).
     pub command_argv: Option<Vec<String>>,
-    /// Optional explicit parser mode (`auto`, `cargo`, `bun`, `junit`, `exit-code`).
+    /// Optional explicit parser mode (`auto`, `cargo`, `bun`, `junit`, `maven`, `exit-code`).
     pub parser: Option<&'a str>,
     /// Optional explicit required test paths (validated syntactically only; never executed).
     pub required_tests: Vec<String>,
+    /// Optional JUnit XML report files, directories, or globs to record in `.kineti/gate.json`.
+    pub junit_reports: Vec<String>,
     /// Apply previewed operations (false = read-only preview with zero disk writes).
     pub apply: bool,
     /// Remove only unmodified Kineti-owned setup/Codex files and blocks.
@@ -274,6 +284,49 @@ fn detect_stack_suggestions(root: &Path) -> Vec<Value> {
             "applied_to_policy": false
         }));
     }
+    if is_regular_non_symlink(root, "pom.xml") {
+        let cmd = if is_regular_non_symlink(root, "mvnw") {
+            vec!["./mvnw", "test"]
+        } else {
+            vec!["mvn", "test"]
+        };
+        out.push(json!({
+            "stack": "java-maven",
+            "marker": "pom.xml",
+            "suggested_label": "unit",
+            "suggested_command": cmd,
+            "suggested_parser": "junit",
+            "suggested_junit_reports": ["**/target/surefire-reports/TEST-*.xml"],
+            "suggested_required_tests": ["src/test/java"],
+            "advisory_only": true,
+            "applied_to_policy": false
+        }));
+    }
+    if is_regular_non_symlink(root, "build.gradle")
+        || is_regular_non_symlink(root, "build.gradle.kts")
+    {
+        let marker = if is_regular_non_symlink(root, "build.gradle.kts") {
+            "build.gradle.kts"
+        } else {
+            "build.gradle"
+        };
+        let cmd = if is_regular_non_symlink(root, "gradlew") {
+            vec!["./gradlew", "test", "--rerun-tasks"]
+        } else {
+            vec!["gradle", "test", "--rerun-tasks"]
+        };
+        out.push(json!({
+            "stack": "java-gradle",
+            "marker": marker,
+            "suggested_label": "unit",
+            "suggested_command": cmd,
+            "suggested_parser": "junit",
+            "suggested_junit_reports": ["**/build/test-results/test/TEST-*.xml"],
+            "suggested_required_tests": ["src/test/java"],
+            "advisory_only": true,
+            "applied_to_policy": false
+        }));
+    }
     out
 }
 
@@ -282,6 +335,7 @@ struct ExplicitCheck {
     argv: Vec<String>,
     parser: String,
     required_tests: Vec<String>,
+    junit_reports: Vec<String>,
 }
 
 fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
@@ -289,7 +343,8 @@ fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
         || opts.command_json.is_some()
         || opts.command_argv.is_some()
         || opts.parser.is_some()
-        || !opts.required_tests.is_empty();
+        || !opts.required_tests.is_empty()
+        || !opts.junit_reports.is_empty();
     if !any_set {
         return Ok(None);
     }
@@ -375,17 +430,25 @@ fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
         cleaned_tests.push(t.trim_start_matches("./").to_owned());
     }
     let parser = opts.parser.unwrap_or("auto").to_owned();
-    if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser.as_str()) {
+    if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&parser.as_str()) {
         return store::fail(
             2,
-            "--parser must be one of: auto, cargo, bun, junit, exit-code",
+            "--parser must be one of: auto, cargo, bun, junit, maven, exit-code",
         );
+    }
+    let mut cleaned_junit_reports = Vec::with_capacity(opts.junit_reports.len());
+    for jr in &opts.junit_reports {
+        cleaned_junit_reports.push(crate::receipt::validate_junit_report_spec(jr)?);
+    }
+    if !cleaned_junit_reports.is_empty() && !matches!(parser.as_str(), "auto" | "junit") {
+        return store::fail(2, "--junit-report requires --parser junit or --parser auto");
     }
     Ok(Some(ExplicitCheck {
         label,
         argv,
         parser,
         required_tests: cleaned_tests,
+        junit_reports: cleaned_junit_reports,
     }))
 }
 
@@ -501,7 +564,7 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
             }
         } else {
             let gate_doc = if let Some(ref check) = explicit_check {
-                json!({
+                let mut doc = json!({
                     "version": 1,
                     "required_checks": [check.label],
                     "commands": {
@@ -517,7 +580,13 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
                     "max_deleted_tests": 0,
                     "max_age_minutes": 240,
                     "note": "Explicitly configured via kineti setup. Run kineti test run and kineti review separately to validate."
-                })
+                });
+                if !check.junit_reports.is_empty() {
+                    doc["junit_reports"] = json!({
+                        &check.label: check.junit_reports
+                    });
+                }
+                doc
             } else {
                 json!({
                     "version": 1,
@@ -630,8 +699,11 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
         let skill_path = safe_repo_path(root, ".agents/skills/kineti-pr-review/SKILL.md")?;
         let before = read_if_exists(&skill_path)?;
         if let Some(ref b) = before {
+            let b_sha = digest(b);
+            let known_prior = PRIOR_PORTABLE_SKILL_SHA256S.contains(&b_sha.as_str());
             if b != PORTABLE_SKILL_TEMPLATE
-                && setup_manifest["skill_sha256"].as_str() != Some(digest(b).as_str())
+                && !known_prior
+                && setup_manifest["skill_sha256"].as_str() != Some(b_sha.as_str())
             {
                 return store::fail(
                     3,
@@ -924,12 +996,14 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
     let mut parser_owned: Option<String> = opts.parser.map(str::to_owned);
     let mut argv_owned: Option<Vec<String>> = opts.command_argv.clone();
     let mut tests_owned: Vec<String> = opts.required_tests.clone();
+    let mut junit_reports_owned: Vec<String> = opts.junit_reports.clone();
 
     let has_explicit_check = label_owned.is_some()
         || opts.command_json.is_some()
         || argv_owned.is_some()
         || parser_owned.is_some()
-        || !tests_owned.is_empty();
+        || !tests_owned.is_empty()
+        || !junit_reports_owned.is_empty();
 
     if !has_explicit_check && !root.join(".kineti/gate.json").exists() {
         let suggestions = detect_stack_suggestions(root);
@@ -980,10 +1054,15 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
         }
         if selected <= suggestions.len() {
             let s = &suggestions[selected - 1];
+            let hint = s["suggested_required_tests"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("tests/");
             let req = prompt_line(
                 input,
                 output,
-                "Required test path(s) (comma-separated, e.g. tests/): ",
+                &format!("Required test path(s) (comma-separated, e.g. {hint}): "),
             )?;
             let paths: Vec<String> = req
                 .split(',')
@@ -1008,6 +1087,15 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
                     .map(str::to_owned)
                     .collect(),
             );
+            junit_reports_owned = s["suggested_junit_reports"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             tests_owned = paths;
         } else if selected == custom_idx {
             let lbl = prompt_line(input, output, "Check label (default unit): ")?;
@@ -1020,7 +1108,7 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
             let pr = prompt_line(
                 input,
                 output,
-                "Parser (auto|cargo|bun|junit|exit-code, default exit-code): ",
+                "Parser (auto|cargo|bun|junit|maven|exit-code, default exit-code): ",
             )?;
             let req = prompt_line(
                 input,
@@ -1063,6 +1151,7 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
             command_argv: argv_owned.clone(),
             parser: parser_owned.as_deref(),
             required_tests: tests_owned.clone(),
+            junit_reports: junit_reports_owned.clone(),
             apply: false,
             uninstall: false,
         },
@@ -1110,6 +1199,7 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
             command_argv: argv_owned,
             parser: parser_owned.as_deref(),
             required_tests: tests_owned,
+            junit_reports: junit_reports_owned,
             apply: true,
             uninstall: false,
         },
@@ -1216,6 +1306,100 @@ mod tests {
         assert!(dir
             .join(".agents/skills/kineti-pr-review/SKILL.md")
             .is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_maven_and_gradle_suggestions_and_writes_junit_reports() {
+        let dir = temp_dir();
+        fs::write(dir.join("pom.xml"), "<project/>").unwrap();
+        fs::write(dir.join("mvnw"), "#!/bin/sh\n").unwrap();
+        let mut input = Cursor::new(b"Ship Java PRs\n1\nsrc/test/java\ny\n".to_vec());
+        let mut out = Vec::new();
+        let res = run_interactive_with_io(
+            &dir,
+            SetupOpts {
+                github_workflow: true,
+                skill: true,
+                ..Default::default()
+            },
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(res["applied"], true);
+        let gate: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".kineti/gate.json")).unwrap())
+                .unwrap();
+        assert_eq!(gate["commands"]["unit"], json!(["./mvnw", "test"]));
+        assert_eq!(gate["parsers"]["unit"], "junit");
+        assert_eq!(
+            gate["junit_reports"]["unit"],
+            json!(["**/target/surefire-reports/TEST-*.xml"])
+        );
+        assert_eq!(gate["required_tests"]["unit"], json!(["src/test/java"]));
+        let _ = fs::remove_dir_all(&dir);
+
+        let gdir = temp_dir();
+        fs::write(gdir.join("build.gradle.kts"), "plugins {}\n").unwrap();
+        let suggestions = detect_stack_suggestions(&gdir);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0]["stack"], "java-gradle");
+        assert_eq!(
+            suggestions[0]["suggested_command"],
+            json!(["gradle", "test", "--rerun-tasks"])
+        );
+        assert_eq!(
+            suggestions[0]["suggested_junit_reports"],
+            json!(["**/build/test-results/test/TEST-*.xml"])
+        );
+        let _ = fs::remove_dir_all(&gdir);
+    }
+
+    #[test]
+    fn upgrades_unmodified_v110_portable_skill_on_fresh_clone_while_preserving_user_edits() {
+        let dir = temp_dir();
+        let v110_skill = PORTABLE_SKILL_TEMPLATE.replace(
+            "`t.Skip`, `@Disabled`, `@Ignore`, `--passWithNoTests`, `-DskipTests`",
+            "`t.Skip`, `--passWithNoTests`",
+        );
+        assert_eq!(digest(&v110_skill), PRIOR_PORTABLE_SKILL_SHA256S[0]);
+        let skill_path = dir.join(".agents/skills/kineti-pr-review/SKILL.md");
+        fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+        fs::write(&skill_path, &v110_skill).unwrap();
+
+        // Fresh clone (no .kineti/setup-manifest.json) upgrades unmodified 1.1.0 skill cleanly with backup.
+        let applied = run(
+            &dir,
+            SetupOpts {
+                goal: Some("Upgrade fresh clone"),
+                github_workflow: false,
+                skill: true,
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(
+            fs::read_to_string(&skill_path).unwrap(),
+            PORTABLE_SKILL_TEMPLATE
+        );
+
+        // User-edited skill file is still preserved (exit 3).
+        fs::write(&skill_path, "custom user skill edits\n").unwrap();
+        let err = run(
+            &dir,
+            SetupOpts {
+                goal: Some("Upgrade fresh clone"),
+                github_workflow: false,
+                skill: true,
+                apply: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

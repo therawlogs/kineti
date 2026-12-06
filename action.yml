@@ -23,9 +23,29 @@ inputs:
     required: false
     default: 'false'
   allow-test-reduction:
-    description: Set to 'true' to explicitly permit net test-function deletions in the PR diff.
+    description: Set to 'true' to explicitly permit net test-function deletions or executed test-count drops below baseline.
     required: false
     default: 'false'
+  baseline:
+    description: Optional path to a kineti-test-baseline-v1 JSON file exported from main for executed test-count comparison.
+    required: false
+    default: ''
+  base-executed:
+    description: Optional comma-separated label=count baseline pairs (for example, 'unit=142,integration=28').
+    required: false
+    default: ''
+  compare-base:
+    description: Set to 'true' to materialize and measure the merge-base commit when no baseline file is provided.
+    required: false
+    default: 'false'
+  trusted-baseline-key:
+    description: Optional path to an Ed25519 SPKI PEM public key required to verify the baseline file signature.
+    required: false
+    default: ''
+  baseline-out:
+    description: Optional output path to export a signed kineti-test-baseline-v1 JSON file after all checks pass.
+    required: false
+    default: ''
   audit-out:
     description: Output path for the signed kineti-pr-audit-v1 canonical JSON audit bundle.
     required: false
@@ -60,6 +80,9 @@ outputs:
   packet-path:
     description: Path to the sanitized kineti-investigation-packet-v1 JSON bundle.
     value: ${{ steps.verify.outputs.packet-path }}
+  baseline-path:
+    description: Path to the exported kineti-test-baseline-v1 JSON bundle when baseline-out is set and checks pass.
+    value: ${{ steps.verify.outputs.baseline-path }}
 
 runs:
   using: composite
@@ -141,8 +164,14 @@ runs:
         INPUT_HEAD_REF: ${{ inputs.head-ref }}
         GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         GITHUB_BASE_REF_NAME: ${{ github.base_ref }}
+        GITHUB_CURRENT_REF_NAME: ${{ github.ref_name }}
         INPUT_ALLOW_POLICY_CHANGE: ${{ inputs.allow-policy-change }}
         INPUT_ALLOW_TEST_REDUCTION: ${{ inputs.allow-test-reduction }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_BASE_EXECUTED: ${{ inputs.base-executed }}
+        INPUT_COMPARE_BASE: ${{ inputs.compare-base }}
+        INPUT_TRUSTED_BASELINE_KEY: ${{ inputs.trusted-baseline-key }}
+        INPUT_BASELINE_OUT: ${{ inputs.baseline-out }}
         INPUT_AUDIT_OUT: ${{ inputs.audit-out }}
         INPUT_SUMMARY_OUT: ${{ inputs.summary-out }}
         INPUT_PACKET_OUT: ${{ inputs.packet-out }}
@@ -154,9 +183,11 @@ runs:
         AUDIT_OUT="$INPUT_AUDIT_OUT"
         SUMMARY_OUT="$INPUT_SUMMARY_OUT"
         PACKET_OUT="$INPUT_PACKET_OUT"
+        BASELINE_OUT="$INPUT_BASELINE_OUT"
         VERDICT="blocked"
         OUTPUTS_SAFE=0
         PR_CHECK_RAN=0
+        BASELINE_WRITTEN=0
         OUTPUTS_WRITTEN=0
         WORK_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kineti-pr-gate.XXXXXX")"
 
@@ -173,6 +204,9 @@ runs:
               printf 'summary-path=%s\n' "$SUMMARY_OUT" >> "$GITHUB_OUTPUT" || true
               if [[ -n "$PACKET_OUT" ]]; then
                 printf 'packet-path=%s\n' "$PACKET_OUT" >> "$GITHUB_OUTPUT" || true
+              fi
+              if [[ "$BASELINE_WRITTEN" -eq 1 && -n "$BASELINE_OUT" ]]; then
+                printf 'baseline-path=%s\n' "$BASELINE_OUT" >> "$GITHUB_OUTPUT" || true
               fi
             fi
           fi
@@ -202,6 +236,10 @@ runs:
           echo "::error::allow-test-reduction must be 'true' or 'false'." >&2
           exit 2
         fi
+        if [[ "$INPUT_COMPARE_BASE" != "true" && "$INPUT_COMPARE_BASE" != "false" ]]; then
+          echo "::error::compare-base must be 'true' or 'false'." >&2
+          exit 2
+        fi
         if [[ "$INPUT_WRITE_STEP_SUMMARY" != "true" && "$INPUT_WRITE_STEP_SUMMARY" != "false" ]]; then
           echo "::error::write-step-summary must be 'true' or 'false'." >&2
           exit 2
@@ -213,9 +251,37 @@ runs:
             exit 2
           fi
         done
-        if [[ -n "$PACKET_OUT" && ( "$PACKET_OUT" == -* || "$PACKET_OUT" == *$'\n'* || "$PACKET_OUT" == *$'\r'* ) ]]; then
-          echo "::error::packet-out must not start with '-' or contain newlines." >&2
+        for opt_path in "$PACKET_OUT" "$INPUT_BASELINE" "$INPUT_TRUSTED_BASELINE_KEY" "$BASELINE_OUT"; do
+          if [[ -n "$opt_path" && ( "$opt_path" == -* || "$opt_path" == *$'\n'* || "$opt_path" == *$'\r'* ) ]]; then
+            echo "::error::Optional path inputs must not start with '-' or contain newlines." >&2
+            exit 2
+          fi
+        done
+        if [[ -n "$INPUT_BASELINE" && "$INPUT_COMPARE_BASE" == "true" ]]; then
+          echo "::error::baseline and compare-base cannot be combined; choose one baseline source." >&2
           exit 2
+        fi
+        if [[ -n "$INPUT_TRUSTED_BASELINE_KEY" && -z "$INPUT_BASELINE" ]]; then
+          echo "::error::trusted-baseline-key requires baseline input." >&2
+          exit 2
+        fi
+
+        BASE_EXECUTED_ARGS=()
+        if [[ -n "$INPUT_BASE_EXECUTED" ]]; then
+          if [[ "$INPUT_BASE_EXECUTED" == *$'\n'* || "$INPUT_BASE_EXECUTED" == *$'\r'* ]]; then
+            echo "::error::base-executed must not contain newlines." >&2
+            exit 2
+          fi
+          IFS=',' read -r -a RAW_BASE_EXECUTED <<< "$INPUT_BASE_EXECUTED"
+          for raw_entry in "${RAW_BASE_EXECUTED[@]}"; do
+            entry="${raw_entry#"${raw_entry%%[![:space:]]*}"}"
+            entry="${entry%"${entry##*[![:space:]]}"}"
+            if [[ -z "$entry" || "$entry" == -* ]]; then
+              echo "::error::Invalid base-executed entry '$raw_entry'; expected comma-separated label=count pairs." >&2
+              exit 2
+            fi
+            BASE_EXECUTED_ARGS+=(--base-executed "$entry")
+          done
         fi
         OUTPUTS_SAFE=1
 
@@ -271,6 +337,7 @@ runs:
           "$BASE_GATE" > "$BASE_COMMANDS"
 
         MAX_AGE="$(jq -r '(.max_age_minutes // 240) | if (type == "number" and . >= 1 and . <= 5256000 and floor == .) then tostring else error("invalid max_age_minutes") end' "$BASE_GATE")"
+        REQUIRE_BASELINE="$(jq -r '(.require_baseline // false) | if type == "boolean" then tostring else error("invalid require_baseline") end' "$BASE_GATE")"
 
         # Step 1: Preflight pr-check BEFORE executing any PR test commands (fail fast on policy/test tampering).
         PREFLIGHT_CMD=(
@@ -384,6 +451,27 @@ runs:
               continue
             fi
 
+            jq -j --arg label "$label" '
+              (.junit_reports // [])
+              | if type == "string" then [.]
+                elif type == "array" then .
+                elif type == "object" then
+                  (.[$label] // []) | if type == "string" then [.] else . end
+                else
+                  error("junit_reports must be a string, array, or object")
+                end
+              | if type == "array" then
+                  .[] | if (type == "string" and length > 0) then . + "\u0000" else error("invalid junit_reports entry") end
+                else
+                  error("invalid junit_reports entry for " + $label)
+                end
+            ' "$BASE_GATE" > "$WORK_TMP/junit_reports.nul"
+
+            JUNIT_REPORTS=()
+            while IFS= read -r -d '' report_spec; do
+              JUNIT_REPORTS+=("$report_spec")
+            done < "$WORK_TMP/junit_reports.nul"
+
             if [[ "$INIT_RC" -eq 0 ]]; then
               RUN_CMD=("$KINETI_BIN" test run --label "$label" --parser "$PARSER" --timeout "$TIMEOUT")
               if [[ -n "$MIN_PASSED" ]]; then
@@ -392,6 +480,11 @@ runs:
               for test_path in "${REQ_TESTS[@]}"; do
                 RUN_CMD+=(--required-test "$test_path")
               done
+              if [[ "${#JUNIT_REPORTS[@]}" -gt 0 ]]; then
+                for report_spec in "${JUNIT_REPORTS[@]}"; do
+                  RUN_CMD+=(--junit-report "$report_spec")
+                done
+              fi
               rc=0
               "${RUN_CMD[@]}" -- "${CMD_ARGV[@]}" || rc=$?
               if [[ "$rc" -ne 0 && "$TEST_RC" -eq 0 ]]; then
@@ -401,16 +494,36 @@ runs:
           done
 
           if [[ "$INIT_RC" -eq 0 ]]; then
-            "$KINETI_BIN" ci "${EVIDENCE_ARGS[@]}" \
-              --evidence-commands "$BASE_COMMANDS" \
-              --max-age-min "$MAX_AGE" || CI_RC=$?
+            # When compare-base is enabled, Step 4 (pr-check --require-ci --compare-base) enforces
+            # all CI gates and measures the merge-base commit; otherwise enforce kineti ci here as well.
+            if [[ "$INPUT_COMPARE_BASE" != "true" ]]; then
+              CI_CMD=(
+                "$KINETI_BIN" ci
+                "${EVIDENCE_ARGS[@]}"
+                --evidence-commands "$BASE_COMMANDS"
+                --max-age-min "$MAX_AGE"
+              )
+              if [[ -n "$INPUT_BASELINE" ]]; then
+                CI_CMD+=(--baseline "$INPUT_BASELINE")
+              fi
+              if [[ "${#BASE_EXECUTED_ARGS[@]}" -gt 0 ]]; then
+                CI_CMD+=("${BASE_EXECUTED_ARGS[@]}")
+              fi
+              if [[ -n "$INPUT_TRUSTED_BASELINE_KEY" ]]; then
+                CI_CMD+=(--trusted-baseline-key "$INPUT_TRUSTED_BASELINE_KEY")
+              fi
+              if [[ "$INPUT_ALLOW_TEST_REDUCTION" == "true" && ( -n "$INPUT_BASELINE" || "${#BASE_EXECUTED_ARGS[@]}" -gt 0 || "$REQUIRE_BASELINE" == "true" ) ]]; then
+                CI_CMD+=(--allow-test-reduction)
+              fi
+              "${CI_CMD[@]}" || CI_RC=$?
+            fi
           else
             CI_RC="$INIT_RC"
           fi
         fi
 
         # Step 4: Final pr-check with --require-ci and --require-evidence so audit JSON and summary
-        # reflect the exact combined verdict (policy + tamper + base-policy evidence + CI spend/stage gates).
+        # reflect the exact combined verdict (policy + tamper + base-policy evidence + baseline + CI gates).
         PR_CMD=(
           "$KINETI_BIN" pr-check
           --base-ref "$BASE_SHA"
@@ -429,6 +542,18 @@ runs:
         fi
         if [[ "${#EVIDENCE_ARGS[@]}" -gt 0 ]]; then
           PR_CMD+=("${EVIDENCE_ARGS[@]}")
+        fi
+        if [[ -n "$INPUT_BASELINE" ]]; then
+          PR_CMD+=(--baseline "$INPUT_BASELINE")
+        fi
+        if [[ "${#BASE_EXECUTED_ARGS[@]}" -gt 0 ]]; then
+          PR_CMD+=("${BASE_EXECUTED_ARGS[@]}")
+        fi
+        if [[ "$INPUT_COMPARE_BASE" == "true" ]]; then
+          PR_CMD+=(--compare-base)
+        fi
+        if [[ -n "$INPUT_TRUSTED_BASELINE_KEY" ]]; then
+          PR_CMD+=(--trusted-baseline-key "$INPUT_TRUSTED_BASELINE_KEY")
         fi
         if [[ "$INPUT_ALLOW_POLICY_CHANGE" == "true" ]]; then
           PR_CMD+=(--allow-policy-change)
@@ -450,6 +575,23 @@ runs:
           FINAL_RC="$TEST_RC"
         elif [[ "$INIT_RC" -ne 0 ]]; then
           FINAL_RC="$INIT_RC"
+        fi
+
+        if [[ "$FINAL_RC" -eq 0 && -n "$BASELINE_OUT" ]]; then
+          BASELINE_EXPORT_CMD=("$KINETI_BIN" test baseline --out "$BASELINE_OUT" --max-age-min "$MAX_AGE")
+          for label in "${REQUIRED_CHECKS[@]}"; do
+            BASELINE_EXPORT_CMD+=(--label "$label")
+          done
+          if [[ -n "$GITHUB_CURRENT_REF_NAME" ]]; then
+            BASELINE_EXPORT_CMD+=(--ref "$GITHUB_CURRENT_REF_NAME")
+          fi
+          BASELINE_RC=0
+          "${BASELINE_EXPORT_CMD[@]}" >/dev/null || BASELINE_RC=$?
+          if [[ "$BASELINE_RC" -ne 0 ]]; then
+            FINAL_RC="$BASELINE_RC"
+          else
+            BASELINE_WRITTEN=1
+          fi
         fi
 
         if [[ "$FINAL_RC" -eq 0 ]]; then

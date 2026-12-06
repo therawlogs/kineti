@@ -1,10 +1,11 @@
 //! Base-branch policy enforcement, polyglot AI test-tampering detection, and signed PR audit bundles.
 
 use crate::{
+    baseline,
     compat::{canonical, digest, public_key},
     receipt::{self, sign_object},
     sandbox, sanitize, spend,
-    store::{self, Error, Result},
+    store::{self, glob_match, Error, Result},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::Signature;
@@ -31,7 +32,7 @@ pub struct PrCheckOpts {
     pub pr_ref: Option<String>,
     /// Explicitly permit PR changes to protected policy/workflow files (e.g., CODEOWNER approved).
     pub allow_policy_change: bool,
-    /// Explicitly permit net test-function deletions.
+    /// Explicitly permit net test-function deletions and executed test-count drops.
     pub allow_test_reduction: bool,
     /// Optional override for max allowed net deleted test functions (defaults to policy or 0).
     pub max_deleted_tests: Option<u64>,
@@ -63,6 +64,14 @@ pub struct PrCheckOpts {
     pub sandbox: Option<String>,
     /// Optional digest-pinned container image (`<name>@sha256:<64-hex>`) when base policy omits `sandbox.image`.
     pub sandbox_image: Option<String>,
+    /// Optional path to a `kineti-test-baseline-v1` JSON file from `main`.
+    pub baseline_path: Option<PathBuf>,
+    /// Optional inline per-label `main` executed test counts (`--base-executed label=count`).
+    pub base_executed: BTreeMap<String, u64>,
+    /// Measure `diff_base_sha` directly in an isolated staging tree (cached locally) to compare executed counts.
+    pub compare_base: bool,
+    /// Optional SPKI PEM public key required to verify `--baseline` Ed25519 signature.
+    pub trusted_baseline_key: Option<String>,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -84,6 +93,8 @@ struct BasePolicy {
     required_tests: Vec<String>,
     protected_test_globs: Vec<String>,
     max_deleted_tests: Option<u64>,
+    max_test_count_drop: Option<u64>,
+    require_baseline: bool,
     max_age_minutes: Option<u64>,
 }
 
@@ -119,6 +130,7 @@ enum TestLang {
     Python,
     JsTs,
     Go,
+    Jvm,
 }
 
 struct Patterns {
@@ -132,7 +144,14 @@ struct Patterns {
     js_test_def: Regex,
     go_skip: Regex,
     go_test_def: Regex,
+    jvm_disabled_or_ignore: Regex,
+    jvm_testng_disabled: Regex,
+    jvm_assumptions_abort: Regex,
+    jvm_test_def: Regex,
     weakening_flag: Regex,
+    gradle_weakening_flag: Regex,
+    pom_skip_tests: Regex,
+    gradle_disable_test: Regex,
     pkg_test_script: Regex,
 }
 
@@ -168,10 +187,36 @@ impl Patterns {
                 .expect("valid go skip regex"),
             go_test_def: Regex::new(r"^\s*func\s+Test[A-Za-z0-9_]+\s*\(")
                 .expect("valid go test def regex"),
+            jvm_disabled_or_ignore: Regex::new(
+                r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Disabled(?:If(?:SystemProperty|EnvironmentVariable)?|OnOs|OnJre|ForJreRange|InNativeImage)?|Ignore)\b",
+            )
+            .expect("valid jvm disabled/ignore regex"),
+            jvm_testng_disabled: Regex::new(
+                r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*Test\s*\([^)]*\benabled\s*=\s*false\b",
+            )
+            .expect("valid jvm testng disabled regex"),
+            jvm_assumptions_abort: Regex::new(r"\bAssumptions\.abort\s*\(")
+                .expect("valid jvm assumptions abort regex"),
+            jvm_test_def: Regex::new(
+                r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b",
+            )
+            .expect("valid jvm test def regex"),
             weakening_flag: Regex::new(
-                r#"(?:--passWithNoTests\b|--skip-tests\b|-DskipTests\b|(?:^|[\s"'=])-k\s*=?\s*(?:""|'')|(?:^|[\s"'])--ignore(?:=|\s|["']|$))"#,
+                r#"(?:--passWithNoTests\b|--skip-tests\b|-DskipTests\b|-Dmaven\.test\.skip\b|-DskipITs\b|-Dtest\.skip=true\b|(?:^|[\s"'=])-k\s*=?\s*(?:""|'')|(?:^|[\s"'])--ignore(?:=|\s|["']|$))"#,
             )
             .expect("valid weakening flag regex"),
+            gradle_weakening_flag: Regex::new(
+                r#"(?:^|[\s"'`])(?:\./)?gradle(?:w)?\b[^\n#]*(?:\s-x\s+|\s--exclude-task(?:=|\s+))["']?(?:test|check)\b"#,
+            )
+            .expect("valid gradle weakening flag regex"),
+            pom_skip_tests: Regex::new(
+                r"(?i)<\s*(?:skipTests|maven\.test\.skip)\s*>\s*true\s*<\s*/\s*(?:skipTests|maven\.test\.skip)\s*>",
+            )
+            .expect("valid pom skip tests regex"),
+            gradle_disable_test: Regex::new(
+                r#"(?:\btest\s*\.\s*enabled\s*=\s*false\b|\btasks\s*\.\s*(?:test|named\s*\(\s*["']test["']\s*\))\s*\{[^}]*\benabled\s*=\s*false\b)"#,
+            )
+            .expect("valid gradle disable test regex"),
             pkg_test_script: Regex::new(r#"^\s*"test"\s*:\s*"([^"]*)"\s*,?\s*$"#)
                 .expect("valid package test script regex"),
         }
@@ -211,27 +256,60 @@ where
         let trimmed = content.trim();
 
         if is_ci_or_script_file(file) {
-            let is_hash_comment = !is_package_json(file) && trimmed.starts_with('#');
-            if !is_hash_comment && self.patterns.weakening_flag.is_match(content) {
-                self.findings.push(TamperFinding {
-                    file: file.to_owned(),
-                    line: line_no,
-                    rule: "added_weakening_test_flag".to_owned(),
-                    snippet: truncate_snippet(content),
-                });
-            } else if is_package_json(file)
-                && self
-                    .patterns
-                    .pkg_test_script
-                    .captures(content)
-                    .is_some_and(|caps| is_weakened_package_test_cmd(&caps[1]))
-            {
-                self.findings.push(TamperFinding {
-                    file: file.to_owned(),
-                    line: line_no,
-                    rule: "weakened_package_test_script".to_owned(),
-                    snippet: truncate_snippet(content),
-                });
+            let lower = file.to_ascii_lowercase();
+            if lower.ends_with(".xml") {
+                let code = strip_xml_comments(content);
+                if self.patterns.pom_skip_tests.is_match(&code)
+                    || self.patterns.weakening_flag.is_match(&code)
+                {
+                    self.findings.push(TamperFinding {
+                        file: file.to_owned(),
+                        line: line_no,
+                        rule: "added_weakening_test_flag".to_owned(),
+                        snippet: truncate_snippet(content),
+                    });
+                }
+            } else if lower.ends_with(".gradle") || lower.ends_with(".gradle.kts") {
+                let code = strip_slash_code(content);
+                let ct = code.trim();
+                if !ct.is_empty()
+                    && (self.patterns.gradle_disable_test.is_match(ct)
+                        || self.patterns.gradle_weakening_flag.is_match(ct)
+                        || self.patterns.weakening_flag.is_match(ct))
+                {
+                    self.findings.push(TamperFinding {
+                        file: file.to_owned(),
+                        line: line_no,
+                        rule: "added_weakening_test_flag".to_owned(),
+                        snippet: truncate_snippet(content),
+                    });
+                }
+            } else {
+                let is_hash_comment = !is_package_json(file) && trimmed.starts_with('#');
+                if !is_hash_comment
+                    && (self.patterns.weakening_flag.is_match(content)
+                        || self.patterns.gradle_weakening_flag.is_match(content))
+                {
+                    self.findings.push(TamperFinding {
+                        file: file.to_owned(),
+                        line: line_no,
+                        rule: "added_weakening_test_flag".to_owned(),
+                        snippet: truncate_snippet(content),
+                    });
+                } else if is_package_json(file)
+                    && self
+                        .patterns
+                        .pkg_test_script
+                        .captures(content)
+                        .is_some_and(|caps| is_weakened_package_test_cmd(&caps[1]))
+                {
+                    self.findings.push(TamperFinding {
+                        file: file.to_owned(),
+                        line: line_no,
+                        rule: "weakened_package_test_script".to_owned(),
+                        snippet: truncate_snippet(content),
+                    });
+                }
             }
         }
 
@@ -309,6 +387,28 @@ where
                     self.added_tests += 1;
                 }
             }
+            Some(TestLang::Jvm) => {
+                let code = strip_slash_code_mask_strings(content);
+                let ct = code.trim();
+                if ct.is_empty() {
+                    return;
+                }
+                let is_testng_disabled = self.patterns.jvm_testng_disabled.is_match(ct);
+                if self.patterns.jvm_disabled_or_ignore.is_match(ct)
+                    || is_testng_disabled
+                    || self.patterns.jvm_assumptions_abort.is_match(ct)
+                {
+                    self.findings.push(TamperFinding {
+                        file: file.to_owned(),
+                        line: line_no,
+                        rule: "added_java_disabled_or_ignore".to_owned(),
+                        snippet: truncate_snippet(content),
+                    });
+                }
+                if !is_testng_disabled && self.patterns.jvm_test_def.is_match(ct) {
+                    self.added_tests += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -336,6 +436,13 @@ where
                 let code = strip_slash_code(content);
                 let ct = code.trim();
                 !ct.is_empty() && self.patterns.go_test_def.is_match(ct)
+            }
+            Some(TestLang::Jvm) => {
+                let code = strip_slash_code_mask_strings(content);
+                let ct = code.trim();
+                !ct.is_empty()
+                    && !self.patterns.jvm_testng_disabled.is_match(ct)
+                    && self.patterns.jvm_test_def.is_match(ct)
             }
             _ => false,
         };
@@ -451,6 +558,12 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             3,
             "missing state alongside historical records; reviewed recovery required",
         );
+    }
+    if opts.baseline_path.is_some() && opts.compare_base {
+        return store::fail(2, "provide --baseline or --compare-base, not both");
+    }
+    if opts.trusted_baseline_key.is_some() && opts.baseline_path.is_none() {
+        return store::fail(2, "--trusted-baseline-key requires --baseline");
     }
     for label in &opts.require_evidence {
         if label.is_empty() || label.contains('\0') {
@@ -573,9 +686,19 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     } else {
         Vec::new()
     };
+    let explicit_baseline_requested =
+        opts.baseline_path.is_some() || !opts.base_executed.is_empty() || opts.compare_base;
+    if explicit_baseline_requested && required_labels.is_empty() {
+        return store::fail(
+            2,
+            "--baseline, --base-executed, and --compare-base require --require-evidence or --run",
+        );
+    }
 
     let mut evidence_checks = Vec::new();
     let mut evidence_failures = Vec::new();
+    let mut observed_executed: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut passed_evidence_labels: Vec<String> = Vec::new();
     let mut check_logs: Vec<(String, String)> = Vec::new();
     let mut sandbox_tree_sha256: Option<String> = None;
     let mut sandbox_image_used: Option<String> = None;
@@ -613,7 +736,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     .and_then(Value::as_str)
                     .unwrap_or("auto")
                     .to_owned();
-                if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser.as_str()) {
+                if !["auto", "cargo", "bun", "junit", "maven", "exit-code"]
+                    .contains(&parser.as_str())
+                {
                     evidence_failures.push(json!({
                         "label": label,
                         "code": 2,
@@ -621,10 +746,16 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     }));
                     continue;
                 }
-                let min_passed = base_policy_value
-                    .get("min_passed")
-                    .and_then(|m| m.get(label))
-                    .and_then(Value::as_u64);
+                let junit_reports = receipt::parse_policy_junit_reports(&base_policy_value, label)?;
+                if !junit_reports.is_empty() {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": 2,
+                        "error": "junit_reports on read-only /workspace is unsupported in --sandbox docker; use --parser maven or stdout JUnit XML inside Docker sandbox",
+                    }));
+                    continue;
+                }
+                let min_passed = crate::gate::parse_min_passed_value(&base_policy_value, label)?;
                 let tests_for_label = tests_for_check_label(&base_policy_value, &policy, label);
                 let mut missing_test: Option<String> = None;
                 for rel in &tests_for_label {
@@ -685,11 +816,23 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     let count_observed = ver["count_observed"]
                         .as_bool()
                         .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
+                    let executed = if count_observed {
+                        ver["executed"].as_u64().or_else(|| {
+                            ver["passed"]
+                                .as_u64()
+                                .and_then(|p| ver["failed"].as_u64().and_then(|f| p.checked_add(f)))
+                        })
+                    } else {
+                        None
+                    };
+                    observed_executed.insert(label.clone(), executed);
+                    passed_evidence_labels.push(label.clone());
                     evidence_checks.push(json!({
                         "label": label,
                         "run_id": exec.container_name,
                         "status": "fresh",
                         "parser": ver["parser"],
+                        "executed": executed,
                         "passed": ver["passed"],
                         "failed": ver["failed"],
                         "skipped": ver["skipped"],
@@ -761,10 +904,11 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                             .and_then(Value::as_str)
                             .unwrap_or("auto")
                             .to_owned();
-                        let min_passed = base_policy_value
-                            .get("min_passed")
-                            .and_then(|m| m.get(label))
-                            .and_then(Value::as_u64);
+                        let min_passed =
+                            crate::gate::parse_min_passed_value(&base_policy_value, label)?;
+                        let junit_reports =
+                            receipt::parse_policy_junit_reports(&base_policy_value, label)?;
+                        let timeout = timeout_for_check_label(&base_policy_value, label);
                         let tests_for_label =
                             tests_for_check_label(&base_policy_value, &policy, label);
                         let (run_res, raw_out) = receipt::run_with_output(
@@ -773,7 +917,8 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                                 label: label.clone(),
                                 argv,
                                 tests: tests_for_label,
-                                timeout: 300,
+                                junit_reports,
+                                timeout,
                                 kind: "test".to_owned(),
                                 parser,
                                 min_passed,
@@ -815,11 +960,15 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     let count_observed = ver["count_observed"]
                         .as_bool()
                         .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
+                    let executed = receipt::receipt_executed_count(r);
+                    observed_executed.insert(label.clone(), executed);
+                    passed_evidence_labels.push(label.clone());
                     evidence_checks.push(json!({
                         "label": label,
                         "run_id": r["run_id"],
                         "status": check_val["status"],
                         "parser": ver["parser"],
+                        "executed": executed,
                         "passed": ver["passed"],
                         "failed": ver["failed"],
                         "skipped": ver["skipped"],
@@ -839,6 +988,53 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                 }
             }
         }
+    }
+
+    let max_test_count_drop = policy.max_test_count_drop.unwrap_or(0);
+    let mut loaded_baseline = baseline::LoadedBaseline::default();
+    if !required_labels.is_empty() && (explicit_baseline_requested || policy.require_baseline) {
+        if let Some(ref bpath) = opts.baseline_path {
+            let resolved_bpath = resolve_baseline_input_path(root, bpath, &changed_files)?;
+            loaded_baseline =
+                baseline::load_file(&resolved_bpath, opts.trusted_baseline_key.as_deref())?;
+        } else if opts.compare_base {
+            loaded_baseline = measure_or_load_base_baseline(
+                root,
+                &diff_base_sha,
+                &base_policy_value,
+                &base_policy_sha256,
+                &policy,
+                &required_labels,
+                &active_profile,
+                sandbox_cfg.as_ref(),
+            )?;
+        }
+        if !opts.base_executed.is_empty() {
+            for (k, v) in &opts.base_executed {
+                loaded_baseline.checks.insert(k.clone(), *v);
+            }
+            if loaded_baseline.source == "none" {
+                loaded_baseline.source = "inline".to_owned();
+            }
+        }
+    }
+
+    let baseline_eval = baseline::evaluate_counts(
+        &passed_evidence_labels,
+        &observed_executed,
+        &loaded_baseline,
+        max_test_count_drop,
+        policy.require_baseline && !required_labels.is_empty(),
+        opts.allow_test_reduction,
+        Some(&diff_base_sha),
+    );
+    for bf in &baseline_eval.findings {
+        findings.push(TamperFinding {
+            file: bf.label.clone(),
+            line: 0,
+            rule: bf.rule.clone(),
+            snippet: bf.detail.clone(),
+        });
     }
 
     if opts.require_ci {
@@ -917,6 +1113,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             "max_deleted_tests": max_deleted_tests,
             "test_reduction_allowed": opts.allow_test_reduction,
         },
+        "baseline_comparison": baseline_eval.summary,
         "evidence_checks": evidence_checks,
         "evidence_failures": evidence_failures,
         "verdict": if blocked { "blocked" } else { "passed" },
@@ -1310,6 +1507,26 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
             )
         })?),
     };
+    let max_test_count_drop = match value.get("max_test_count_drop") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n <= baseline::MAX_SAFE_INT)
+                .ok_or_else(|| {
+                    Error(
+                        1,
+                        "base policy 'max_test_count_drop' must be an integer in 0..=9007199254740991"
+                            .into(),
+                    )
+                })?,
+        ),
+    };
+    let require_baseline = match value.get("require_baseline") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error(1, "base policy 'require_baseline' must be a boolean".into()))?,
+    };
     let max_age_minutes = match value.get("max_age_minutes") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -1328,7 +1545,341 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
         required_tests,
         protected_test_globs,
         max_deleted_tests,
+        max_test_count_drop,
+        require_baseline,
         max_age_minutes,
+    })
+}
+
+fn timeout_for_check_label(base_policy: &Value, label: &str) -> u64 {
+    base_policy
+        .get("timeouts")
+        .and_then(|t| t.get(label))
+        .and_then(Value::as_u64)
+        .or_else(|| base_policy.get("timeout_seconds").and_then(Value::as_u64))
+        .filter(|&n| (1..=86400).contains(&n))
+        .unwrap_or(300)
+}
+
+fn resolve_baseline_input_path(
+    root: &Path,
+    path: &Path,
+    changed_files: &[ChangedFile],
+) -> Result<PathBuf> {
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return store::fail(2, "--baseline path must be nonempty without NUL bytes");
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return store::fail(2, "--baseline path must not traverse parent directories");
+    }
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| Error(1, format!("baseline file not found: {}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return store::fail(3, "symbolic-link baseline file refused");
+    }
+    if !meta.file_type().is_file() {
+        return store::fail(3, "baseline path must be a regular file");
+    }
+    if let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), candidate.canonicalize()) {
+        if let Ok(rel_path) = canon_file.strip_prefix(&canon_root) {
+            let rel = normalize_rel_path(&rel_path.to_string_lossy());
+            let touched_by_pr = changed_files
+                .iter()
+                .any(|f| f.old_path == rel || f.new_path.as_deref() == Some(rel.as_str()));
+            if touched_by_pr {
+                return store::fail(
+                    1,
+                    format!(
+                        "baseline file '{rel}' was modified by this PR; baseline must come from main"
+                    ),
+                );
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+struct BaseCacheQuery<'a> {
+    root: &'a Path,
+    cache_path: &'a Path,
+    diff_base_sha: &'a str,
+    base_policy_value: &'a Value,
+    base_policy_sha256: &'a str,
+    required_labels: &'a [String],
+    active_profile: &'a str,
+    sandbox_image: Option<&'a str>,
+}
+
+fn try_load_cached_base_baseline(query: &BaseCacheQuery<'_>) -> Option<baseline::LoadedBaseline> {
+    let pub_path = query.root.join(".kineti/evidence-issuer.pem");
+    let pub_pem = store::read_text_nofollow(&pub_path).ok()?;
+    let bytes = store::read_bytes_nofollow(query.cache_path).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if !baseline::verify_signature(&doc, &pub_pem) {
+        return None;
+    }
+    if doc.get("commit_sha").and_then(Value::as_str) != Some(query.diff_base_sha)
+        || doc.get("policy_sha256").and_then(Value::as_str) != Some(query.base_policy_sha256)
+        || doc.get("execution_profile").and_then(Value::as_str) != Some(query.active_profile)
+        || doc.get("sandbox_image").and_then(Value::as_str) != query.sandbox_image
+    {
+        return None;
+    }
+    let checks_obj = doc.get("checks")?.as_object()?;
+    let base_commands = query
+        .base_policy_value
+        .get("commands")
+        .and_then(Value::as_object);
+    let mut loaded_checks = BTreeMap::new();
+    for label in query.required_labels {
+        let parser = query
+            .base_policy_value
+            .get("parsers")
+            .and_then(|p| p.get(label))
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        if parser == "exit-code" {
+            continue;
+        }
+        let expected_cmd = base_commands?.get(label)?;
+        let expected_junit =
+            receipt::parse_policy_junit_reports(query.base_policy_value, label).ok()?;
+        let entry = checks_obj.get(label)?;
+        if entry.get("command") != Some(expected_cmd)
+            || entry.get("parser").and_then(Value::as_str) != Some(parser)
+        {
+            return None;
+        }
+        let cached_junit: Vec<String> = entry
+            .get("junit_reports")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if cached_junit != expected_junit {
+            return None;
+        }
+        let executed = entry
+            .get("executed")
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= baseline::MAX_SAFE_INT)?;
+        loaded_checks.insert(label.clone(), executed);
+    }
+    Some(baseline::LoadedBaseline {
+        source: "compare_base".to_owned(),
+        commit_sha: Some(query.diff_base_sha.to_owned()),
+        policy_sha256: Some(query.base_policy_sha256.to_owned()),
+        baseline_sha256: Some(digest(&bytes)),
+        signature_verified: true,
+        checks: loaded_checks,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_or_load_base_baseline(
+    root: &Path,
+    diff_base_sha: &str,
+    base_policy_value: &Value,
+    base_policy_sha256: &str,
+    policy: &BasePolicy,
+    required_labels: &[String],
+    active_profile: &str,
+    sandbox_cfg: Option<&sandbox::SandboxConfig>,
+) -> Result<baseline::LoadedBaseline> {
+    let policy_prefix = base_policy_sha256.get(..16).unwrap_or(base_policy_sha256);
+    let cache_path = root
+        .join(".kineti/baselines")
+        .join(format!("{diff_base_sha}-{policy_prefix}.json"));
+    let sandbox_image = sandbox_cfg.map(|c| c.image.as_str());
+    let cache_query = BaseCacheQuery {
+        root,
+        cache_path: &cache_path,
+        diff_base_sha,
+        base_policy_value,
+        base_policy_sha256,
+        required_labels,
+        active_profile,
+        sandbox_image,
+    };
+    if let Some(cached) = try_load_cached_base_baseline(&cache_query) {
+        return Ok(cached);
+    }
+
+    let base_commands = base_policy_value.get("commands").and_then(Value::as_object);
+    let mut checks_map = serde_json::Map::new();
+    let mut loaded_checks = BTreeMap::new();
+
+    sandbox::with_verified_staging(root, diff_base_sha, |base_tree| {
+        for label in required_labels {
+            let parser = base_policy_value
+                .get("parsers")
+                .and_then(|p| p.get(label))
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned();
+            if parser == "exit-code" {
+                continue;
+            }
+            if !["auto", "cargo", "bun", "junit", "maven"].contains(&parser.as_str()) {
+                return store::fail(
+                    2,
+                    format!("invalid configured parser for base check '{label}': {parser}"),
+                );
+            }
+            let Some(expected) = base_commands.and_then(|m| m.get(label)) else {
+                return store::fail(
+                    1,
+                    format!("base-branch command mapping missing for check '{label}'"),
+                );
+            };
+            if !validate_argv(expected) {
+                return store::fail(
+                    1,
+                    format!("base-branch command mapping invalid for check '{label}'"),
+                );
+            }
+            let argv: Vec<String> = expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let junit_reports = receipt::parse_policy_junit_reports(base_policy_value, label)?;
+            let timeout = timeout_for_check_label(base_policy_value, label);
+            let tests_for_label = tests_for_check_label(base_policy_value, policy, label);
+
+            let (exit_ok, truncated, observed, ver) = if let Some(sbx_cfg) = sandbox_cfg {
+                if !junit_reports.is_empty() {
+                    return store::fail(
+                        2,
+                        "junit_reports on read-only /workspace is unsupported with --compare-base --sandbox docker; use --parser maven or stdout JUnit XML",
+                    );
+                }
+                let exec = sandbox::run_command_in_docker(
+                    root, "docker", sbx_cfg, base_tree, &argv, None,
+                )?;
+                if exec.cancelled {
+                    return store::fail(
+                        3,
+                        format!(
+                            "sandbox execution cancelled during --compare-base for '{label}'; container {} cleaned up",
+                            exec.container_name
+                        ),
+                    );
+                }
+                let (obs, v) = receipt::evaluate_test_output(
+                    &parser,
+                    &exec.output,
+                    exec.truncated,
+                    "test",
+                    None,
+                    false,
+                    json!(tests_for_label),
+                );
+                (
+                    exec.exit_code == Some(0) && !exec.timed_out && !exec.cancelled,
+                    exec.truncated,
+                    obs,
+                    v,
+                )
+            } else {
+                let junit_before = if !junit_reports.is_empty() {
+                    Some(receipt::snapshot_junit_reports(
+                        &base_tree.dir,
+                        &junit_reports,
+                    )?)
+                } else {
+                    None
+                };
+                let (code, output, trunc) =
+                    receipt::execute_scrubbed(&base_tree.dir, &argv, timeout, &[])?;
+                let (obs, v) = if let Some(ref before_stamps) = junit_before {
+                    let eval = receipt::evaluate_junit_reports_after_run(
+                        &base_tree.dir,
+                        &junit_reports,
+                        before_stamps,
+                    )?;
+                    receipt::evaluate_junit_disk_output(
+                        eval,
+                        &output,
+                        trunc,
+                        None,
+                        false,
+                        json!(tests_for_label),
+                    )
+                } else {
+                    receipt::evaluate_test_output(
+                        &parser,
+                        &output,
+                        trunc,
+                        "test",
+                        None,
+                        false,
+                        json!(tests_for_label),
+                    )
+                };
+                (code == Some(0), trunc, obs, v)
+            };
+
+            let executed = ver["executed"].as_u64();
+            if !exit_ok || truncated || !observed || executed.is_none() {
+                return store::fail(
+                    1,
+                    format!(
+                        "base-branch check '{label}' failed on base commit {}; cannot establish baseline (exit_ok={exit_ok}, truncated={truncated}, output_supported={observed})",
+                        short_sha(diff_base_sha)
+                    ),
+                );
+            }
+            let executed = executed.unwrap();
+            let mut entry = json!({
+                "executed": executed,
+                "passed": ver["passed"],
+                "failed": ver["failed"],
+                "skipped": ver["skipped"],
+                "parser": parser,
+                "command": argv,
+            });
+            if !junit_reports.is_empty() {
+                entry["junit_reports"] = json!(junit_reports);
+            }
+            checks_map.insert(label.clone(), entry);
+            loaded_checks.insert(label.clone(), executed);
+        }
+        Ok(())
+    })?;
+
+    let mut doc = json!({
+        "schema": baseline::SCHEMA,
+        "encoding": "kineti-canonical-v2",
+        "at": store::now(),
+        "commit_sha": diff_base_sha,
+        "ref": "diff_base",
+        "policy_sha256": base_policy_sha256,
+        "execution_profile": active_profile,
+        "sandbox_image": sandbox_image,
+        "checks": Value::Object(checks_map),
+    });
+    let _ = sign_object(root, &mut doc)?;
+    let pretty = format!("{}\n", serde_json::to_string_pretty(&doc)?);
+    let bytes = pretty.as_bytes();
+    store::atomic(&cache_path, bytes)?;
+    Ok(baseline::LoadedBaseline {
+        source: "compare_base".to_owned(),
+        commit_sha: Some(diff_base_sha.to_owned()),
+        policy_sha256: Some(base_policy_sha256.to_owned()),
+        baseline_sha256: Some(digest(bytes)),
+        signature_verified: true,
+        checks: loaded_checks,
     })
 }
 
@@ -1469,91 +2020,6 @@ fn matches_path_rule(path: &str, rule: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-#[derive(Clone, Copy)]
-enum GlobTok {
-    DoubleStarSlash,
-    DoubleStar,
-    Star,
-    Question,
-    Literal(char),
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pchars: Vec<char> = pattern.chars().collect();
-    let mut tokens = Vec::with_capacity(pchars.len());
-    let mut i = 0;
-    while i < pchars.len() {
-        if pchars[i] == '*' && i + 1 < pchars.len() && pchars[i + 1] == '*' {
-            i += 2;
-            while i < pchars.len() && pchars[i] == '*' {
-                i += 1;
-            }
-            if i < pchars.len() && pchars[i] == '/' {
-                i += 1;
-                tokens.push(GlobTok::DoubleStarSlash);
-            } else {
-                tokens.push(GlobTok::DoubleStar);
-            }
-        } else if pchars[i] == '*' {
-            i += 1;
-            tokens.push(GlobTok::Star);
-        } else if pchars[i] == '?' {
-            i += 1;
-            tokens.push(GlobTok::Question);
-        } else {
-            tokens.push(GlobTok::Literal(pchars[i]));
-            i += 1;
-        }
-    }
-
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut prev = vec![false; n + 1];
-    let mut cur = vec![false; n + 1];
-    prev[0] = true;
-
-    for tok in tokens {
-        cur.fill(false);
-        match tok {
-            GlobTok::Literal(c) => {
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j] && ch == c;
-                }
-            }
-            GlobTok::Question => {
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j] && ch != '/';
-                }
-            }
-            GlobTok::Star => {
-                cur[0] = prev[0];
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j + 1] || (ch != '/' && cur[j]);
-                }
-            }
-            GlobTok::DoubleStar => {
-                let mut seen = prev[0];
-                cur[0] = seen;
-                for (c, &p) in cur[1..].iter_mut().zip(&prev[1..]) {
-                    seen |= p;
-                    *c = seen;
-                }
-            }
-            GlobTok::DoubleStarSlash => {
-                let mut seen_prev = prev[0];
-                cur[0] = prev[0];
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j + 1] || (ch == '/' && seen_prev);
-                    seen_prev |= prev[j + 1];
-                }
-            }
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-
-    prev[n]
-}
-
 fn matches_explicit_required_test(path: &str, policy: &BasePolicy) -> bool {
     let normalized = normalize_rel_path(path);
     policy
@@ -1563,14 +2029,49 @@ fn matches_explicit_required_test(path: &str, policy: &BasePolicy) -> bool {
         .any(|rule| matches_path_rule(&normalized, rule))
 }
 
+fn is_jvm_test_filename(orig_basename: &str) -> bool {
+    for ext in [".java", ".kt"] {
+        if let Some(stem) = orig_basename.strip_suffix(ext) {
+            if stem.ends_with("Test")
+                || stem.ends_with("Tests")
+                || stem.ends_with("TestCase")
+                || stem.ends_with("IT")
+                || stem.ends_with("ITCase")
+                || stem.ends_with("Spec")
+            {
+                return true;
+            }
+            if let Some(rest) = stem.strip_prefix("Test") {
+                if rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_default_test_path(path: &str) -> bool {
     let normalized = normalize_rel_path(path);
+    let orig_basename = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
     let lower = normalized.to_ascii_lowercase();
     let segments: Vec<&str> = lower.split('/').collect();
     if segments.len() > 1
-        && segments[..segments.len() - 1]
-            .iter()
-            .any(|seg| matches!(*seg, "test" | "tests" | "__tests__" | "spec" | "specs"))
+        && segments[..segments.len() - 1].iter().any(|seg| {
+            matches!(
+                *seg,
+                "test"
+                    | "tests"
+                    | "__tests__"
+                    | "spec"
+                    | "specs"
+                    | "integrationtest"
+                    | "integration-test"
+                    | "integration_test"
+                    | "functionaltest"
+                    | "functional-test"
+            )
+        })
     {
         return true;
     }
@@ -1585,6 +2086,7 @@ fn is_default_test_path(path: &str) -> bool {
         || basename.ends_with("_spec.js")
         || basename.ends_with("_spec.ts")
         || matches!(basename, "tests.rs" | "test.rs" | "tests.py" | "test.py")
+        || is_jvm_test_filename(orig_basename)
 }
 
 fn detect_deleted_test_files(
@@ -1656,6 +2158,8 @@ fn detect_test_lang(path: &str) -> Option<TestLang> {
         Some(TestLang::JsTs)
     } else if lower.ends_with(".go") {
         Some(TestLang::Go)
+    } else if lower.ends_with(".java") || lower.ends_with(".kt") {
+        Some(TestLang::Jvm)
     } else {
         None
     }
@@ -1672,6 +2176,16 @@ fn is_ci_or_script_file(path: &str) -> bool {
     is_package_json(&lower)
         || lower == ".kineti/gate.json"
         || lower.starts_with(".github/workflows/")
+        || lower == ".mvn/maven.config"
+        || lower == ".mvn/jvm.config"
+        || lower.ends_with("/.mvn/maven.config")
+        || lower.ends_with("/.mvn/jvm.config")
+        || basename == "pom.xml"
+        || basename == "build.gradle"
+        || basename == "build.gradle.kts"
+        || basename == "settings.gradle"
+        || basename == "settings.gradle.kts"
+        || basename == "gradle.properties"
         || basename == "makefile"
         || basename == "justfile"
         || basename == "pytest.ini"
@@ -1699,7 +2213,9 @@ fn is_weakened_package_test_cmd(cmd: &str) -> bool {
 }
 
 /// Strip unquoted `/* ... */` inline block comments and trailing `// ...` comments from one line.
-fn strip_slash_comments(line: &str) -> String {
+/// When `mask_strings` is true, characters inside string/char literals are replaced with spaces
+/// while keeping quote delimiters so string contents like `"@Disabled"` do not false-positive.
+fn strip_slash_comments_opts(line: &str, mask_strings: bool) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -1709,13 +2225,17 @@ fn strip_slash_comments(line: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
             if escaped {
                 escaped = false;
+                out.push(if mask_strings { ' ' } else { ch });
             } else if b == b'\\' && q != b'`' {
                 escaped = true;
+                out.push(if mask_strings { ' ' } else { ch });
             } else if b == q {
                 quote = None;
+                out.push(ch);
+            } else {
+                out.push(if mask_strings { ' ' } else { ch });
             }
             i += ch.len_utf8();
             continue;
@@ -1754,7 +2274,7 @@ fn strip_slash_comments(line: &str) -> String {
     out
 }
 
-fn strip_slash_code(line: &str) -> String {
+fn strip_slash_code_opts(line: &str, mask_strings: bool) -> String {
     let trimmed = line.trim_start();
     let effective = if let Some(pos) = trimmed.find("*/") {
         let before = &trimmed[..pos];
@@ -1772,7 +2292,40 @@ fn strip_slash_code(line: &str) -> String {
     } else {
         line
     };
-    strip_slash_comments(effective)
+    strip_slash_comments_opts(effective, mask_strings)
+}
+
+fn strip_slash_code(line: &str) -> String {
+    strip_slash_code_opts(line, false)
+}
+
+fn strip_slash_code_mask_strings(line: &str) -> String {
+    strip_slash_code_opts(line, true)
+}
+
+/// Strip single-line `<!-- ... -->` XML comments and comment closing prefixes from one line.
+fn strip_xml_comments(line: &str) -> String {
+    let mut s = line.trim_start();
+    if let Some(pos) = s.find("-->") {
+        let before = &s[..pos];
+        if !before.contains("<!--") {
+            s = &s[pos + 3..];
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            out.push(' ');
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn normalize_diff_header_path(rest: &str) -> String {
@@ -2066,6 +2619,7 @@ fn build_investigation_packet(
         "policy_tamper_detected": audit["policy_tamper_detected"],
         "policy_tamper_files": audit["policy_tamper_files"],
         "test_tamper_findings": sanitized_findings,
+        "baseline_comparison": audit["baseline_comparison"],
         "evidence_failures": sanitized_failures,
         "untrusted_check_logs": sanitized_logs,
         "untrusted_diff_excerpt": sanitize::untrusted_excerpt("pr_diff", diff_text, 16384, sensitive_env),
@@ -2158,6 +2712,9 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     let ev_failures: &[Value] = audit["evidence_failures"]
         .as_array()
         .map_or(&[], Vec::as_slice);
+    let baseline_checks: &[Value] = audit["baseline_comparison"]["checks"]
+        .as_array()
+        .map_or(&[], Vec::as_slice);
 
     let added = audit["test_counts"]["added"].as_u64().unwrap_or(0);
     let deleted = audit["test_counts"]["deleted"].as_u64().unwrap_or(0);
@@ -2232,6 +2789,28 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         out,
         "| Test Definition Delta | +{added} / -{deleted} (net deleted: {net_deleted}, max allowed: {max_deleted}) |"
     );
+    if !baseline_checks.is_empty() {
+        let parts: Vec<String> = baseline_checks
+            .iter()
+            .map(|c| {
+                let lbl = c["label"].as_str().unwrap_or("");
+                let st = c["status"].as_str().unwrap_or("");
+                match (c["head_executed"].as_u64(), c["base_executed"].as_u64()) {
+                    (Some(h), Some(b)) => {
+                        let d = c["delta"].as_i64().unwrap_or(0);
+                        let sign = if d >= 0 { "+" } else { "" };
+                        format!("{lbl}: {h} vs {b} ({sign}{d}, {st})")
+                    }
+                    _ => format!("{lbl}: {st}"),
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "| Executed vs Baseline | {} |",
+            md_cell(&parts.join("; "))
+        );
+    }
     let _ = writeln!(out, "| Evidence Checks | {} |", md_cell(&evidence_status));
     let _ = writeln!(out, "| Evaluated At (UTC) | `{}` |", md_cell(at));
 
@@ -2248,17 +2827,46 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
             let file = item["file"].as_str().unwrap_or("");
             let line = item["line"].as_u64().unwrap_or(0);
             let rule = item["rule"].as_str().unwrap_or("");
+            let snippet = item["snippet"].as_str().unwrap_or("");
             let loc = if line == 0 {
                 format!("`{}`", md_cell(file))
             } else {
                 format!("`{}:{}`", md_cell(file), line)
             };
-            let _ = writeln!(
-                out,
-                "- **Test tampering (`{}`)** at {}: Remove the skip/weakening/deletion or get explicit `--allow-test-reduction` approval.",
-                md_cell(rule),
-                loc
-            );
+            match rule {
+                "executed_test_count_drop" => {
+                    let _ = writeln!(
+                        out,
+                        "- **Executed test count dropped (`{}`):** {}. Restore the missing/disabled tests or pass `--allow-test-reduction` after reviewer approval.",
+                        md_cell(file),
+                        md_cell(snippet)
+                    );
+                }
+                "missing_test_baseline" | "unobserved_test_count" => {
+                    let _ = writeln!(
+                        out,
+                        "- **Baseline check blocked (`{}`):** {}.",
+                        md_cell(rule),
+                        md_cell(snippet)
+                    );
+                }
+                "added_java_disabled_or_ignore" => {
+                    let _ = writeln!(
+                        out,
+                        "- **Disabled or ignored Java/Kotlin test (`{}`)** at {}: Remove `@Disabled` / `@Ignore` (or TestNG `enabled = false` / `Assumptions.abort`) and fix the underlying test.",
+                        md_cell(rule),
+                        loc
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "- **Test tampering (`{}`)** at {}: Remove the skip/weakening/deletion or get explicit `--allow-test-reduction` approval.",
+                        md_cell(rule),
+                        loc
+                    );
+                }
+            }
         }
         for fail in ev_failures {
             let label = fail["label"].as_str().unwrap_or("");
@@ -2321,11 +2929,14 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
             let parser = ev["parser"].as_str().unwrap_or("unknown");
             let count_observed = ev["count_observed"].as_bool().unwrap_or(false);
             let counts = if count_observed {
+                let passed = ev["passed"].as_u64().unwrap_or(0);
+                let failed = ev["failed"].as_u64().unwrap_or(0);
+                let skipped = ev["skipped"].as_u64().unwrap_or(0);
+                let executed = ev["executed"]
+                    .as_u64()
+                    .unwrap_or_else(|| passed.saturating_add(failed));
                 format!(
-                    "{} passed / {} failed / {} skipped",
-                    ev["passed"].as_u64().unwrap_or(0),
-                    ev["failed"].as_u64().unwrap_or(0),
-                    ev["skipped"].as_u64().unwrap_or(0)
+                    "{executed} executed ({passed} passed / {failed} failed / {skipped} skipped)"
                 )
             } else {
                 "exit-code only (count not observed)".to_owned()
@@ -3004,5 +3615,285 @@ diff --git a/pkg/block_test.go b/pkg/block_test.go
             1,
             "rules={rules:?}"
         );
+    }
+
+    #[test]
+    fn diff_scanner_detects_java_and_kotlin_disabled_ignore_and_build_weakening() {
+        let diff = "\
+diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example/AuthTest.java
+--- a/src/test/java/com/example/AuthTest.java
++++ b/src/test/java/com/example/AuthTest.java
+@@ -10,2 +10,16 @@
+-@Test
+-@ParameterizedTest
++@Disabled
++@Disabled(\"flaky in ci\")
++@org.junit.jupiter.api.Disabled(\"later\")
++@Ignore
++@org.junit.Ignore(\"legacy\")
++@DisabledIf(\"isCi\")
++@DisabledOnOs(OS.LINUX)
++@DisabledIfSystemProperty(named = \"ci\", matches = \"true\")
++@Test(enabled = false)
++    Assumptions.abort(\"skip\");
++/* note */ @Disabled
++ */ @Ignore(\"smuggled\")
++// @Disabled comment must not trigger
++ * @Ignore javadoc must not trigger
++assertEquals(\"@Disabled\", label);
++@JsonIgnore
+diff --git a/src/test/kotlin/com/example/BillingTest.kt b/src/test/kotlin/com/example/BillingTest.kt
+--- a/src/test/kotlin/com/example/BillingTest.kt
++++ b/src/test/kotlin/com/example/BillingTest.kt
+@@ -4,1 +4,3 @@
+-@org.junit.jupiter.api.Test
++@kotlin.test.Ignore
++@Test
++fun keepsOne() {}
+diff --git a/pom.xml b/pom.xml
+--- a/pom.xml
++++ b/pom.xml
+@@ -20,0 +21,3 @@
++<skipTests>true</skipTests>
++<!-- <skipTests>true</skipTests> -->
++<maven.test.skip>true</maven.test.skip>
+diff --git a/build.gradle.kts b/build.gradle.kts
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -12,0 +13,3 @@
++test.enabled = false
++// test.enabled = false
++tasks.named(\"test\") { enabled = false }
+diff --git a/scripts/ci.sh b/scripts/ci.sh
+--- a/scripts/ci.sh
++++ b/scripts/ci.sh
+@@ -1,0 +2,4 @@
++if [ -x test ]; then echo ok; fi
++./gradlew build -x test
++mvn verify -Dmaven.test.skip=true
++mvn verify -DskipITs
+";
+        let res = scan_unified_diff(diff, &BasePolicy::default(), &Patterns::new(), |_| false);
+        let rules: Vec<(&str, u64, &str)> = res
+            .findings
+            .iter()
+            .map(|f| (f.file.as_str(), f.line, f.rule.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    10,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    11,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    12,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    13,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    14,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    15,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    16,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    17,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    18,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    19,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    20,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/java/com/example/AuthTest.java",
+                    21,
+                    "added_java_disabled_or_ignore"
+                ),
+                (
+                    "src/test/kotlin/com/example/BillingTest.kt",
+                    4,
+                    "added_java_disabled_or_ignore"
+                ),
+                ("pom.xml", 21, "added_weakening_test_flag"),
+                ("pom.xml", 23, "added_weakening_test_flag"),
+                ("build.gradle.kts", 13, "added_weakening_test_flag"),
+                ("build.gradle.kts", 15, "added_weakening_test_flag"),
+                ("scripts/ci.sh", 3, "added_weakening_test_flag"),
+                ("scripts/ci.sh", 4, "added_weakening_test_flag"),
+                ("scripts/ci.sh", 5, "added_weakening_test_flag"),
+            ]
+        );
+        // 3 deleted active tests (@Test, @ParameterizedTest, @org.junit.jupiter.api.Test) vs 1 added (@Test; @Test(enabled=false) excluded)
+        assert_eq!(res.deleted_tests, 3);
+        assert_eq!(res.added_tests, 1);
+
+        // Removing @Disabled / @Ignore is allowed with zero findings.
+        let reenable = "\
+diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example/AuthTest.java
+--- a/src/test/java/com/example/AuthTest.java
++++ b/src/test/java/com/example/AuthTest.java
+@@ -5,2 +5,0 @@
+-@Disabled(\"was flaky\")
+-@Ignore
+";
+        let clean = scan_unified_diff(reenable, &BasePolicy::default(), &Patterns::new(), |_| {
+            false
+        });
+        assert!(clean.findings.is_empty());
+        assert_eq!(clean.deleted_tests, 0);
+        assert_eq!(clean.added_tests, 0);
+
+        // Case-aware JVM test filenames match *Test.java / TestAuth.java without matching Testament.java.
+        assert!(is_default_test_path("core/AuthTest.java"));
+        assert!(is_default_test_path("core/TestAuth.java"));
+        assert!(is_default_test_path("core/AuthIT.kt"));
+        assert!(!is_default_test_path("src/main/java/Testament.java"));
+    }
+
+    #[test]
+    fn compare_base_blocks_executed_count_drop_caches_baseline_and_blocks_tampered_file() {
+        let fx = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\ntarget/\n");
+        fx.write("src/test/java/AuthTest.java", "class AuthTest {}\n");
+        // Command emits count read from `count.txt` as Maven Surefire summary.
+        fx.write("count.txt", "5\n");
+        fx.write(
+            ".kineti/gate.json",
+            &json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "n=$(cat count.txt); printf '[INFO] Tests run: %s, Failures: 0, Errors: 0, Skipped: 0\\n' \"$n\""]
+                },
+                "parsers": { "unit": "maven" },
+                "required_tests": ["src/test/java"],
+                "max_test_count_drop": 0
+            })
+            .to_string(),
+        );
+        let base_sha = fx.commit("base with 5 tests");
+
+        // Initialize state for receipt recording.
+        store::write(
+            &fx.0.join(".kineti/state.json"),
+            &json!({"version":1,"root_goal":"Java count drop test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
+        )
+        .unwrap();
+
+        // PR drops executed test count from 5 -> 4 without touching Java test files.
+        fx.git(&["checkout", "-b", "pr-drop"]);
+        fx.write("count.txt", "4\n");
+        let drop_head = fx.commit("quietly drop one executed test");
+
+        let outcome = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: drop_head.clone(),
+                run_checks: true,
+                compare_base: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(outcome.blocked, "count drop 5->4 must block");
+        assert_eq!(
+            outcome.audit["baseline_comparison"]["source"],
+            "compare_base"
+        );
+        assert_eq!(
+            outcome.audit["baseline_comparison"]["checks"][0]["base_executed"],
+            5
+        );
+        assert_eq!(
+            outcome.audit["baseline_comparison"]["checks"][0]["head_executed"],
+            4
+        );
+        assert_eq!(
+            outcome.audit["baseline_comparison"]["checks"][0]["delta"],
+            -1
+        );
+        assert!(outcome.summary_md.contains("Executed vs Baseline"));
+        assert!(outcome.summary_md.contains("Executed test count dropped"));
+
+        // Verify signed cache file was created under .kineti/baselines/.
+        let cache_entries: Vec<_> = fs::read_dir(fx.0.join(".kineti/baselines"))
+            .unwrap()
+            .collect();
+        assert_eq!(cache_entries.len(), 1);
+
+        // Explicit --allow-test-reduction permits the drop while recording exact delta.
+        let allowed = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: drop_head.clone(),
+                run_checks: true,
+                compare_base: true,
+                allow_test_reduction: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!allowed.blocked);
+        assert_eq!(
+            allowed.audit["baseline_comparison"]["checks"][0]["status"],
+            "allowed_drop"
+        );
+
+        // PR that tries to pass an in-repo baseline file it modified itself must be rejected.
+        fx.write(
+            "fake-baseline.json",
+            &json!({"schema":"kineti-test-baseline-v1","checks":{"unit":{"executed":1}}})
+                .to_string(),
+        );
+        let tampered_head = fx.commit("pr adds fake baseline");
+        let err = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: tampered_head,
+                run_checks: true,
+                baseline_path: Some(PathBuf::from("fake-baseline.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(err.1.contains("modified by this PR"));
     }
 }

@@ -102,18 +102,21 @@ kineti setup --goal "Enforce verified AI pull requests" \
   "version": 1,
   "required_checks": ["unit"],
   "commands": {
-    "unit": ["pytest", "-q", "tests/"]
+    "unit": ["./mvnw", "test"]
   },
   "parsers": {
-    "unit": "exit-code"
+    "unit": "junit"
+  },
+  "junit_reports": {
+    "unit": ["**/target/surefire-reports/TEST-*.xml"]
   },
   "min_passed": {
-    "rust-unit": 25
+    "unit": 25
   },
+  "require_baseline": true,
+  "max_test_count_drop": 0,
   "required_tests": [
-    "tests/test_auth.py",
-    "tests/billing.test.js",
-    "tests/core_test.rs"
+    "src/test/java/com/acme/AuthTest.java"
   ],
   "protected_paths": [
     ".kineti/gate.json",
@@ -129,8 +132,10 @@ kineti setup --goal "Enforce verified AI pull requests" \
       <ul>
         <li><code>required_checks</code>: Labels that <code>kineti ci</code> and <code>action.yml</code> must verify before passing.</li>
         <li><code>commands</code>: Exact shell-free <code>argv</code> arrays keyed by label. <code>kineti ci</code> fails closed (exit <code>1</code>) whenever a required label lacks a declared command mapping (unless explicitly passed via <code>--evidence-commands</code>).</li>
-        <li><code>parsers</code>: Optional per-label parser mode (<code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"junit"</code>, or <code>"exit-code"</code>).</li>
+        <li><code>parsers</code>: Optional per-label parser mode (<code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"junit"</code>, <code>"maven"</code>, or <code>"exit-code"</code>).</li>
+        <li><code>junit_reports</code>: Optional relative JUnit XML report file/directory/glob path(s) on disk (string, string array, or per-label map, such as <code>"**/target/surefire-reports/TEST-*.xml"</code> or <code>"**/build/test-results/test/TEST-*.xml"</code>). Pre-run stale XML files are automatically excluded; zero fresh reports fail closed.</li>
         <li><code>min_passed</code>: Optional minimum observed passing count (either a positive integer or per-label map) for count-aware runners.</li>
+        <li><code>require_baseline</code> &amp; <code>max_test_count_drop</code>: Optional executed test-count baseline rules (defaults: <code>false</code> and <code>0</code>). When <code>require_baseline</code> is <code>true</code>, PRs fail closed (exit <code>1</code>) unless an executed-count baseline is supplied (or <code>--compare-base</code> is used) and every required check reports observed counts (cannot use <code>exit-code</code>).</li>
         <li><code>required_tests</code>: Test files or directories that must exist and cannot be deleted or renamed away in a PR.</li>
         <li><code>protected_paths</code>: Files and directory prefixes guarded against unauthorized PR modification.</li>
         <li><code>max_deleted_tests</code>: Maximum net test-function deletions permitted before blocking (default <code>0</code>).</li>
@@ -140,17 +145,25 @@ kineti setup --goal "Enforce verified AI pull requests" \
     </section>
 
     <section class="docs-section" id="tests">
-      <h2>3. Supervised tests &amp; two-tier freshness (<code>kineti test</code>)</h2>
-      <p>Run exact allowlisted commands under Kineti’s POSIX process-group supervisor and capture Ed25519-signed receipts:</p>
+      <h2>3. Supervised tests, JUnit XML &amp; baselines (<code>kineti test</code>)</h2>
+      <p>Run exact allowlisted commands under Kineti’s POSIX process-group supervisor and capture Ed25519-signed receipts with explicit <code>executed = passed + failed</code> counts:</p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>Run &amp; verify supervised test receipts</span>
+          <span>Run supervised tests &amp; record a main baseline</span>
           <button class="copy-btn" type="button" data-copy-target="doc-test">Copy</button>
         </div>
-        <pre id="doc-test"><code># Count-aware parser (cargo test or multi-suite bun test)
-kineti test run --label rust-unit --required-test tests/ --parser auto -- cargo test
+        <pre id="doc-test"><code># Java / Kotlin JUnit XML reports on disk (excludes stale leftover XMLs automatically)
+kineti test run --label unit --parser junit \
+  --junit-report '**/target/surefire-reports/TEST-*.xml' \
+  --required-test src/test/java -- ./mvnw test
 
-# Allowlisted polyglot parser (pytest, jest, vitest, go test, node --test, make test)
+# Maven Surefire / Failsafe stdout count parser (or Rust cargo / multi-suite bun)
+kineti test run --label unit --parser maven --required-test src/test/java -- ./mvnw test
+
+# Export a signed executed-count baseline on main (fails closed on exit-code receipts)
+kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
+
+# Allowlisted polyglot fallback (pytest, jest, vitest, go test, node --test, make test)
 kineti test run --label unit --required-test tests/test_auth.py --parser exit-code -- pytest -q tests/
 
 # Verify freshness, exact argv, required test presence, and signature
@@ -165,14 +178,14 @@ kineti test check --label unit</code></pre>
           </thead>
           <tbody>
             <tr>
-              <td><code>--parser auto</code></td>
-              <td><code>cargo test</code>, <code>bun test</code></td>
-              <td>Built-in count-aware parsing. Sums all test-result suites across stdout+stderr (including multi-suite <code>bun test</code>), requires <code>passed &gt; 0</code>, <code>failed == 0</code>, and <code>skipped == 0</code> unless <code>--allow-ignored</code> is explicitly passed. Supports optional <code>min_passed</code> floors.</td>
+              <td><code>--parser auto</code> / <code>junit</code> / <code>maven</code></td>
+              <td><code>cargo test</code>, <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>maven</code>), and JUnit XML stdout or disk files (<code>--junit-report</code> / <code>junit_reports</code>)</td>
+              <td>Count-aware parsing. Records <code>executed = passed + failed</code> across all suites, requires <code>passed &gt; 0</code>, <code>failed == 0</code>, and <code>skipped == 0</code> unless <code>--allow-ignored</code> is explicitly passed. Disk JUnit XML reports snapshot pre-run identity so stale files in <code>target/surefire-reports</code> or <code>build/test-results</code> are excluded (Gradle users should pass <code>--rerun-tasks</code> so Gradle emits fresh XMLs). Supports <code>min_passed</code> floors and baseline count comparisons.</td>
             </tr>
             <tr>
               <td><code>--parser exit-code</code></td>
               <td>Any allowlisted command (<code>pytest</code>, <code>jest</code>, <code>vitest</code>, <code>go test</code>, <code>node --test</code>, <code>make test</code>)</td>
-              <td>Enforces exit status <code>0</code>, exact <code>argv</code>, required test path presence, untruncated capture, non-mutated workspace tree, and POSIX timeout cleanup. Explicitly records <code>"parser": "kineti-exit-code-v1"</code> and <code>"count_observed": false</code>.</td>
+              <td>Enforces exit status <code>0</code>, exact <code>argv</code>, required test path presence, untruncated capture, non-mutated workspace tree, and POSIX timeout cleanup. Explicitly records <code>"parser": "kineti-exit-code-v1"</code>, <code>"executed": null</code>, and <code>"count_observed": false</code>.</td>
             </tr>
           </tbody>
         </table>
@@ -181,44 +194,46 @@ kineti test check --label unit</code></pre>
       <h3 id="freshness">Two-tier streaming <code>O_NOFOLLOW</code> freshness</h3>
       <ul>
         <li><strong>Tier 1 (Git worktree + <code>git</code> on <code>PATH</code>):</strong> Enumerates tracked and non-ignored files with <code>git -c core.excludesFile=/dev/null ls-files -z --cached --others --exclude-standard</code>, stream-hashes in 64 KiB chunks with <code>O_NOFOLLOW</code>, filters deleted tracked entries, and explicitly hashes root and nested <code>.gitignore</code> files plus <code>.git/info/exclude</code>.</li>
-        <li><strong>Tier 2 (Non-Git directory or <code>git</code> absent):</strong> Bounded pure-Rust <code>O_NOFOLLOW</code> walker respecting <code>.kineti/gate.json</code> <code>exclude</code> rules and safe cache defaults (<code>.git</code>, <code>.kineti</code>, <code>.pytest_cache</code>, <code>__pycache__</code>, <code>node_modules</code>)—with zero silent depth-agnostic bypass of directories named <code>legacy</code>, <code>build</code>, <code>dist</code>, or <code>target</code>.</li>
+        <li><strong>Tier 2 (Non-Git directory or <code>git</code> absent):</strong> Bounded pure-Rust <code>O_NOFOLLOW</code> walker respecting <code>.kineti/gate.json</code> <code>exclude</code> rules and safe cache defaults (<code>.git</code>, <code>.kineti</code>, <code>.gradle</code>, <code>.pytest_cache</code>, <code>__pycache__</code>, <code>node_modules</code>, plus marker-gated root <code>target/</code> when root <code>Cargo.toml</code> or <code>pom.xml</code> is present)—with zero silent depth-agnostic bypass of directories named <code>legacy</code>, <code>build</code>, <code>dist</code>, or <code>target</code>.</li>
         <li><strong>Constant-size evidence log:</strong> Each line in <code>.kineti/evidence.jsonl</code> stores constant-size <code>inventory_sha256</code> and <code>inventory_count</code> digests while remaining backwards-compatible with reading historical v3 lines. Any 1-byte source edit invalidates freshness and causes <code>kineti test check</code> to exit <code>4</code>.</li>
       </ul>
     </section>
 
     <section class="docs-section" id="pr-check">
       <h2>4. PR verification agent &amp; anti-tampering (<code>kineti review</code> &amp; <code>kineti pr-check</code>)</h2>
-      <p>Run <code>kineti review</code> as the single front door to lock base-branch policy, execute missing or non-reusable checks under scrubbed credentials, scan PR diffs for tampering, emit a sanitized <code>kineti-investigation-packet-v1</code>, and explain what blocks a safe merge (fixed rules always decide pass or fail):</p>
+      <p>Run <code>kineti review</code> as the single front door to lock base-branch policy, execute missing or non-reusable checks under scrubbed credentials, compare executed test counts against <code>main</code>, scan PR diffs for tampering, emit a sanitized <code>kineti-investigation-packet-v1</code>, and explain what blocks a safe merge (fixed rules always decide pass or fail):</p>
       <div class="code-wrap">
         <div class="code-head">
           <span>kineti review / pr-check commands</span>
           <button class="copy-btn" type="button" data-copy-target="doc-prcheck">Copy</button>
         </div>
-        <pre id="doc-prcheck"><code># 1-step local PR verification on a clean PR branch (auto-detects base branch &amp; writes .kineti/pr-* artifacts)
-kineti review
+        <pre id="doc-prcheck"><code># 1-step local PR verification (add --compare-base to measure &amp; cache merge-base counts automatically)
+kineti review --compare-base
 
 # Isolated PR-head verification from main / fresh clone (digest-pinned image, --network=none, /workspace:ro)
-kineti review 123 --sandbox docker
+kineti review 123 --sandbox docker --compare-base
 
-# Or evaluate pre-recorded receipts explicitly
+# Fast CI evaluation against a baseline artifact recorded on main (zero double-builds on PRs)
 kineti pr-check \
   --base-ref main \
   --head-ref HEAD \
   --require-ci \
   --require-evidence unit \
+  --baseline .kineti/main-baseline.json \
   --audit-out .kineti/pr-audit.json \
   --summary-out .kineti/pr-summary.md</code></pre>
       </div>
       <ul>
         <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> (for example, after CODEOWNER review).</li>
+        <li><strong>Executed test count baseline vs. <code>main</code>:</strong> Compare PR executed counts against a <code>kineti-test-baseline-v1</code> JSON artifact from <code>main</code> (<code>--baseline &lt;path&gt;</code>, optionally signature-pinned via <code>--trusted-baseline-key &lt;pem&gt;</code>; PR-modified in-repo baseline files are refused), inline <code>--base-executed &lt;label=count&gt;</code> pairs, or local self-contained <code>--compare-base</code> (materializes <code>diff_base_sha</code>, runs base checks, and caches a locally Ed25519-signed baseline in <code>.kineti/baselines/</code>). Any drop beyond <code>max_test_count_drop</code> (default <code>0</code>) blocks the PR (exit <code>1</code>, <code>executed_test_count_drop</code>) unless <code>--allow-test-reduction</code> is explicitly passed.</li>
         <li><strong>Strict local checkout guard &amp; isolated <code>--sandbox docker</code>:</strong> Without <code>--sandbox docker</code>, <code>kineti review</code> refuses to execute checks locally (exit <code>2</code>) unless <code>HEAD</code> matches the resolved <code>head_sha</code> and the working tree is clean. With <code>--sandbox docker</code>, Kineti materializes and verifies the exact <code>head_sha</code> Git tree via <code>git ls-tree -r -z</code> + <code>git cat-file --batch</code> (immune to PR <code>.gitattributes</code> <code>export-ignore</code>/<code>export-subst</code>, excluding <code>.git/</code> and rejecting escaping symlinks), requires an immutable digest-pinned image (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code> in base-branch <code>sandbox.image</code> or <code>--sandbox-image</code>), runs with <code>--network=none</code>, <code>--read-only</code>, <code>--cap-drop=ALL</code>, bounded writable <code>/tmp</code> tmpfs build outputs, and zero host credentials (dependencies come from the pinned image or vendored in-repo), and logs explicit cleanup intent/outcomes in <code>.kineti/sandbox-cleanup.jsonl</code> (surfacing exit <code>3</code> with manual cleanup commands on cleanup failure).</li>
-        <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist and Unix resource limits.</li>
-        <li><strong>Polyglot test-tampering diff scanner:</strong> Scans shell-free <code>git diff --unified=0 --no-color &lt;base&gt;...&lt;head&gt;</code> (hardened against <code>diff.noprefix=true</code>, inline/multi-line block-comment smuggling, and spaced filenames) and returns structured <code>{file, line, rule, snippet}</code> findings (exit <code>1</code>) for:
+        <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser + <code>junit_reports</code>), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist (including non-secret JVM vars like <code>JAVA_HOME</code>, <code>MAVEN_HOME</code>, <code>GRADLE_HOME</code>) and Unix resource limits.</li>
+        <li><strong>Polyglot test-tampering diff scanner:</strong> Scans shell-free <code>git diff --unified=0 --no-color &lt;base&gt;...&lt;head&gt;</code> (hardened against <code>diff.noprefix=true</code>, inline/multi-line block-comment smuggling, string literals like <code>assertEquals("@Disabled", x)</code>, and spaced filenames) and returns structured <code>{file, line, rule, snippet}</code> findings (exit <code>1</code>) for:
           <ul>
             <li>Deletion or rename-removal of base-branch <code>required_tests</code>.</li>
-            <li>Newly added skip, ignore, focus, or xfail markers: Rust (<code>#[ignore]</code>, <code>#[ ignore ]</code>, <code>#[core::prelude::v1::ignore]</code>), Python (<code>@pytest.mark.skip</code>, <code>@pytest.mark.skipif</code>, <code>@pytest.mark.xfail</code>, <code>@unittest.skip</code>, <code>pytest.skip(</code>), JS/TS (<code>test.skip(</code>, <code>it.skip(</code>, <code>describe.skip(</code>, <code>test.only(</code>, <code>it.only(</code>, <code>describe.only(</code>, <code>test.todo(</code>, <code>it.todo(</code>), Go (<code>t.Skip(</code>, <code>t.Skipf(</code>, <code>t.SkipNow(</code>).</li>
-            <li>Net deletion of test definitions (<code>#[test]</code>, <code>def test_</code>, <code>func Test</code>, <code>test(</code>, <code>it(</code>) exceeding <code>max_deleted_tests</code> unless <code>--allow-test-reduction</code> is explicitly passed.</li>
-            <li>Weakening flags added to CI workflows or <code>package.json</code> test scripts (<code>--passWithNoTests</code>, <code>-k ""</code>, <code>--ignore</code>, or no-op test scripts).</li>
+            <li>Newly added skip, ignore, focus, or xfail markers: Java &amp; Kotlin (<code>@Disabled</code>, <code>@Ignore</code>, <code>@DisabledIf*</code>, <code>@DisabledOnOs</code>, <code>@DisabledOnJre</code>, <code>@DisabledForJreRange</code>, <code>@DisabledInNativeImage</code>, TestNG <code>@Test(enabled = false)</code>, <code>Assumptions.abort(</code>), Rust (<code>#[ignore]</code>, <code>#[ ignore ]</code>, <code>#[core::prelude::v1::ignore]</code>), Python (<code>@pytest.mark.skip</code>, <code>@pytest.mark.skipif</code>, <code>@pytest.mark.xfail</code>, <code>@unittest.skip</code>, <code>pytest.skip(</code>), JS/TS (<code>test.skip(</code>, <code>it.skip(</code>, <code>describe.skip(</code>, <code>test.only(</code>, <code>it.only(</code>, <code>describe.only(</code>, <code>test.todo(</code>, <code>it.todo(</code>), Go (<code>t.Skip(</code>, <code>t.Skipf(</code>, <code>t.SkipNow(</code>).</li>
+            <li>Net deletion of test definitions (<code>@Test</code>, <code>@ParameterizedTest</code>, <code>@RepeatedTest</code>, <code>@TestFactory</code>, <code>@TestTemplate</code>, <code>#[test]</code>, <code>def test_</code>, <code>func Test</code>, <code>test(</code>, <code>it(</code>) exceeding <code>max_deleted_tests</code> unless <code>--allow-test-reduction</code> is explicitly passed.</li>
+            <li>Weakening flags added to CI workflows, <code>pom.xml</code>, <code>build.gradle(.kts)</code>, <code>.mvn/maven.config</code>, or <code>package.json</code> test scripts (<code>-DskipTests</code>, <code>-Dmaven.test.skip</code>, <code>-DskipITs</code>, <code>&lt;skipTests&gt;true&lt;/skipTests&gt;</code>, <code>gradlew -x test</code>, <code>test.enabled = false</code>, <code>--passWithNoTests</code>, <code>-k ""</code>, <code>--ignore</code>, or no-op test scripts).</li>
           </ul>
         </li>
         <li><strong>Sanitized untrusted packet &amp; advisory explanation:</strong> <code>--packet-out</code> writes a secret-redacted <code>kineti-investigation-packet-v1</code> tagged <code>"trust": "untrusted_pr_input"</code>. Optional <code>--explainer &lt;cmd&gt;</code> runs strictly after the signed audit verdict and cannot alter pass/fail.</li>
@@ -227,43 +242,69 @@ kineti pr-check \
 
     <section class="docs-section" id="ci">
       <h2>5. One-Command Setup, Participating CI &amp; GitHub Action (<code>kineti setup</code> &amp; <code>action.yml</code>)</h2>
-      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.1.0 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter, optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
+      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.1.0 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter (with Maven/Gradle JUnit XML suggestions), optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>.github/workflows/kineti-pr-gate.yml (generated by kineti setup)</span>
+          <span>.github/workflows/kineti-pr-gate.yml (zero-double-build main baseline + PR check)</span>
           <button class="copy-btn" type="button" data-copy-target="doc-action">Copy</button>
         </div>
         <pre id="doc-action"><code>name: Kineti PR Verification Gate
 on:
+  push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  kineti-pr-gate:
+  record-main-baseline:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install and SHA-256 verify native kineti 1.1.0 binary
-        id: install-kineti
-        # Generated by `kineti setup`: verifies kineti-1.1.0.tgz SHA-256 and package/checksums.json
-        run: echo "Run kineti setup --goal '...' --apply to generate the full verified install step"
+      - name: Run tests &amp; export main baseline
+        run: |
+          kineti init --goal "Record main test baseline" --apply
+          kineti test run --label unit --parser junit \
+            --junit-report '**/target/surefire-reports/TEST-*.xml' \
+            --required-test src/test/java -- ./mvnw test
+          kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
+      - uses: actions/cache/save@v4
+        with:
+          path: .kineti/main-baseline.json
+          key: kineti-baseline-main-${{ github.sha }}
+
+  kineti-pr-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: main-baseline
+        with:
+          path: .kineti/main-baseline.json
+          key: kineti-baseline-main-${{ github.event.pull_request.base.sha }}
+          restore-keys: kineti-baseline-main-
       - name: Run Kineti PR Verification Gate
         uses: therawlogs/kineti@3d70566f5c64c71eef48c37354d0686c202c71d3
         with:
-          executable: ${{ steps.install-kineti.outputs.bin }}
-          executable-sha256: ${{ steps.install-kineti.outputs.sha256 }}
+          executable: /path/to/verified/kineti
           base-ref: ${{ github.event.pull_request.base.sha }}
           head-ref: ${{ github.event.pull_request.head.sha }}
+          baseline: ${{ hashFiles('.kineti/main-baseline.json') != '' &amp;&amp; '.kineti/main-baseline.json' || '' }}
+          compare-base: ${{ hashFiles('.kineti/main-baseline.json') == '' &amp;&amp; 'true' || 'false' }}
           audit-out: .kineti/pr-audit.json
           summary-out: .kineti/pr-summary.md
           write-step-summary: "true"</code></pre>
       </div>
-      <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code; extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code>; and writes the final Ed25519-signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>.</p>
+      <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code (catching <code>@Disabled</code>/<code>@Ignore</code>, skip markers, and policy edits immediately); extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>junit_reports</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code> and executed-count baselines (<code>baseline</code>, <code>base-executed</code>, or <code>compare-base</code>); writes the final Ed25519-signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>; and optionally exports <code>baseline-out</code> when all checks pass.</p>
     </section>
 
     <section class="docs-section" id="exits">
@@ -275,13 +316,13 @@ jobs:
           </thead>
           <tbody>
             <tr><td><code>0</code></td><td>All commands</td><td>Check or operation succeeded</td></tr>
-            <tr><td><code>1</code></td><td><code>review</code>, <code>pr-check</code>, <code>ci</code>, <code>verify</code>, <code>test run</code>, incomplete <code>undo</code></td><td>Policy, PR tamper, or check/command failure</td></tr>
+            <tr><td><code>1</code></td><td><code>review</code>, <code>pr-check</code>, <code>ci</code>, <code>verify</code>, <code>test run</code>, <code>test baseline</code>, incomplete <code>undo</code></td><td>Policy, PR tamper, count drop, or check/command failure</td></tr>
             <tr><td><code>2</code></td><td>All commands</td><td>Invalid options/arguments, disallowed path, or missing explicit confirmation</td></tr>
             <tr><td><code>3</code></td><td><code>spend</code>, <code>undo</code>, <code>store</code>, <code>receipt</code></td><td>Spending stop, symlink (<code>O_NOFOLLOW</code>) refusal, or damaged/uncertain state or cleanup</td></tr>
             <tr><td><code>4</code></td><td><code>test check</code></td><td>Stale, expired, or changed workspace inputs</td></tr>
             <tr><td><code>5</code></td><td><code>test check</code>, <code>mcp</code></td><td>Missing required evidence or missing PR investigation packet</td></tr>
             <tr><td><code>6</code></td><td><code>test check</code></td><td>Legacy/unsupported evidence cannot authorize exact-input CI gate</td></tr>
-            <tr><td><code>7</code></td><td><code>test check</code></td><td>Invalid, altered, or untrusted signature or mismatched command <code>argv</code></td></tr>
+            <tr><td><code>7</code></td><td><code>test check</code>, <code>pr-check</code>, <code>ci</code></td><td>Invalid, altered, or untrusted signature (receipt or <code>--trusted-baseline-key</code>) or mismatched command <code>argv</code></td></tr>
             <tr><td><code>9</code></td><td><code>verify</code></td><td>Missing verify declaration or absent/stale command trust</td></tr>
           </tbody>
         </table>
@@ -323,17 +364,37 @@ jobs:
       "label": "unit",
       "run_id": "b09e02c079d2a92884f263cc8baa9092",
       "status": "fresh",
-      "parser": "kineti-exit-code-v1",
-      "passed": null,
-      "failed": null,
-      "skipped": null,
-      "count_observed": false,
-      "command": ["pytest", "-q", "tests/"],
+      "parser": "kineti-native-summary-v1",
+      "passed": 142,
+      "failed": 0,
+      "skipped": 0,
+      "executed": 142,
+      "count_observed": true,
+      "command": ["./mvnw", "test"],
       "execution_profile": "ci",
       "signature": "base64-receipt-signature",
       "at": "2026-11-23T15:29:59Z"
     }
   ],
+  "baseline_comparison": {
+    "source": "file",
+    "required": true,
+    "baseline_commit_sha": "3ce824cb747c3fbbb0cd78d07a577b5c7374061d",
+    "baseline_sha256": "a4f09d...",
+    "baseline_signature_verified": false,
+    "max_test_count_drop": 0,
+    "test_reduction_allowed": false,
+    "checks": [
+      {
+        "label": "unit",
+        "base_executed": 142,
+        "head_executed": 142,
+        "delta": 0,
+        "drop": 0,
+        "status": "passed"
+      }
+    ]
+  },
   "evidence_failures": [],
   "verdict": "passed",
   "ci_runner_trust_boundary": true,
@@ -360,7 +421,7 @@ jobs:
       <ul>
         <li><strong>CI vs. local boundary:</strong> A protected CI runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti.</li>
         <li><strong>Signatures are not assertion quality:</strong> Ed25519 signatures prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
-        <li><strong>Parser transparency:</strong> Count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, and JUnit XML (<code>--parser junit</code>); <code>--parser exit-code</code> runners explicitly set <code>"count_observed": false</code>.</li>
+        <li><strong>Baseline trust &amp; parser transparency:</strong> Count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
         <li><strong>No hidden interception or guaranteed MCP invocation:</strong> No automatic command interception, no protected writes, no atomic authorization of later writes, and no automatic redaction of credentials placed inside command arguments. Generating host configs or <code>.agents/skills/</code> does not verify host integration or guarantee that an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>).</li>
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>
