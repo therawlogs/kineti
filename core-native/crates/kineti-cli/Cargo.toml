@@ -23,7 +23,7 @@ time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 libc = "0.2"
 regex = "=1.13.2"
 shell-words = "=1.1.1"
-toml = "=1.2.2"
+toml = "=1.2.3"
 
 [[bin]]
 name = "kineti"
