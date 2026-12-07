@@ -12,15 +12,15 @@ AI coding agents (Claude Code, Codex CLI, Cursor, Copilot, Antigravity) made ope
 
 Two failure modes hit teams adopting AI coding agents:
 
-1. **Standard CI has a PR-trust blind spot:** CI runs whatever tests and scripts sit on the PR branch. When an agent hits a stubborn failure, it can turn standard CI green by weakening `.kineti/gate.json`, `.github/workflows/**`, `pytest.ini`, or `jest.config.*`, slipping in `@pytest.mark.skip`, `it.skip`, `#[ignore]`, or `t.Skip`, deleting a test, or leaving stale test results behind after a final edit.
+1. **Standard CI has a PR-trust blind spot:** CI runs whatever tests and scripts sit on the PR branch. When an agent hits a stubborn failure, it can turn standard CI green by weakening `.kineti/gate.json`, `.github/workflows/**`, `pom.xml`, `build.gradle*`, `pytest.ini`, or `jest.config.*`, slipping in `@Disabled`, `@Ignore`, `@pytest.mark.skip`, `it.skip`, `#[ignore]`, or `t.Skip`, deleting or filtering out tests so fewer execute than on `main`, or leaving stale test results behind after a final edit.
 2. **AI-only PR reviewers grade their own homework:** Asking an LLM alone to pronounce a PR *"safe to merge"* is non-deterministic, prompt-injectable from the PR diff itself, and untrustworthy as a merge gate.
 
 Kineti separates deterministic gating from AI explanation—in two 1-step commands (**`kineti setup`** once per repo, **`kineti review`** on every PR) running on your own Linux runner (`permissions: contents: read`) with zero data leaving your infrastructure:
 
 ### How Kineti Helps
 
-- **Individual developers:** Catches silent agent test skips, deletions, and 1-byte post-test drift (`exit 4`) before you push; generates a commit-pinned, SHA-256-verified GitHub Actions workflow in one previewable `kineti setup` command; turns noisy failures into a plain-English **`What's Blocking a Safe Merge`** summary plus a redacted `kineti-investigation-packet-v1` for fast fixes.
-- **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `it.skip`, `#[ignore]`, deleted `def test_*`, or workflow/config edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and evidence status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
+- **Individual developers:** Catches silent agent test skips (`@Disabled`, `@Ignore`, `@pytest.mark.skip`, `it.skip`, `#[ignore]`, `t.Skip`), executed test-count drops vs. `main`, deletions, and 1-byte post-test drift (`exit 4`) before you push; generates a commit-pinned, SHA-256-verified GitHub Actions workflow in one previewable `kineti setup` command; turns noisy failures into a plain-English **`What's Blocking a Safe Merge`** summary plus a redacted `kineti-investigation-packet-v1` for fast fixes.
+- **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `@Disabled`/`@Ignore`, `it.skip`, `#[ignore]`, deleted tests, shrinking test counts, or Maven/Gradle/workflow edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and `Executed vs Baseline` status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
 - **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.5 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and Ed25519-signed `kineti-pr-audit-v1` change-control archives.
 
 ---
@@ -129,21 +129,26 @@ On a clean checkout matching the PR's head commit, run `kineti review` (auto-det
 To verify a PR directly from `main` or a fresh clone without checking out PR code into your working tree, add `--sandbox docker`. Kineti materializes and SHA-256-verifies the exact `head_sha` Git tree via `git ls-tree` + `git cat-file --batch` (never `git archive`, so PR `.gitattributes` `export-ignore`/`export-subst` cannot strip tests or alter files), mounts it read-only (`/workspace:ro`) with no `.git/` directory into a digest-pinned (`<name>@sha256:<64-hex>`) `--network=none` container with bounded writable `/tmp` tmpfs build outputs (`CARGO_TARGET_DIR`, `TMPDIR`, `HOME`, `GOCACHE`), zero host credentials, and explicit cleanup tracking in `.kineti/sandbox-cleanup.jsonl` (dependencies must come from the pinned image or be vendored in-repo; cleanup failures exit `3` with exact manual cleanup commands rather than assuming `Drop` succeeds).
 
 ```sh
-# 1-step PR verification on the current PR branch (auto-detects base branch)
-kineti review
+# 1-step PR verification on the current PR branch (add --compare-base to block executed count drops vs main)
+kineti review --compare-base
 
 # Target a GitHub PR number/URL on a clean checkout matching the PR head commit
 kineti review 123
 
 # Or verify a PR from main / fresh clone in a digest-pinned, --network=none Docker sandbox
 # (requires `sandbox.image` pinned by @sha256:... in base-branch .kineti/gate.json or --sandbox-image)
-kineti review 123 --sandbox docker
+kineti review 123 --sandbox docker --compare-base
 ```
 
 ### 3. Underlying Verification Primitives & Additional Commands
 
 ```sh
-# Built-in count-aware verification (cargo test and multi-suite bun test)
+# Java / Kotlin JUnit XML reports on disk (excludes pre-run stale XMLs) & main baseline export
+kineti test run --label unit --parser junit --junit-report '**/target/surefire-reports/TEST-*.xml' \
+  --required-test src/test/java -- ./mvnw test
+kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
+
+# Built-in count-aware verification (cargo test, multi-suite bun test, or Maven Surefire stdout)
 kineti test run --label rust-unit --required-test tests/ --parser auto -- cargo test
 
 # Allowlisted polyglot verification (pytest, jest, vitest, go test, node --test, make test)
@@ -152,12 +157,13 @@ kineti test run --label unit --required-test tests/test_auth.py --parser exit-co
 # Verify freshness, exact argv, required test presence, and Ed25519 signature
 kineti test check --label unit
 
-# Enforce all base-branch checks
-kineti ci --require-evidence unit
+# Enforce all base-branch checks (with optional executed test-count baseline vs main)
+kineti ci --require-evidence unit --baseline .kineti/main-baseline.json
 
 # Scan PR diff against base branch and emit signed kineti-pr-audit-v1 + Markdown summary
 kineti pr-check --base-ref origin/main --head-ref HEAD \
   --require-ci --require-evidence unit \
+  --baseline .kineti/main-baseline.json \
   --audit-out .kineti/pr-audit.json \
   --summary-out .kineti/pr-summary.md
 
@@ -177,22 +183,22 @@ kineti self-test                   # Disposable self-check covering staleness, s
 | Exit | Context | Meaning |
 | --- | --- | --- |
 | `0` | All commands | Check or operation succeeded (fresh evidence, clean PR diff, policy satisfied) |
-| `1` | `review`, `pr-check`, `ci`, `verify`, `test run`, `undo` | Policy/tampering/check failure (`policy_tamper_detected`, skip/deletion finding, failing test, or missing command mapping) |
+| `1` | `review`, `pr-check`, `ci`, `verify`, `test run`, `undo` | Policy/tampering/check failure (`policy_tamper_detected`, skip/deletion/count-drop finding, failing test, or missing command mapping) |
 | `2` | All commands | Invalid arguments, malformed options, disallowed path, or missing explicit confirmation |
 | `3` | `spend`, `undo`, `store`, `receipt` | Spending stop, symlink (`O_NOFOLLOW`) refusal, or damaged/uncertain state or cleanup |
 | `4` | `test check` | Stale, expired, or changed workspace inputs (including 1-byte drift after test run) |
 | `5` | `test check`, `mcp` | Missing required evidence or missing PR investigation packet |
 | `6` | `test check` | Legacy or unsupported receipt cannot authorize exact-input CI gate |
-| `7` | `test check` | Invalid, altered, or untrusted signature or mismatched command `argv` |
+| `7` | `test check`, `pr-check`, `ci` | Invalid, altered, or untrusted signature (receipt or `--trusted-baseline-key`) or mismatched command `argv` |
 | `9` | `verify` | Missing `verify` declaration or absent/stale command trust |
 
 ---
 
 ## Honest Limits
 
-- **Signatures vs. test quality:** Ed25519 signatures on receipts and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
-- **Two-tier test parsing:** `--parser auto` verifies observed pass/fail/skip counts for `cargo test`, multi-suite `bun test`, and JUnit XML (`--parser junit`, e.g. `pytest --junitxml=/dev/stdout`, `jest`, `vitest`, or `go-junit-report`) with optional `min_passed` floors. Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"count_observed": false`.
-- **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
+- **Signatures vs. test quality:** Ed25519 signatures on receipts, `kineti-test-baseline-v1` files, and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
+- **Two-tier test parsing & baselines:** Count-aware verification (`--parser auto`, `junit`, or `maven`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, and JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`) with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
+- **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts, `pom.xml` plugins, `build.gradle*`). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
 - **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Generating configs or `.agents/skills/` does not verify host integration or guarantee that an agent will invoke MCP tools (`mcp_invocation_guaranteed: false`). Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
 - **No automatic secret redaction in `argv`:** Receipts persist exact command `argv`; pass secrets via CI secrets/environment variables, never on command lines.
 - **Reported spending:** `kineti spend` tracks operator-reported integer amounts, not provider billing invoices.

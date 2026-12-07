@@ -1,15 +1,31 @@
 //! Participating CI checks and declared command trust.
 use crate::{
+    baseline,
     compat::digest,
     receipt, spend,
     store::{self, Error, Result},
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// Optional baseline comparison parameters for `kineti ci`.
+#[derive(Debug, Default, Clone)]
+pub struct CiBaselineOpts {
+    /// Optional path to a `kineti-test-baseline-v1` JSON file from `main`.
+    pub baseline_path: Option<PathBuf>,
+    /// Optional inline per-label executed test counts (`--base-executed label=count`).
+    pub base_executed: BTreeMap<String, u64>,
+    /// Optional SPKI PEM public key required to verify `--baseline` Ed25519 signature.
+    pub trusted_baseline_key: Option<String>,
+    /// Explicitly permit executed test-count drops below baseline.
+    pub allow_test_reduction: bool,
+}
+
 /// Check state, reported spending and every required exact-command receipt.
 pub fn ci(
     root: &Path,
@@ -17,6 +33,20 @@ pub fn ci(
     commands: Option<Value>,
     max_age: u64,
 ) -> Result<Value> {
+    ci_with_baseline(root, required, commands, max_age, CiBaselineOpts::default())
+}
+
+/// Check state, reported spending, required exact-command receipts, and optional executed-count baseline.
+pub fn ci_with_baseline(
+    root: &Path,
+    required: Vec<String>,
+    commands: Option<Value>,
+    max_age: u64,
+    baseline_opts: CiBaselineOpts,
+) -> Result<Value> {
+    if baseline_opts.trusted_baseline_key.is_some() && baseline_opts.baseline_path.is_none() {
+        return store::fail(2, "--trusted-baseline-key requires --baseline");
+    }
     let state = store::state(root).map_err(|e| Error(1, e.1))?;
     spend::inspect(root, true).map_err(|e| Error(1, e.1))?;
     let config = if root.join(".kineti/gate.json").exists() {
@@ -65,14 +95,15 @@ pub fn ci(
         return store::fail(1, "security gate must pass before ship");
     }
     let mut checks = vec![];
-    for label in labels {
+    let mut observed_executed: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    for label in &labels {
         let configured = if commands.is_none() {
-            configured(root, &label, true)?
+            configured(root, label, true)?
         } else {
             None
         };
         let expected = if let Some(map) = &commands {
-            map.get(&label)
+            map.get(label)
         } else {
             configured.as_ref()
         };
@@ -85,13 +116,13 @@ pub fn ci(
             )
         })?;
         validate_argv(expected)?;
-        let check = receipt::check(root, &label, max_age, Some(expected)).map_err(|e| {
+        let check = receipt::check(root, label, max_age, Some(expected)).map_err(|e| {
             Error(
                 1,
                 format!("required check {label}: {} (evidence code {})", e.1, e.0),
             )
         })?;
-        if let Some(min) = label_min_passed(root, &label)? {
+        if let Some(min) = label_min_passed(root, label)? {
             let passed = check["receipt"]["verification"]["passed"].as_u64();
             if passed.is_none_or(|n| n < min) {
                 return store::fail(
@@ -103,8 +134,65 @@ pub fn ci(
                 );
             }
         }
-        checks.push(json!({"label":label,"status":check["status"]}));
+        let executed = receipt::receipt_executed_count(&check["receipt"]);
+        observed_executed.insert(label.clone(), executed);
+        checks.push(json!({"label":label,"status":check["status"],"executed":executed}));
     }
+
+    let require_baseline = config
+        .get("require_baseline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_drop = config
+        .get("max_test_count_drop")
+        .and_then(Value::as_u64)
+        .filter(|n| *n <= baseline::MAX_SAFE_INT)
+        .unwrap_or(0);
+    let explicit_baseline =
+        baseline_opts.baseline_path.is_some() || !baseline_opts.base_executed.is_empty();
+    let mut loaded_baseline = baseline::LoadedBaseline::default();
+    if explicit_baseline || require_baseline {
+        if let Some(ref bpath) = baseline_opts.baseline_path {
+            let full = if bpath.is_absolute() {
+                bpath.clone()
+            } else {
+                root.join(bpath)
+            };
+            if !full.exists() {
+                return store::fail(1, format!("baseline file not found: {}", bpath.display()));
+            }
+            loaded_baseline =
+                baseline::load_file(&full, baseline_opts.trusted_baseline_key.as_deref())?;
+        }
+        if !baseline_opts.base_executed.is_empty() {
+            for (k, v) in &baseline_opts.base_executed {
+                loaded_baseline.checks.insert(k.clone(), *v);
+            }
+            if loaded_baseline.source == "none" {
+                loaded_baseline.source = "inline".to_owned();
+            }
+        }
+        let eval = baseline::evaluate_counts(
+            &labels,
+            &observed_executed,
+            &loaded_baseline,
+            max_drop,
+            require_baseline,
+            baseline_opts.allow_test_reduction,
+            None,
+        );
+        if let Some(first) = eval.findings.first() {
+            return store::fail(1, first.detail.clone());
+        }
+        return Ok(json!({
+            "checks_passed": true,
+            "checks": checks,
+            "baseline_comparison": eval.summary,
+            "participating_ci_only": true,
+            "provider_billing": "unknown"
+        }));
+    }
+
     Ok(
         json!({"checks_passed":true,"checks":checks,"participating_ci_only":true,"provider_billing":"unknown"}),
     )

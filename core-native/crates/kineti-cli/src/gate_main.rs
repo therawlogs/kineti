@@ -1,6 +1,6 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
+    baseline, gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -100,17 +100,27 @@ impl Args {
         Ok(())
     }
 }
+fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, u64>> {
+    let mut map = BTreeMap::new();
+    for entry in raw_entries {
+        let (label, count) = baseline::parse_inline_arg(&entry)?;
+        if map.insert(label.clone(), count).is_some() {
+            return store::fail(2, format!("duplicate --base-executed label '{label}'"));
+        }
+    }
+    Ok(map)
+}
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","test run/check","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.1.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.1.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
-        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
-        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|exit-code] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test fingerprint",
-        "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
+        "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-policy-change] [--allow-test-reduction] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -166,6 +176,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--command",
                     "--parser",
                     "--required-test",
+                    "--junit-report",
                 ],
                 &[
                     "--apply",
@@ -211,6 +222,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 command_argv: a.separator.then(|| a.command.clone()),
                 parser: a.one("--parser")?,
                 required_tests: a.list("--required-test"),
+                junit_reports: a.list("--junit-report"),
                 apply: a.yes("--apply"),
                 uninstall: a.yes("--uninstall"),
             };
@@ -263,19 +275,37 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
         "ci" => {
             let a = Args::parse(
                 rest,
-                &["--require-evidence", "--evidence-commands", "--max-age-min"],
-                &[],
+                &[
+                    "--require-evidence",
+                    "--evidence-commands",
+                    "--max-age-min",
+                    "--baseline",
+                    "--base-executed",
+                    "--trusted-baseline-key",
+                ],
+                &["--allow-test-reduction"],
             )?;
             a.clean()?;
             let commands = a
                 .one("--evidence-commands")?
                 .map(|p| store::read(&root.join(p)))
                 .transpose()?;
-            Ok(CliOutput::Json(gate::ci(
+            let trusted_baseline_key = a
+                .one("--trusted-baseline-key")?
+                .map(|kpath| store::read_text_nofollow(&root.join(kpath)))
+                .transpose()?;
+            let base_executed = parse_base_executed_map(a.list("--base-executed"))?;
+            Ok(CliOutput::Json(gate::ci_with_baseline(
                 root,
                 a.list("--require-evidence"),
                 commands,
                 a.number("--max-age-min", 240)?,
+                gate::CiBaselineOpts {
+                    baseline_path: a.one("--baseline")?.map(PathBuf::from),
+                    base_executed,
+                    trusted_baseline_key,
+                    allow_test_reduction: a.yes("--allow-test-reduction"),
+                },
             )?))
         }
         "review" | "pr-check" => {
@@ -298,6 +328,9 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--execution-profile",
                     "--sandbox",
                     "--sandbox-image",
+                    "--baseline",
+                    "--base-executed",
+                    "--trusted-baseline-key",
                 ],
                 &[
                     "--run",
@@ -306,6 +339,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--allow-test-reduction",
                     "--require-ci",
                     "--allow-local-reuse",
+                    "--compare-base",
                 ],
             )?;
             if a.separator {
@@ -348,6 +382,11 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             for kpath in a.list("--trusted-producer-key") {
                 trusted_keys.push(store::read_text_nofollow(&root.join(kpath))?);
             }
+            let trusted_baseline_key = a
+                .one("--trusted-baseline-key")?
+                .map(|kpath| store::read_text_nofollow(&root.join(kpath)))
+                .transpose()?;
+            let base_executed = parse_base_executed_map(a.list("--base-executed"))?;
             let default_artifacts = cmd == "review" && !a.yes("--no-artifacts");
             let audit_out = a
                 .one("--audit-out")?
@@ -388,6 +427,10 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     auto_base_ref,
                     sandbox,
                     sandbox_image: a.one("--sandbox-image")?.map(str::to_owned),
+                    baseline_path: a.one("--baseline")?.map(PathBuf::from),
+                    base_executed,
+                    compare_base: a.yes("--compare-base"),
+                    trusted_baseline_key,
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
@@ -453,6 +496,19 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                 Ok(
                     json!({"fingerprint":store::inventory_digest(&store::inventory(root)?)?,"format":"native-v3-full-byte-inventory"}),
                 )
+            } else if sub == "baseline" {
+                let a = Args::parse(args, &["--out", "--label", "--ref", "--max-age-min"], &[])?;
+                a.clean()?;
+                let out = a
+                    .one("--out")?
+                    .ok_or_else(|| Error(2, "test baseline requires --out <path>".into()))?;
+                baseline::export_from_receipts(
+                    root,
+                    a.list("--label"),
+                    Path::new(out),
+                    a.one("--ref")?,
+                    a.number("--max-age-min", 240)?,
+                )
             } else if sub == "run" {
                 let a = Args::parse(
                     args,
@@ -460,6 +516,7 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                         "--label",
                         "--kind",
                         "--required-test",
+                        "--junit-report",
                         "--env-name",
                         "--artifact",
                         "--timeout",
@@ -477,6 +534,7 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                         label: a.text("--label", "")?,
                         argv: a.command.clone(),
                         tests: a.list("--required-test"),
+                        junit_reports: a.list("--junit-report"),
                         env: a.list("--env-name"),
                         artifacts: a.list("--artifact"),
                         timeout: a.number("--timeout", 60)?,
@@ -532,7 +590,7 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
                     cmd == "evidence",
                 )
             } else {
-                store::fail(2, "test supports run or check")
+                store::fail(2, "test supports run, check, baseline, or fingerprint")
             }
         }
         "spend" => {

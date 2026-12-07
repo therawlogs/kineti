@@ -364,14 +364,17 @@ const TIER2_SKIP_DIRS: &[&str] = &[
     ".venv",
     ".turbo",
     ".tsbuildinfo",
+    ".gradle",
 ];
 
-fn is_rust_build_target(root: &Path, depth: usize, name: &str, rel: &str) -> bool {
+fn is_known_build_target(root: &Path, depth: usize, name: &str, rel: &str) -> bool {
     if name != "target" {
         return false;
     }
     (depth == 0
-        && (root.join("Cargo.toml").is_file() || root.join("core-native/Cargo.toml").is_file()))
+        && (root.join("Cargo.toml").is_file()
+            || root.join("core-native/Cargo.toml").is_file()
+            || root.join("pom.xml").is_file()))
         || (depth == 1
             && rel == "core-native/target"
             && root.join("core-native/Cargo.toml").is_file())
@@ -471,7 +474,7 @@ fn collect_gitignores(
         }
         let p = e.path();
         if let Some(rel) = p.strip_prefix(root).ok().and_then(Path::to_str) {
-            if is_rust_build_target(root, depth, &name_str, rel) {
+            if is_known_build_target(root, depth, &name_str, rel) {
                 continue;
             }
         }
@@ -654,7 +657,7 @@ fn inventory_walk(
             .map_err(|err| Error(3, err.to_string()))?
             .to_str()
             .ok_or_else(|| Error(2, "non-UTF8 input path".into()))?;
-        if is_rust_build_target(root, depth, &name_str, rel)
+        if is_known_build_target(root, depth, &name_str, rel)
             || excluded_by_config(&name_str, rel, excludes)
         {
             continue;
@@ -699,6 +702,92 @@ pub fn inventory(root: &Path) -> Result<Value> {
 /// Content digest of an inventory.
 pub fn inventory_digest(v: &Value) -> Result<String> {
     Ok(digest(canonical(v).map_err(|e| Error(3, e))?))
+}
+
+#[derive(Clone, Copy)]
+enum GlobTok {
+    DoubleStarSlash,
+    DoubleStar,
+    Star,
+    Question,
+    Literal(char),
+}
+
+/// Match relative POSIX-style paths against `*`, `?`, `**/`, and `**` glob patterns.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let pchars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(pchars.len());
+    let mut i = 0;
+    while i < pchars.len() {
+        if pchars[i] == '*' && i + 1 < pchars.len() && pchars[i + 1] == '*' {
+            i += 2;
+            while i < pchars.len() && pchars[i] == '*' {
+                i += 1;
+            }
+            if i < pchars.len() && pchars[i] == '/' {
+                i += 1;
+                tokens.push(GlobTok::DoubleStarSlash);
+            } else {
+                tokens.push(GlobTok::DoubleStar);
+            }
+        } else if pchars[i] == '*' {
+            i += 1;
+            tokens.push(GlobTok::Star);
+        } else if pchars[i] == '?' {
+            i += 1;
+            tokens.push(GlobTok::Question);
+        } else {
+            tokens.push(GlobTok::Literal(pchars[i]));
+            i += 1;
+        }
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut prev = vec![false; n + 1];
+    let mut cur = vec![false; n + 1];
+    prev[0] = true;
+
+    for tok in tokens {
+        cur.fill(false);
+        match tok {
+            GlobTok::Literal(c) => {
+                for (j, &ch) in chars.iter().enumerate() {
+                    cur[j + 1] = prev[j] && ch == c;
+                }
+            }
+            GlobTok::Question => {
+                for (j, &ch) in chars.iter().enumerate() {
+                    cur[j + 1] = prev[j] && ch != '/';
+                }
+            }
+            GlobTok::Star => {
+                cur[0] = prev[0];
+                for (j, &ch) in chars.iter().enumerate() {
+                    cur[j + 1] = prev[j + 1] || (ch != '/' && cur[j]);
+                }
+            }
+            GlobTok::DoubleStar => {
+                let mut seen = prev[0];
+                cur[0] = seen;
+                for (c, &p) in cur[1..].iter_mut().zip(&prev[1..]) {
+                    seen |= p;
+                    *c = seen;
+                }
+            }
+            GlobTok::DoubleStarSlash => {
+                let mut seen_prev = prev[0];
+                cur[0] = prev[0];
+                for (j, &ch) in chars.iter().enumerate() {
+                    cur[j + 1] = prev[j + 1] || (ch == '/' && seen_prev);
+                    seen_prev |= prev[j + 1];
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    prev[n]
 }
 
 #[cfg(test)]

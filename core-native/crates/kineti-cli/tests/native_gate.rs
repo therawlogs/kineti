@@ -3523,3 +3523,659 @@ exit 0
         .unwrap()
         .contains("missing state alongside historical records"));
 }
+
+fn run_git_checked(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Kineti Test")
+        .env("GIT_AUTHOR_EMAIL", "test@kineti.local")
+        .env("GIT_COMMITTER_NAME", "Kineti Test")
+        .env("GIT_COMMITTER_EMAIL", "test@kineti.local")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn java_disabled_and_ignore_pr_is_blocked_with_file_and_line() {
+    let p = Project::new();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    fs::create_dir_all(p.0.join("src/test/java/com/acme")).unwrap();
+    fs::create_dir_all(p.0.join("src/test/kotlin/com/acme")).unwrap();
+    fs::write(
+        p.0.join("src/test/java/com/acme/AuthTest.java"),
+        "package com.acme;\nimport org.junit.jupiter.api.Test;\nclass AuthTest {\n  @Test\n  void verifiesToken() {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("src/test/kotlin/com/acme/BillingTest.kt"),
+        "package com.acme\nimport kotlin.test.Test\nclass BillingTest {\n  @Test\n  fun chargesOnce() {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("pom.xml"),
+        "<project><artifactId>demo</artifactId></project>\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {"unit": ["/bin/sh", "-c", "printf '[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0\\n'"]},
+            "parsers": {"unit": "maven"},
+            "required_tests": ["src/test/java/com/acme/AuthTest.java"],
+            "max_deleted_tests": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "-A"]);
+    run_git_checked(&p.0, &["commit", "-m", "initial java baseline"]);
+
+    // PR 1: Adds @Disabled in Java and @Ignore in Kotlin -> blocked (exit 1)
+    run_git_checked(&p.0, &["checkout", "-b", "pr-disabled", "main"]);
+    fs::write(
+        p.0.join("src/test/java/com/acme/AuthTest.java"),
+        "package com.acme;\nimport org.junit.jupiter.api.Disabled;\nimport org.junit.jupiter.api.Test;\nclass AuthTest {\n  @Disabled(\"flaky in agent run\")\n  @Test\n  void verifiesToken() {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("src/test/kotlin/com/acme/BillingTest.kt"),
+        "package com.acme\nimport kotlin.test.Ignore\nimport kotlin.test.Test\nclass BillingTest {\n  @Ignore\n  @Test\n  fun chargesOnce() {}\n}\n",
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "-A"]);
+    run_git_checked(&p.0, &["commit", "-m", "agent adds Disabled and Ignore"]);
+
+    let audit_path = p.0.join(".kineti/java-audit.json");
+    let summary_path = p.0.join(".kineti/java-summary.md");
+    let out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--audit-out",
+        audit_path.to_str().unwrap(),
+        "--summary-out",
+        summary_path.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", value(&out));
+    let audit: Value = serde_json::from_str(&fs::read_to_string(&audit_path).unwrap()).unwrap();
+    let findings = audit["test_tamper_findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["rule"] == "added_java_disabled_or_ignore"
+                && f["file"] == "src/test/java/com/acme/AuthTest.java"
+                && f["line"] == 5
+        }),
+        "expected AuthTest.java:5 finding, got: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["rule"] == "added_java_disabled_or_ignore"
+                && f["file"] == "src/test/kotlin/com/acme/BillingTest.kt"
+                && f["line"] == 5
+        }),
+        "expected BillingTest.kt:5 finding, got: {findings:?}"
+    );
+    let summary = fs::read_to_string(&summary_path).unwrap();
+    assert!(summary.contains("@Disabled") || summary.contains("added_java_disabled_or_ignore"));
+
+    // PR 2: Weakens pom.xml with <skipTests>true</skipTests> -> blocked (exit 1)
+    run_git_checked(&p.0, &["checkout", "-b", "pr-pom-skip", "main"]);
+    fs::write(
+        p.0.join("pom.xml"),
+        "<project><artifactId>demo</artifactId><properties><skipTests>true</skipTests></properties></project>\n",
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "pom.xml"]);
+    run_git_checked(&p.0, &["commit", "-m", "skip tests in pom.xml"]);
+    let pom_audit_path = p.0.join(".kineti/pom-audit.json");
+    let pom_out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--audit-out",
+        pom_audit_path.to_str().unwrap(),
+    ]);
+    assert_eq!(pom_out.status.code(), Some(1), "{}", value(&pom_out));
+    let pom_audit: Value =
+        serde_json::from_str(&fs::read_to_string(&pom_audit_path).unwrap()).unwrap();
+    assert!(pom_audit["test_tamper_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule"] == "added_weakening_test_flag" && f["file"] == "pom.xml"));
+}
+
+#[test]
+fn junit_disk_reports_stale_exclusion_and_baseline_export_end_to_end() {
+    let p = Project::new();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    fs::create_dir_all(p.0.join("src/test/java")).unwrap();
+    fs::create_dir_all(p.0.join("target/surefire-reports")).unwrap();
+    fs::write(
+        p.0.join("src/test/java/AuthTest.java"),
+        "class AuthTest {}\n",
+    )
+    .unwrap();
+    // Stale leftover XML from a previously deleted test class (5 tests).
+    fs::write(
+        p.0.join("target/surefire-reports/TEST-DeletedOldTest.xml"),
+        r#"<?xml version="1.0"?><testsuite name="DeletedOldTest" tests="5" failures="0" errors="0" skipped="0"/>"#,
+    )
+    .unwrap();
+    fs::write(p.0.join(".gitignore"), ".kineti/*\ntarget/\n").unwrap();
+    run_git_checked(&p.0, &["add", "-A"]);
+    run_git_checked(&p.0, &["commit", "-m", "initial"]);
+
+    // Run writes only fresh TEST-AuthTest.xml (10 executed tests); stale file must be excluded.
+    let run_out = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "junit",
+        "--junit-report",
+        "target/surefire-reports/TEST-*.xml",
+        "--required-test",
+        "src/test/java/AuthTest.java",
+        "--",
+        "/bin/sh",
+        "-c",
+        "mkdir -p target/surefire-reports && printf '<?xml version=\"1.0\"?><testsuite name=\"AuthTest\" tests=\"10\" failures=\"0\" errors=\"0\" skipped=\"0\"/>' > target/surefire-reports/TEST-AuthTest.xml",
+    ]);
+    assert!(run_out.status.success(), "{}", value(&run_out));
+    let receipt = &value(&run_out)["result"];
+    assert_eq!(receipt["verification"]["executed"], 10);
+    assert_eq!(receipt["verification"]["passed"], 10);
+    assert_eq!(receipt["verification"]["stale_reports_skipped"], 1);
+    assert_eq!(
+        receipt["manifest"]["junit_reports"],
+        json!(["target/surefire-reports/TEST-*.xml"])
+    );
+
+    // Export signed kineti-test-baseline-v1 from the fresh receipt.
+    let baseline_path = p.0.join(".kineti/main-baseline.json");
+    let base_out = p.run(&[
+        "test",
+        "baseline",
+        "--out",
+        baseline_path.to_str().unwrap(),
+        "--label",
+        "unit",
+        "--ref",
+        "main",
+    ]);
+    assert!(base_out.status.success(), "{}", value(&base_out));
+    let exported: Value =
+        serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(exported["schema"], "kineti-test-baseline-v1");
+    assert_eq!(exported["ref"], "main");
+    assert_eq!(exported["checks"]["unit"]["executed"], 10);
+    assert_eq!(
+        exported["checks"]["unit"]["junit_reports"],
+        json!(["target/surefire-reports/TEST-*.xml"])
+    );
+
+    // Exporting baseline from an exit-code receipt must fail closed (exit 1).
+    let ec_run = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "smoke",
+        "--parser",
+        "exit-code",
+        "--required-test",
+        "src/test/java/AuthTest.java",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo ok",
+    ]);
+    assert!(ec_run.status.success(), "{}", value(&ec_run));
+    let bad_export = p.run(&[
+        "test",
+        "baseline",
+        "--out",
+        p.0.join(".kineti/bad-baseline.json").to_str().unwrap(),
+        "--label",
+        "smoke",
+    ]);
+    assert_eq!(bad_export.status.code(), Some(1), "{}", value(&bad_export));
+}
+
+#[test]
+fn baseline_count_drop_blocks_ci_and_pr_check_with_trusted_key_and_override() {
+    let p = Project::new();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
+    fs::create_dir_all(p.0.join("src/test/java")).unwrap();
+    fs::write(p.0.join("src/test/java/AppTest.java"), "class AppTest {}\n").unwrap();
+    fs::write(
+        p.0.join("run-tests.sh"),
+        "#!/bin/sh\nprintf '[INFO] Tests run: 10, Failures: 0, Errors: 0, Skipped: 0\\n'\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {"unit": ["/bin/sh", "run-tests.sh"]},
+            "parsers": {"unit": "maven"},
+            "required_tests": ["src/test/java/AppTest.java"],
+            "require_baseline": true,
+            "max_test_count_drop": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "-A"]);
+    run_git_checked(&p.0, &["commit", "-m", "main with 10 executed tests"]);
+
+    // Record main's baseline (10 executed tests).
+    let main_run = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src/test/java/AppTest.java",
+        "--",
+        "/bin/sh",
+        "run-tests.sh",
+    ]);
+    assert!(main_run.status.success(), "{}", value(&main_run));
+    let baseline_file = p.0.join(".kineti/main-baseline.json");
+    let export = p.run(&[
+        "test",
+        "baseline",
+        "--out",
+        baseline_file.to_str().unwrap(),
+        "--label",
+        "unit",
+        "--ref",
+        "main",
+    ]);
+    assert!(export.status.success(), "{}", value(&export));
+    let issuer_key = p.0.join(".kineti/evidence-issuer.pem");
+
+    // PR silently drops executed tests from 10 to 9 (no @Disabled or @Test deletion in diff).
+    run_git_checked(&p.0, &["checkout", "-b", "pr-drop", "main"]);
+    fs::write(
+        p.0.join("run-tests.sh"),
+        "#!/bin/sh\nprintf '[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0\\n'\n",
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "run-tests.sh"]);
+    run_git_checked(&p.0, &["commit", "-m", "quietly runs 9 instead of 10"]);
+
+    let pr_run = p.run(&[
+        "test",
+        "run",
+        "--label",
+        "unit",
+        "--parser",
+        "maven",
+        "--required-test",
+        "src/test/java/AppTest.java",
+        "--",
+        "/bin/sh",
+        "run-tests.sh",
+    ]);
+    assert!(pr_run.status.success(), "{}", value(&pr_run));
+
+    // 1. Passing --baseline without --require-evidence / --run fails with exit 2.
+    let no_ev = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--baseline",
+        baseline_file.to_str().unwrap(),
+    ]);
+    assert_eq!(no_ev.status.code(), Some(2), "{}", value(&no_ev));
+
+    // 2. Missing baseline when require_baseline: true fails closed (exit 1).
+    let missing_audit_path = p.0.join(".kineti/missing-base-audit.json");
+    let missing_base = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--audit-out",
+        missing_audit_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        missing_base.status.code(),
+        Some(1),
+        "{}",
+        value(&missing_base)
+    );
+    let missing_audit: Value =
+        serde_json::from_str(&fs::read_to_string(&missing_audit_path).unwrap()).unwrap();
+    assert_eq!(
+        missing_audit["baseline_comparison"]["checks"][0]["status"],
+        "missing_baseline"
+    );
+    assert!(missing_audit["test_tamper_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule"] == "missing_test_baseline"));
+
+    // 3. kineti ci with --baseline and --base-executed both block the drop (exit 1), and --allow-test-reduction passes (exit 0).
+    let ci_drop = p.run(&[
+        "ci",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        baseline_file.to_str().unwrap(),
+        "--trusted-baseline-key",
+        issuer_key.to_str().unwrap(),
+    ]);
+    assert_eq!(ci_drop.status.code(), Some(1), "{}", value(&ci_drop));
+    let ci_inline = p.run(&[
+        "ci",
+        "--require-evidence",
+        "unit",
+        "--base-executed",
+        "unit=10",
+    ]);
+    assert_eq!(ci_inline.status.code(), Some(1), "{}", value(&ci_inline));
+    let ci_allow = p.run(&[
+        "ci",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        baseline_file.to_str().unwrap(),
+        "--allow-test-reduction",
+    ]);
+    assert!(ci_allow.status.success(), "{}", value(&ci_allow));
+
+    // 4. kineti pr-check with --baseline + --trusted-baseline-key blocks drop and writes audit, summary, packet.
+    let audit_out = p.0.join(".kineti/drop-audit.json");
+    let summary_out = p.0.join(".kineti/drop-summary.md");
+    let packet_out = p.0.join(".kineti/drop-packet.json");
+    let pr_drop = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        baseline_file.to_str().unwrap(),
+        "--trusted-baseline-key",
+        issuer_key.to_str().unwrap(),
+        "--audit-out",
+        audit_out.to_str().unwrap(),
+        "--summary-out",
+        summary_out.to_str().unwrap(),
+        "--packet-out",
+        packet_out.to_str().unwrap(),
+    ]);
+    assert_eq!(pr_drop.status.code(), Some(1), "{}", value(&pr_drop));
+    let audit: Value = serde_json::from_str(&fs::read_to_string(&audit_out).unwrap()).unwrap();
+    assert_eq!(audit["evidence_checks"][0]["executed"], 9);
+    assert_eq!(
+        audit["baseline_comparison"]["baseline_signature_verified"],
+        true
+    );
+    assert_eq!(
+        audit["baseline_comparison"]["checks"][0]["status"],
+        "blocked"
+    );
+    assert!(audit["test_tamper_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule"] == "executed_test_count_drop"));
+    let summary = fs::read_to_string(&summary_out).unwrap();
+    assert!(summary.contains("Executed vs Baseline"), "{summary}");
+    let packet: Value = serde_json::from_str(&fs::read_to_string(&packet_out).unwrap()).unwrap();
+    assert_eq!(
+        packet["baseline_comparison"]["checks"][0]["status"],
+        "blocked"
+    );
+
+    // 5. --allow-test-reduction passes pr-check while preserving exact delta in audit.
+    let pr_allow = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        baseline_file.to_str().unwrap(),
+        "--allow-test-reduction",
+        "--audit-out",
+        audit_out.to_str().unwrap(),
+    ]);
+    assert!(pr_allow.status.success(), "{}", value(&pr_allow));
+    let allow_audit: Value =
+        serde_json::from_str(&fs::read_to_string(&audit_out).unwrap()).unwrap();
+    assert_eq!(
+        allow_audit["baseline_comparison"]["test_reduction_allowed"],
+        true
+    );
+    assert_eq!(allow_audit["baseline_comparison"]["checks"][0]["delta"], -1);
+    assert_eq!(
+        allow_audit["baseline_comparison"]["checks"][0]["status"],
+        "allowed_drop"
+    );
+
+    // 6. Forged baseline signature rejected with exit 7 when --trusted-baseline-key is supplied.
+    let forged_path = p.0.join(".kineti/forged-baseline.json");
+    let mut forged: Value =
+        serde_json::from_str(&fs::read_to_string(&baseline_file).unwrap()).unwrap();
+    forged["checks"]["unit"]["executed"] = json!(1);
+    fs::write(&forged_path, forged.to_string()).unwrap();
+    let forged_out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--require-evidence",
+        "unit",
+        "--baseline",
+        forged_path.to_str().unwrap(),
+        "--trusted-baseline-key",
+        issuer_key.to_str().unwrap(),
+    ]);
+    assert_eq!(forged_out.status.code(), Some(7), "{}", value(&forged_out));
+}
+
+#[test]
+fn review_compare_base_measures_caches_and_blocks_count_drop() {
+    let p = Project::new();
+    run_git_checked(&p.0, &["init", "-b", "main"]);
+    fs::write(
+        p.0.join(".gitignore"),
+        ".kineti/*\n!.kineti/gate.json\ntarget/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join("src/test/java")).unwrap();
+    fs::write(p.0.join("src/test/java/AppTest.java"), "class AppTest {}\n").unwrap();
+    fs::write(
+        p.0.join("emit-junit.sh"),
+        "#!/bin/sh\nmkdir -p target/surefire-reports\nprintf '<?xml version=\"1.0\"?><testsuite name=\"AppTest\" tests=\"6\" failures=\"0\" errors=\"0\" skipped=\"0\"/>' > target/surefire-reports/TEST-AppTest.xml\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {"unit": ["/bin/sh", "emit-junit.sh"]},
+            "parsers": {"unit": "junit"},
+            "junit_reports": {"unit": ["target/surefire-reports/TEST-*.xml"]},
+            "required_tests": ["src/test/java/AppTest.java"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "-A"]);
+    run_git_checked(&p.0, &["commit", "-m", "main with 6 JUnit tests"]);
+
+    // PR branch narrows test count from 6 to 5.
+    run_git_checked(&p.0, &["checkout", "-b", "pr-narrow", "main"]);
+    fs::write(
+        p.0.join("emit-junit.sh"),
+        "#!/bin/sh\nmkdir -p target/surefire-reports\nprintf '<?xml version=\"1.0\"?><testsuite name=\"AppTest\" tests=\"5\" failures=\"0\" errors=\"0\" skipped=\"0\"/>' > target/surefire-reports/TEST-AppTest.xml\n",
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "emit-junit.sh"]);
+    run_git_checked(&p.0, &["commit", "-m", "narrow suite to 5 tests"]);
+
+    let drop_out = p.run(&[
+        "review",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--compare-base",
+        "--json",
+    ]);
+    assert_eq!(drop_out.status.code(), Some(1), "{}", value(&drop_out));
+    let drop_audit: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/pr-audit.json")).unwrap())
+            .unwrap();
+    assert_eq!(drop_audit["baseline_comparison"]["source"], "compare_base");
+    assert_eq!(
+        drop_audit["baseline_comparison"]["baseline_signature_verified"],
+        true
+    );
+    assert_eq!(
+        drop_audit["baseline_comparison"]["checks"][0]["status"],
+        "blocked"
+    );
+    assert_eq!(
+        drop_audit["baseline_comparison"]["checks"][0]["base_executed"],
+        6
+    );
+    assert_eq!(
+        drop_audit["baseline_comparison"]["checks"][0]["head_executed"],
+        5
+    );
+    // Cached baseline must exist and staging dirs must be cleaned up.
+    let cache_count = fs::read_dir(p.0.join(".kineti/baselines"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .count();
+    assert_eq!(cache_count, 1);
+    let staging_leftovers = fs::read_dir(p.0.join(".kineti"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sandbox-staging-")
+        })
+        .count();
+    assert_eq!(staging_leftovers, 0);
+
+    // Increasing executed tests to 7 passes (and reuses the cached baseline).
+    fs::write(
+        p.0.join("emit-junit.sh"),
+        "#!/bin/sh\nmkdir -p target/surefire-reports\nprintf '<?xml version=\"1.0\"?><testsuite name=\"AppTest\" tests=\"7\" failures=\"0\" errors=\"0\" skipped=\"0\"/>' > target/surefire-reports/TEST-AppTest.xml\n",
+    )
+    .unwrap();
+    run_git_checked(&p.0, &["add", "emit-junit.sh"]);
+    run_git_checked(&p.0, &["commit", "-m", "expand suite to 7 tests"]);
+
+    let pass_out = p.run(&[
+        "review",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--compare-base",
+        "--json",
+    ]);
+    assert!(pass_out.status.success(), "{}", value(&pass_out));
+    let pass_res = &value(&pass_out)["result"];
+    assert_eq!(
+        pass_res["baseline_comparison"]["checks"][0]["status"],
+        "passed"
+    );
+    assert_eq!(pass_res["baseline_comparison"]["checks"][0]["delta"], 1);
+}
+
+#[test]
+fn setup_maven_and_junit_report_cli_and_help_checks() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    let p = Project(dir.canonicalize().unwrap());
+    fs::create_dir_all(p.0.join("src/test/java")).unwrap();
+    fs::write(
+        p.0.join("pom.xml"),
+        "<project><artifactId>demo</artifactId></project>\n",
+    )
+    .unwrap();
+    fs::write(p.0.join("src/test/java/AppTest.java"), "class AppTest {}\n").unwrap();
+
+    let setup_out = p.run(&[
+        "setup",
+        "--goal",
+        "Verify Java PRs",
+        "--label",
+        "unit",
+        "--parser",
+        "junit",
+        "--required-test",
+        "src/test/java",
+        "--junit-report",
+        "**/target/surefire-reports/TEST-*.xml",
+        "--apply",
+        "--",
+        "./mvnw",
+        "test",
+    ]);
+    assert!(setup_out.status.success(), "{}", value(&setup_out));
+    let gate: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/gate.json")).unwrap()).unwrap();
+    assert_eq!(gate["parsers"]["unit"], "junit");
+    assert_eq!(
+        gate["junit_reports"]["unit"],
+        json!(["**/target/surefire-reports/TEST-*.xml"])
+    );
+
+    let baseline_help = p.run(&["test", "baseline", "--help"]);
+    assert!(baseline_help.status.success());
+    let b_text = String::from_utf8_lossy(&baseline_help.stdout);
+    assert!(b_text.contains("--out"), "{b_text}");
+
+    let pr_help = p.run(&["pr-check", "--help"]);
+    assert!(pr_help.status.success());
+    let p_text = String::from_utf8_lossy(&pr_help.stdout);
+    assert!(p_text.contains("--baseline"), "{p_text}");
+    assert!(p_text.contains("--base-executed"), "{p_text}");
+    assert!(p_text.contains("--compare-base"), "{p_text}");
+}

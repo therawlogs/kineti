@@ -7,9 +7,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -27,13 +28,15 @@ pub struct Run {
     pub env: Vec<String>,
     /// Additional declared files.
     pub artifacts: Vec<String>,
+    /// Optional JUnit XML report files, directories, or globs to parse on disk after execution.
+    pub junit_reports: Vec<String>,
     /// Timeout in seconds.
     pub timeout: u64,
     /// test/check/package.
     pub kind: String,
-    /// Test output parser mode: auto, cargo, bun, or exit-code.
+    /// Test output parser mode: auto, cargo, bun, junit, maven, or exit-code.
     pub parser: String,
-    /// Allow ignored/skipped tests for cargo test.
+    /// Allow ignored/skipped tests.
     pub allow_ignored: bool,
     /// Optional minimum passed test count floor.
     pub min_passed: Option<u64>,
@@ -320,16 +323,359 @@ fn summary_junit(output: &str) -> Option<(u64, u64, u64)> {
     }
     matched.then_some(sum)
 }
+fn summary_maven(output: &str) -> Option<(u64, u64, u64)> {
+    // Match Maven Surefire/Failsafe module summary lines (without per-class `, Time elapsed:` suffix)
+    // so multi-module reactors sum accurately without double-counting per-class lines.
+    let re = regex::Regex::new(
+        r"(?m)^(?:\[(?:INFO|ERROR|WARNING)\]\s+)?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)\s*$",
+    )
+    .unwrap();
+    let mut matched = false;
+    let mut sum = (0u64, 0u64, 0u64);
+    for c in re.captures_iter(output) {
+        let total = c[1].parse::<u64>().ok()?;
+        let failures = c[2].parse::<u64>().ok()?;
+        let errors = c[3].parse::<u64>().ok()?;
+        let skipped = c[4].parse::<u64>().ok()?;
+        let failed = failures.checked_add(errors)?;
+        let non_passed = failed.checked_add(skipped)?;
+        let passed = total.checked_sub(non_passed)?;
+        sum.0 = sum.0.checked_add(passed)?;
+        sum.1 = sum.1.checked_add(failed)?;
+        sum.2 = sum.2.checked_add(skipped)?;
+        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
+            return None;
+        }
+        matched = true;
+    }
+    matched.then_some(sum)
+}
 fn summary(output: &str, parser: &str) -> Option<(u64, u64, u64)> {
     match parser {
         "cargo" => summary_cargo(output),
         "bun" => summary_bun(output),
         "junit" => summary_junit(output),
+        "maven" => summary_maven(output),
         "auto" => summary_cargo(output)
             .or_else(|| summary_bun(output))
-            .or_else(|| summary_junit(output)),
+            .or_else(|| summary_junit(output))
+            .or_else(|| summary_maven(output)),
         _ => None,
     }
+}
+/// Validate a relative JUnit XML report file, directory, or glob specification.
+pub(crate) fn validate_junit_report_spec(spec: &str) -> Result<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return store::fail(2, "junit report path must be nonempty without NUL bytes");
+    }
+    let cleaned = trimmed.trim_start_matches("./").trim_end_matches('/');
+    if cleaned.is_empty() {
+        return store::fail(
+            2,
+            "junit report path must name a relative file, dir, or glob",
+        );
+    }
+    let p = Path::new(cleaned);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return store::fail(2, "junit report path must be relative inside project root");
+    }
+    Ok(cleaned.to_owned())
+}
+/// Read optional `junit_reports` entries for `label` from an already-loaded gate policy object.
+/// Supports null, a single string, a string array, or a per-label map of string / string array.
+pub(crate) fn parse_policy_junit_reports(policy: &Value, label: &str) -> Result<Vec<String>> {
+    let Some(raw) = policy.get("junit_reports") else {
+        return Ok(vec![]);
+    };
+    if raw.is_null() {
+        return Ok(vec![]);
+    }
+    let selected = if let Some(map) = raw.as_object() {
+        match map.get(label) {
+            Some(v) if !v.is_null() => v,
+            _ => return Ok(vec![]),
+        }
+    } else {
+        raw
+    };
+    let mut out = Vec::new();
+    if let Some(single) = selected.as_str() {
+        out.push(validate_junit_report_spec(single)?);
+    } else if let Some(arr) = selected.as_array() {
+        for item in arr {
+            let s = item.as_str().ok_or_else(|| {
+                Error(2, "gate.json junit_reports entries must be strings".into())
+            })?;
+            out.push(validate_junit_report_spec(s)?);
+        }
+    } else {
+        return store::fail(
+            2,
+            "gate.json junit_reports must be a string, string array, or per-label map",
+        );
+    }
+    Ok(out)
+}
+fn configured_junit_reports(root: &Path, label: &str) -> Result<Vec<String>> {
+    let gate = root.join(".kineti/gate.json");
+    if fs::symlink_metadata(&gate).is_err() {
+        return Ok(vec![]);
+    }
+    let config = store::read(&gate)?;
+    parse_policy_junit_reports(&config, label)
+}
+/// Pre-run file identity stamp used to exclude stale JUnit XML reports left on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JunitFileStamp {
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+    sha256: String,
+}
+/// Aggregated result from evaluating fresh JUnit XML report files after test execution.
+pub(crate) struct JunitReportEval {
+    pub(crate) counts: Option<(u64, u64, u64)>,
+    pub(crate) parsed_reports: Vec<Value>,
+    pub(crate) stale_reports_skipped: u64,
+}
+const MAX_JUNIT_WALK_DEPTH: usize = 64;
+const MAX_JUNIT_XML_BYTES: u64 = 16 * 1024 * 1024;
+fn stamp_junit_file(path: &Path) -> Result<JunitFileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return store::fail(3, "symbolic-link JUnit report path refused");
+    }
+    if !meta.file_type().is_file() {
+        return store::fail(3, "non-regular JUnit report file refused");
+    }
+    if meta.len() > MAX_JUNIT_XML_BYTES {
+        return store::fail(3, "JUnit XML report exceeds 16 MiB safety limit");
+    }
+    let sha256 = store::hash_file_nofollow(path)?;
+    Ok(JunitFileStamp {
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nanos: meta.mtime_nsec(),
+        ctime_secs: meta.ctime(),
+        ctime_nanos: meta.ctime_nsec(),
+        sha256,
+    })
+}
+fn check_no_symlink_components(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return store::fail(3, "symbolic-link JUnit report path refused");
+                }
+            }
+        } else {
+            return store::fail(2, "invalid JUnit report path component");
+        }
+    }
+    Ok(cur)
+}
+fn walk_junit_glob(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    pattern: &str,
+    allow_kineti: bool,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    if depth >= MAX_JUNIT_WALK_DEPTH {
+        return Ok(());
+    }
+    let mut entries = match fs::read_dir(dir) {
+        Ok(iter) => iter.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for e in entries {
+        let name = e.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | ".agents" | "node_modules" | ".venv"
+        ) || (name_str == ".kineti" && !allow_kineti)
+        {
+            continue;
+        }
+        let p = e.path();
+        let Ok(rel_path) = p.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel) = rel_path.to_str() else {
+            continue;
+        };
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            if store::glob_match(pattern, rel) {
+                return store::fail(3, "symbolic-link JUnit report path refused");
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            walk_junit_glob(root, &p, depth + 1, pattern, allow_kineti, out)?;
+        } else if ft.is_file() && store::glob_match(pattern, rel) {
+            out.insert(rel.to_owned(), p);
+        }
+    }
+    Ok(())
+}
+fn discover_junit_report_files(root: &Path, specs: &[String]) -> Result<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for raw in specs {
+        let spec = validate_junit_report_spec(raw)?;
+        if spec.contains('*') || spec.contains('?') {
+            let allow_kineti = spec == ".kineti" || spec.starts_with(".kineti/");
+            walk_junit_glob(root, root, 0, &spec, allow_kineti, &mut found)?;
+        } else {
+            let full = check_no_symlink_components(root, &spec)?;
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() {
+                return store::fail(3, "symbolic-link JUnit report path refused");
+            }
+            if meta.file_type().is_dir() {
+                let mut entries = fs::read_dir(&full)?.collect::<std::io::Result<Vec<_>>>()?;
+                entries.sort_by_key(fs::DirEntry::file_name);
+                for e in entries {
+                    let p = e.path();
+                    let name = e.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !name_str.to_ascii_lowercase().ends_with(".xml") {
+                        continue;
+                    }
+                    let ft = e.file_type()?;
+                    if ft.is_symlink() {
+                        return store::fail(3, "symbolic-link JUnit report path refused");
+                    }
+                    if ft.is_file() {
+                        if let Some(rel) = p.strip_prefix(root).ok().and_then(Path::to_str) {
+                            found.insert(rel.to_owned(), p);
+                        }
+                    }
+                }
+            } else if meta.file_type().is_file() {
+                found.insert(spec, full);
+            } else {
+                return store::fail(3, "non-regular JUnit report path refused");
+            }
+        }
+    }
+    Ok(found)
+}
+/// Snapshot pre-run JUnit XML report files so untouched leftovers from earlier runs are excluded.
+pub(crate) fn snapshot_junit_reports(
+    root: &Path,
+    specs: &[String],
+) -> Result<BTreeMap<String, JunitFileStamp>> {
+    let files = discover_junit_report_files(root, specs)?;
+    let mut stamps = BTreeMap::new();
+    for (rel, path) in files {
+        stamps.insert(rel, stamp_junit_file(&path)?);
+    }
+    Ok(stamps)
+}
+/// Parse only JUnit XML reports newly created or updated during the run.
+pub(crate) fn evaluate_junit_reports_after_run(
+    root: &Path,
+    specs: &[String],
+    before: &BTreeMap<String, JunitFileStamp>,
+) -> Result<JunitReportEval> {
+    let files = discover_junit_report_files(root, specs)?;
+    let mut sum = (0u64, 0u64, 0u64);
+    let mut parsed_reports = Vec::new();
+    let mut stale_reports_skipped = 0u64;
+    let mut invalid_report = false;
+    for (rel, path) in files {
+        let stamp = stamp_junit_file(&path)?;
+        if before.get(&rel) == Some(&stamp) {
+            stale_reports_skipped += 1;
+            continue;
+        }
+        let text = store::read_text_nofollow(&path)?;
+        let Some((p, f, s)) = summary_junit(&text) else {
+            invalid_report = true;
+            continue;
+        };
+        let Some(next_p) = sum.0.checked_add(p) else {
+            invalid_report = true;
+            continue;
+        };
+        let Some(next_f) = sum.1.checked_add(f) else {
+            invalid_report = true;
+            continue;
+        };
+        let Some(next_s) = sum.2.checked_add(s) else {
+            invalid_report = true;
+            continue;
+        };
+        if next_p > MAX_SAFE_INT || next_f > MAX_SAFE_INT || next_s > MAX_SAFE_INT {
+            invalid_report = true;
+            continue;
+        }
+        sum = (next_p, next_f, next_s);
+        let executed = p.saturating_add(f);
+        parsed_reports.push(json!({
+            "path": rel,
+            "sha256": stamp.sha256,
+            "executed": executed,
+            "passed": p,
+            "failed": f,
+            "skipped": s,
+        }));
+    }
+    let counts = if invalid_report || parsed_reports.is_empty() {
+        None
+    } else {
+        Some(sum)
+    };
+    Ok(JunitReportEval {
+        counts,
+        parsed_reports,
+        stale_reports_skipped,
+    })
+}
+/// Extract the observed executed test count (`passed + failed`, excluding skipped) from a receipt,
+/// with backwards-compatible fallback for older v3 receipts written before `executed` was persisted.
+pub fn receipt_executed_count(receipt: &Value) -> Option<u64> {
+    let ver = receipt.get("verification")?;
+    let count_observed = ver
+        .get("count_observed")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            ver.get("parser").and_then(Value::as_str) != Some("kineti-exit-code-v1")
+        });
+    if !count_observed {
+        return None;
+    }
+    if let Some(executed) = ver.get("executed").and_then(Value::as_u64) {
+        return Some(executed);
+    }
+    let passed = ver.get("passed").and_then(Value::as_u64)?;
+    let failed = ver.get("failed").and_then(Value::as_u64)?;
+    passed.checked_add(failed)
 }
 fn configured_min_passed(root: &Path, label: &str) -> Result<Option<u64>> {
     let gate = root.join(".kineti/gate.json");
@@ -634,6 +980,14 @@ const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "GOPATH",
     "GOMODCACHE",
     "GOCACHE",
+    "JAVA_HOME",
+    "M2_HOME",
+    "MAVEN_HOME",
+    "MAVEN_OPTS",
+    "GRADLE_HOME",
+    "GRADLE_USER_HOME",
+    "GRADLE_OPTS",
+    "JAVA_TOOL_OPTIONS",
     "RUST_BACKTRACE",
     "LLVM_PROFILE_FILE",
     "NO_COLOR",
@@ -843,7 +1197,7 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         } else {
             opts.parser.as_str()
         };
-        if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&parser_mode) {
+        if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&parser_mode) {
             return store::fail(2, format!("invalid parser: {parser_mode}"));
         }
         if opts.min_passed.is_some_and(|n| n == 0 || n > MAX_SAFE_INT) {
@@ -873,8 +1227,24 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let effective_junit_reports: Vec<String> = if !opts.junit_reports.is_empty() {
+            opts.junit_reports
+                .iter()
+                .map(|s| validate_junit_report_spec(s))
+                .collect::<Result<Vec<_>>>()?
+        } else if opts.kind == "test" {
+            configured_junit_reports(root, &opts.label)?
+        } else {
+            vec![]
+        };
         if opts.kind == "test" && parser_mode == "exit-code" && effective_min_opt.is_some() {
             return store::fail(2, "min_passed is unsupported with exit-code parser");
+        }
+        if opts.kind == "test"
+            && !effective_junit_reports.is_empty()
+            && !matches!(parser_mode, "auto" | "junit")
+        {
+            return store::fail(2, "junit_reports requires --parser junit or --parser auto");
         }
         let tests = files(root, &opts.tests)?;
         if opts.kind == "test" && tests.as_array().unwrap().is_empty() {
@@ -904,6 +1274,11 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             .clone()
             .unwrap_or_else(detect_execution_profile);
         let net_policy = network_policy();
+        let junit_before = if opts.kind == "test" && !effective_junit_reports.is_empty() {
+            Some(snapshot_junit_reports(root, &effective_junit_reports)?)
+        } else {
+            None
+        };
         let (exit, output, truncated) =
             execute_scrubbed(root, &opts.argv, opts.timeout, &opts.env)?;
         captured_output = output.clone();
@@ -914,15 +1289,28 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
                 .unwrap()
                 .iter()
                 .all(|(k, v)| env_digest(k).ok().as_deref() == v.as_str());
-        let (observed, verification) = evaluate_test_output(
-            parser_mode,
-            &output,
-            truncated,
-            &opts.kind,
-            effective_min_opt,
-            opts.allow_ignored,
-            tests,
-        );
+        let (observed, verification) = if let Some(ref before_stamps) = junit_before {
+            let eval =
+                evaluate_junit_reports_after_run(root, &effective_junit_reports, before_stamps)?;
+            evaluate_junit_disk_output(
+                eval,
+                &output,
+                truncated,
+                effective_min_opt,
+                opts.allow_ignored,
+                tests,
+            )
+        } else {
+            evaluate_test_output(
+                parser_mode,
+                &output,
+                truncated,
+                &opts.kind,
+                effective_min_opt,
+                opts.allow_ignored,
+                tests,
+            )
+        };
         let passed = exit == Some(0) && stable && observed && !truncated;
         let dependencies = files(
             root,
@@ -931,12 +1319,32 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
                 "core-native/Cargo.lock",
                 "package-lock.json",
                 "bun.lock",
+                "gradle.lockfile",
             ]
             .iter()
             .filter(|p| root.join(p).is_file())
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
         )?;
+        let mut manifest = json!({
+            "command": opts.argv,
+            "inventory_sha256": before_digest.as_str(),
+            "inventory_count": before_count,
+            "dependencies": dependencies,
+            "environment": environment,
+            "runtime": runtime_before,
+            "artifacts": artifacts,
+            "session_ref": std::env::var("KINETI_SESSION_ID").ok(),
+            "execution_profile": execution_profile,
+            "credential_scrubbing": true,
+            "network_policy": net_policy,
+            "parser_mode": parser_mode,
+            "base_policy_sha256": opts.base_policy_sha256,
+            "head_sha": opts.head_sha,
+        });
+        if !effective_junit_reports.is_empty() {
+            manifest["junit_reports"] = json!(effective_junit_reports);
+        }
         let mut receipt = json!({
             "receipt_version": 3,
             "encoding": "kineti-canonical-v2",
@@ -948,22 +1356,7 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             "result_kind": opts.kind,
             "outcome": if passed { "passed" } else { "failed" },
             "fingerprint": before_digest.as_str(),
-            "manifest": {
-                "command": opts.argv,
-                "inventory_sha256": before_digest.as_str(),
-                "inventory_count": before_count,
-                "dependencies": dependencies,
-                "environment": environment,
-                "runtime": runtime_before,
-                "artifacts": artifacts,
-                "session_ref": std::env::var("KINETI_SESSION_ID").ok(),
-                "execution_profile": execution_profile,
-                "credential_scrubbing": true,
-                "network_policy": net_policy,
-                "parser_mode": parser_mode,
-                "base_policy_sha256": opts.base_policy_sha256,
-                "head_sha": opts.head_sha,
-            },
+            "manifest": manifest,
             "verification": verification,
             "mutated_during_run": !stable,
             "issuer_key": public,
@@ -975,15 +1368,49 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         store::append(&root.join(".kineti/evidence.jsonl"), &receipt)?;
         if !passed {
             return Err(Error(
-            1,
-            format!(
-                "command evidence recorded but failed: exit={exit:?}, stable={stable}, output_supported={observed}"
-            ),
-        ));
+                1,
+                format!(
+                    "command evidence recorded but failed: exit={exit:?}, stable={stable}, output_supported={observed}"
+                ),
+            ));
         }
         Ok(receipt)
     })();
     (res, captured_output)
+}
+
+/// Evaluate fresh JUnit XML report files read from disk after execution.
+pub(crate) fn evaluate_junit_disk_output(
+    eval: JunitReportEval,
+    output: &str,
+    truncated: bool,
+    effective_min_opt: Option<u64>,
+    allow_ignored: bool,
+    tests: Value,
+) -> (bool, Value) {
+    let parsed = eval.counts;
+    let min_passed = effective_min_opt.unwrap_or(1);
+    let observed =
+        parsed.is_some_and(|(p, f, s)| p >= min_passed && f == 0 && (s == 0 || allow_ignored));
+    (
+        observed,
+        json!({
+            "parser": "kineti-native-summary-v1",
+            "count_observed": parsed.is_some(),
+            "allow_ignored": allow_ignored,
+            "min_passed": effective_min_opt,
+            "status": if observed { "valid" } else { "unsupported" },
+            "executed": parsed.and_then(|(p, f, _)| p.checked_add(f)),
+            "passed": parsed.map(|v| v.0),
+            "failed": parsed.map(|v| v.1),
+            "skipped": parsed.map(|v| v.2),
+            "junit_reports": eval.parsed_reports,
+            "stale_reports_skipped": eval.stale_reports_skipped,
+            "inventory": tests,
+            "output_sha256": digest(output.as_bytes()),
+            "truncated": truncated,
+        }),
+    )
 }
 
 /// Shared two-tier output verification used by both host `receipt::run` and `sandbox` execution.
@@ -1003,6 +1430,7 @@ pub(crate) fn evaluate_test_output(
                 "parser": "kineti-exit-code-v1",
                 "count_observed": false,
                 "status": "valid",
+                "executed": Value::Null,
                 "passed": Value::Null,
                 "failed": Value::Null,
                 "skipped": Value::Null,
@@ -1025,6 +1453,7 @@ pub(crate) fn evaluate_test_output(
                 "allow_ignored": allow_ignored,
                 "min_passed": effective_min_opt,
                 "status": if observed { "valid" } else { "unsupported" },
+                "executed": parsed.and_then(|(p, f, _)| p.checked_add(f)),
                 "passed": parsed.map(|v| v.0),
                 "failed": parsed.map(|v| v.1),
                 "skipped": parsed.map(|v| v.2),
@@ -1054,7 +1483,7 @@ pub(crate) fn check_with_policy(
 
 /// Enforce 5-part receipt reuse binding:
 /// 1. Exact code (`inventory_sha256` + `head_sha`)
-/// 2. Exact base policy (`base_policy_sha256` + `parser_mode` + `min_passed` + `allow_ignored`)
+/// 2. Exact base policy (`base_policy_sha256` + `parser_mode` + `junit_reports` + `min_passed` + `allow_ignored`)
 /// 3. Exact command (`manifest.command`)
 /// 4. Exact environment & execution boundary (`manifest.environment` + `execution_profile`)
 /// 5. Trusted producer (`issuer_key` in `trusted_producer_keys`, or local issuer only when `allow_local_reuse && expected_profile == "local"`)
@@ -1087,12 +1516,25 @@ pub fn can_reuse_receipt(
         }
     }
 
-    // 2. Exact base policy binding (`base_policy_sha256` + `parser_mode`).
+    // 2. Exact base policy binding (`base_policy_sha256` + `parser_mode` + `junit_reports`).
     if manifest["base_policy_sha256"].as_str() != Some(base_policy_sha256) {
         return Ok(None);
     }
     let expected_parser = parse_policy_parser(base_policy, label)?.unwrap_or_else(|| "auto".into());
     if manifest["parser_mode"].as_str() != Some(expected_parser.as_str()) {
+        return Ok(None);
+    }
+    let expected_junit_reports = parse_policy_junit_reports(base_policy, label)?;
+    let recorded_junit_reports: Vec<String> = manifest
+        .get("junit_reports")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if recorded_junit_reports != expected_junit_reports {
         return Ok(None);
     }
 
@@ -1151,7 +1593,7 @@ fn parse_policy_parser(policy: &Value, label: &str) -> Result<Option<String>> {
     let mode = v
         .as_str()
         .ok_or_else(|| Error(2, "gate.json parser entry must be a string".into()))?;
-    if !["auto", "cargo", "bun", "junit", "exit-code"].contains(&mode) {
+    if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&mode) {
         return store::fail(2, format!("invalid configured parser: {mode}"));
     }
     Ok(Some(mode.to_owned()))
@@ -1222,15 +1664,17 @@ fn check_internal(
             return store::fail(7, "receipt does not record supported passing test evidence");
         }
         let parser_name = r["verification"]["parser"].as_str().unwrap_or("");
-        let (gate_min, gate_parser) = if let Some(policy) = policy_override {
+        let (gate_min, gate_parser, gate_junit_reports) = if let Some(policy) = policy_override {
             (
                 crate::gate::parse_min_passed_value(policy, label)?,
                 parse_policy_parser(policy, label)?,
+                parse_policy_junit_reports(policy, label)?,
             )
         } else {
             (
                 configured_min_passed(root, label)?,
                 configured_parser(root, label)?,
+                configured_junit_reports(root, label)?,
             )
         };
         match parser_name {
@@ -1262,6 +1706,7 @@ fn check_internal(
             "kineti-exit-code-v1" => {
                 if r["verification"]["count_observed"] != false
                     || gate_min.is_some()
+                    || !gate_junit_reports.is_empty()
                     || gate_parser.as_deref().is_some_and(|p| p != "exit-code")
                 {
                     return store::fail(
@@ -2546,5 +2991,143 @@ mod parser_and_signing_tests {
         )
         .unwrap_err();
         assert_eq!(err.0, 1);
+    }
+
+    #[test]
+    fn summary_parses_maven_surefire_without_double_counting_per_class() {
+        let single_module = "\
+[INFO] Running com.example.AuthTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.012 s -- in com.example.AuthTest
+[INFO] Running com.example.UserTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.005 s -- in com.example.UserTest
+[INFO]
+[INFO] Results:
+[INFO]
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 1
+";
+        assert_eq!(summary(single_module, "maven"), Some((4, 0, 1)));
+        assert_eq!(summary(single_module, "auto"), Some((4, 0, 1)));
+
+        let multi_module = "\
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0
+[ERROR] Tests run: 5, Failures: 1, Errors: 1, Skipped: 1
+";
+        assert_eq!(summary(multi_module, "maven"), Some((11, 2, 1)));
+
+        let invalid = "[INFO] Tests run: 2, Failures: 3, Errors: 0, Skipped: 0\n";
+        assert_eq!(summary(invalid, "maven"), None);
+
+        // Per-class lines alone without a module summary line must not match.
+        let per_class_only = "[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.01 s -- in FooTest\n";
+        assert_eq!(summary(per_class_only, "maven"), None);
+    }
+
+    #[test]
+    fn junit_disk_reports_parse_fresh_exclude_stale_and_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        fs::write(f.0.join("pom.xml"), "<project/>").unwrap();
+        let reports_dir = f.0.join("target/surefire-reports");
+        fs::create_dir_all(&reports_dir).unwrap();
+        // Pre-existing stale report from a deleted test left without `mvn clean`.
+        fs::write(
+            reports_dir.join("TEST-DeletedTest.xml"),
+            r#"<testsuite name="DeletedTest" tests="4" failures="0" errors="0" skipped="0"/>"#,
+        )
+        .unwrap();
+
+        let r = run(
+            &f.0,
+            Run {
+                label: "java-unit".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '<testsuite name=\"AuthTest\" tests=\"6\" failures=\"0\" errors=\"0\" skipped=\"0\"/>\n' > target/surefire-reports/TEST-AuthTest.xml".into(),
+                ],
+                tests: vec!["test.txt".into()],
+                junit_reports: vec!["target/surefire-reports/TEST-*.xml".into()],
+                timeout: 5,
+                kind: "test".into(),
+                parser: "junit".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r["verification"]["count_observed"], true);
+        assert_eq!(r["verification"]["executed"], 6);
+        assert_eq!(r["verification"]["passed"], 6);
+        assert_eq!(r["verification"]["stale_reports_skipped"], 1);
+        assert_eq!(
+            r["verification"]["junit_reports"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(receipt_executed_count(&r), Some(6));
+        assert!(check(&f.0, "java-unit", 60, None).is_ok());
+
+        // No-op run (like Gradle UP-TO-DATE) where zero XML files are newly written must fail closed.
+        let stale_err = run(
+            &f.0,
+            Run {
+                label: "java-stale".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+                tests: vec!["test.txt".into()],
+                junit_reports: vec!["target/surefire-reports/TEST-*.xml".into()],
+                timeout: 5,
+                kind: "test".into(),
+                parser: "junit".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.0, 1);
+
+        // Symlinked JUnit XML report must be refused with exit 3.
+        let outside = Fixture::new();
+        fs::write(
+            outside.0.join("evil.xml"),
+            r#"<testsuite tests="99" failures="0" errors="0" skipped="0"/>"#,
+        )
+        .unwrap();
+        symlink(
+            outside.0.join("evil.xml"),
+            reports_dir.join("TEST-Link.xml"),
+        )
+        .unwrap();
+        let link_err = run(
+            &f.0,
+            Run {
+                label: "java-link".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+                tests: vec!["test.txt".into()],
+                junit_reports: vec!["target/surefire-reports/TEST-*.xml".into()],
+                timeout: 5,
+                kind: "test".into(),
+                parser: "junit".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(link_err.0, 3);
+
+        // Legacy v3 receipt without `executed` falls back cleanly to passed + failed.
+        let legacy_v3 = json!({
+            "verification": {
+                "parser": "kineti-native-summary-v1",
+                "count_observed": true,
+                "passed": 8,
+                "failed": 2,
+                "skipped": 1
+            }
+        });
+        assert_eq!(receipt_executed_count(&legacy_v3), Some(10));
+        let exit_only = json!({
+            "verification": {
+                "parser": "kineti-exit-code-v1",
+                "count_observed": false,
+                "passed": Value::Null
+            }
+        });
+        assert_eq!(receipt_executed_count(&exit_only), None);
     }
 }

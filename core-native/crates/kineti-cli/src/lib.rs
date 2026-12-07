@@ -1,4 +1,5 @@
 //! Native safety and reported-spending gate. Local signatures are not test trust.
+pub mod baseline;
 pub mod compat;
 pub mod gate;
 pub mod init;

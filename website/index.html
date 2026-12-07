@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="Check AI pull requests with fixed rules. Never let AI approve a merge. Kineti 1.1.0 runs test rules from main offline on your CI runner and blocks skipped, deleted, or outdated tests.">
+<meta name="description" content="Check AI pull requests with fixed rules. Never let AI approve a merge. Kineti 1.1.0 runs test rules from main offline on your CI runner and blocks skipped, deleted, shrinking, or outdated tests.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
@@ -37,7 +37,7 @@
     <div class="shell">
       <div class="hero-intro">
         <h1 id="hero-title">Check AI pull requests with fixed rules. Never let AI approve a merge.</h1>
-        <p class="hero-lead">Kineti runs test rules from <code>main</code> and blocks skipped, deleted, or outdated tests offline on your CI runner. It does not judge code quality or replace human review.</p>
+        <p class="hero-lead">Kineti runs test rules from <code>main</code> offline on your CI runner. It blocks skipped, deleted, shrinking, or outdated tests—never judging code quality or replacing human review.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#install">Install kineti 1.1.0</a>
           <a class="text-link" href="/docs.html">Read the docs</a>
@@ -50,6 +50,7 @@
           <div class="inspector-tabs" role="tablist" aria-label="Pull request scenarios">
             <button class="inspector-tab" type="button" role="tab" id="tab-policy" aria-selected="true" aria-controls="inspector-body" data-scene="policy">Policy edit</button>
             <button class="inspector-tab" type="button" role="tab" id="tab-skip" aria-selected="false" aria-controls="inspector-body" data-scene="skip">Skipped test</button>
+            <button class="inspector-tab" type="button" role="tab" id="tab-drop" aria-selected="false" aria-controls="inspector-body" data-scene="drop">Count drop</button>
             <button class="inspector-tab" type="button" role="tab" id="tab-stale" aria-selected="false" aria-controls="inspector-body" data-scene="stale">Stale edit</button>
             <button class="inspector-tab" type="button" role="tab" id="tab-clean" aria-selected="false" aria-controls="inspector-body" data-scene="clean">Clean PR</button>
           </div>
@@ -101,7 +102,7 @@
         <div>
           <div class="step-num">2. Review every PR</div>
           <h2>Check code before merge</h2>
-          <p>Run <code>kineti review</code> to catch skipped tests and run checks without secret env vars. Add <code class="nowrap">--sandbox docker</code> for an offline container.</p>
+          <p>Run <code>kineti review</code> to catch skipped tests, shrinking test counts, and edited rules without secret env vars. Add <code class="nowrap">--sandbox docker</code> for an offline container.</p>
         </div>
       </div>
 
@@ -119,7 +120,7 @@
           <code id="inst-cmd">npm install -g kineti@1.1.0</code>
           <button class="cmd-copy" id="copy-btn" type="button">Copy</button>
         </div>
-        <p class="install-foot">Rust, Python, JS/TS, Go, and JUnit XML on Linux and macOS. Runs offline; no Node runtime needed.</p>
+        <p class="install-foot">Rust, Python, JS/TS, Go, Java/Kotlin, and JUnit XML on Linux and macOS. Runs offline; no Node runtime needed.</p>
       </div>
     </div>
   </section>
@@ -225,6 +226,28 @@
         '1 test deleted (max allowed: <code>0</code>).'
       ],
       advisory: 'Remove <code>@pytest.mark.skip</code> and restore <code>test_revoked_session</code>.'
+    },
+    drop: {
+      tabId: 'tab-drop',
+      status: 'Blocked (exit 1)',
+      passed: false,
+      file: 'AuthTest.java + JUnit XML',
+      context: 'Compared to main',
+      source: 'Test baseline',
+      diff: [
+        { type: 'dim', text: '@@ -14,3 +14,4 @@ src/test/java/AuthTest.java' },
+        { type: 'add', text: '+@Disabled("flaky in agent run")' },
+        { type: 'ctx', text: ' @Test' },
+        { type: 'ctx', text: ' void verifiesToken() { ... }' },
+        { type: 'dim', text: '' },
+        { type: 'ctx', text: 'main baseline: 142 executed tests' },
+        { type: 'del', text: 'this PR:       139 executed tests (-3)' }
+      ],
+      details: [
+        '<strong>Blocked:</strong> <code>@Disabled</code> added at <code>AuthTest.java:15</code>.',
+        'Executed tests dropped from <code>142</code> on <code>main</code> to <code>139</code> (<code>-3</code>).'
+      ],
+      advisory: 'Remove <code>@Disabled</code> and restore the 3 missing tests, or pass <code class="nowrap">--allow-test-reduction</code> after maintainer review.'
     },
     stale: {
       tabId: 'tab-stale',
