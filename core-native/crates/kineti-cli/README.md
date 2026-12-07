@@ -1,24 +1,24 @@
-# `kineti-cli` 1.1.0 — AI-PR Verification & Anti-Tampering Gate
+# `kineti-cli` 1.2.0 — AI-PR Verification & Anti-Tampering Gate
 
 **Fixed rules decide pass or fail. AI investigates and explains what's blocking a safe merge.**
 
 `kineti-cli` ships the standalone, offline, MIT-licensed `kineti` executable for Linux and macOS (`x64` and `arm64`). It locks test policy to your protected base branch, scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for skipped/disabled (`@Disabled`, `@Ignore`, `#[ignore]`, `it.skip`, `@pytest.mark.skip`, `t.Skip`) or deleted tests and build/workflow edits, blocks executed test-count drops versus `main`, supervises allowlisted test runs with credential scrubbing or a digest-pinned `--network=none` Docker sandbox, and emits post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` bundles (with read-only legacy Ed25519 verification) and redacted `kineti-investigation-packet-v1` packets.
 
-> **Published open-core release (`1.1.0`):** Published on `crates.io`, `npm`, and GitHub Release `v1.1.0`, with post-publication exact-archive acceptance verified across `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64` (Actions run `46188997336`). Historical `0.6.1` packages remain retired (yanked on crates.io, deprecated on npm). Older pre-0.6.0 assistant releases remain in Git history; harness execution, model routing, delegation, swarm, dashboard, memory, evaluator services, and protected writes are removed from the active product.
+> **Release status (`1.2.0` candidate; `1.1.0` live):** Source metadata is prepared for the `1.2.0` open-core release candidate; separate reviewed 4-platform artifact digests and accounting approval gate registry publication. `1.1.0` remains the latest published release on `crates.io`, `npm`, and GitHub Release `v1.1.0` (4-platform acceptance run `46188997336`). Historical `0.6.1` packages remain retired (yanked on crates.io, deprecated on npm). Older pre-0.6.0 assistant releases remain in Git history; harness execution, model routing, delegation, swarm, dashboard, memory, evaluator services, and protected writes are removed from the active product.
 
 ## Install & Run
 
-Install from `crates.io` (requires Rust/Cargo; runtime needs neither Node.js nor Bun):
-
-```sh
-cargo install kineti-cli --version '=1.1.0' --locked
-```
-
-Or build directly from source:
+Build `1.2.0` from source (requires Rust/Cargo; runtime needs neither Node.js nor Bun):
 
 ```sh
 cargo build --release --locked --manifest-path core-native/Cargo.toml
 ./core-native/target/release/kineti --version
+```
+
+Or install the latest published release (`1.1.0`) from `crates.io`:
+
+```sh
+cargo install kineti-cli --version '=1.1.0' --locked
 ```
 
 ## Core Workflow
