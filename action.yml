@@ -1,5 +1,13 @@
 name: Kineti PR Verification & Anti-Tampering Gate
-description: Enforce base-branch .kineti/gate.json policy, detect AI test tampering in PR diffs, execute allowlisted tests under POSIX supervision, and emit a signed kineti-pr-audit-v1 bundle and Markdown step summary. Runs with read-only repository permissions; no automatic local interception, protected writes, or provider-bill verification.
+author: Kineti Team
+description: Enforce base-branch test policy, block PR test tampering & count drops, and emit ML-DSA-87 signed CI audit summaries.
+branding:
+  icon: 'shield'
+  color: 'green'
+
+# Honest scope: Runs with read-only repository permissions on Linux GitHub Actions.
+# Reports "Configured checks passed" (never "READY TO MERGE"). No automatic local
+# interception, protected writes, independent assertion-quality proof, or provider-bill verification.
 
 inputs:
   executable:
