@@ -53,7 +53,7 @@ footer{border-top:1px solid var(--line);padding:30px 0 44px;font-size:13px;color
 <main class="shell">
   <p class="label">Legal · Open-Core MIT &amp; Pilot Services</p>
   <h1>Terms of Service</h1>
-  <p class="updated">Last Updated: November 23, 2026</p>
+  <p class="updated">Last Updated: December 7, 2026</p>
 
   <div class="card">
     <h2>1. Open-Core MIT Software &amp; Optional Pilot Services</h2>
@@ -67,7 +67,7 @@ footer{border-top:1px solid var(--line);padding:30px 0 44px;font-size:13px;color
     <h2>3. Signatures, Parsers &amp; Host Limits</h2>
     <ul>
       <li>Cryptographic signatures on receipts and <code>kineti-pr-audit-v1</code> bundles prove record integrity relative to the signing key; they do not prove test assertion quality (<code>independent_assertion_quality_proven: false</code>).</li>
-      <li>Built-in count-aware test parsing covers <code>cargo test</code> and multi-suite <code>bun test</code>. Allowlisted polyglot runners executed with <code>--parser exit-code</code> explicitly record <code>count_observed: false</code>.</li>
+      <li>Built-in count-aware test parsing covers <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk reports (<code>--parser junit</code> / <code>junit_reports</code>). Allowlisted polyglot runners executed with <code>--parser exit-code</code> explicitly record <code>executed: null</code> and <code>count_observed: false</code>.</li>
       <li>Native MCP integration has previously been tested only on specific macOS arm64 Codex versions; Cursor and Antigravity remain unverified.</li>
     </ul>
 
@@ -81,7 +81,7 @@ footer{border-top:1px solid var(--line);padding:30px 0 44px;font-size:13px;color
 
 <footer>
   <div class="shell footer-inner">
-    <span>© 2026 Kineti · Open-Core MIT (v1.2.0) · Updated November 23, 2026</span>
+    <span>© 2026 Kineti · Open-Core MIT (v1.2.0) · Updated December 7, 2026</span>
     <div class="footer-links">
       <a href="/">← Back to getkineti.com</a>
       <a href="privacy.html">Privacy</a>

@@ -129,9 +129,9 @@
     <div class="shell">
       <div class="two-col">
         <div>
-          <h2 id="rollout-title">Free under MIT, optional setup help</h2>
-          <p>The CLI, GitHub Action, Docker sandbox, and MCP server are free under MIT. Want help setting up rules on <code>main</code> or GitHub Actions? Email us.</p>
-          <p class="col-action"><a class="text-link" href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Email hello@getkineti.com</a></p>
+          <h2 id="rollout-title">Free under MIT, optional paid team rollout</h2>
+          <p>The CLI, GitHub Action, Docker sandbox, and MCP server are free under MIT. For teams that want hands-on org rollout, we offer a paid <strong>Founding Team Pilot</strong> covering base-branch policy setup on <code>main</code>, GitHub Actions wiring, and custom rule tuning.</p>
+          <p class="col-action"><a class="text-link" href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Ask about the Founding Team Pilot (hello@getkineti.com)</a></p>
         </div>
         <div>
           <h2>What Kineti does not do</h2>
@@ -156,7 +156,7 @@
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
       <a href="/terms.html">Terms</a>
       <a href="/privacy.html">Privacy</a>
-      <a href="mailto:security@getkineti.com">Security</a>
+      <a href="/security.html">Security</a>
     </div>
   </div>
 </footer>
@@ -285,7 +285,7 @@
       ],
       details: [
         '<strong>Configured checks passed</strong> on the final commit.',
-        'Signed with post-quantum <code>ML-DSA-87</code>. Does not prove test quality.'
+        'No rule edits or skipped tests; signed audit bundle saved. Does not prove test quality.'
       ],
       advisory: 'No rule blockers. Human code review still applies.'
     }
@@ -331,6 +331,35 @@
   const cmdBar = document.getElementById('cmd-bar');
   const instCmd = document.getElementById('inst-cmd');
   const copyBtn = document.getElementById('copy-btn');
+  let copyTimer = null;
+
+  const copyText = async (text) => {
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+    document.body.appendChild(ta);
+    let ok = false;
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    } finally {
+      ta.remove();
+      copyBtn.focus({ preventScroll: true });
+    }
+    return ok;
+  };
+
   document.querySelectorAll('.inst-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const item = INSTALL_CMDS[btn.dataset.inst];
@@ -338,21 +367,37 @@
       document.querySelectorAll('.inst-tab').forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
       cmdBar.setAttribute('aria-labelledby', item.tabId);
       instCmd.textContent = item.cmd;
+      if (copyTimer) {
+        clearTimeout(copyTimer);
+        copyTimer = null;
+      }
       copyBtn.textContent = 'Copy';
       copyBtn.classList.remove('is-copied');
     });
   });
 
   copyBtn.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(instCmd.textContent.trim());
+    const ok = await copyText(instCmd.textContent.trim());
+    if (ok) {
       copyBtn.textContent = 'Copied';
       copyBtn.classList.add('is-copied');
-      setTimeout(() => {
-        copyBtn.textContent = 'Copy';
-        copyBtn.classList.remove('is-copied');
-      }, 1500);
-    } catch (_) {}
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(instCmd);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      copyBtn.textContent = 'Selected';
+      copyBtn.classList.remove('is-copied');
+    }
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyBtn.textContent = 'Copy';
+      copyBtn.classList.remove('is-copied');
+      copyTimer = null;
+    }, 1800);
   });
 })();
 </script>
