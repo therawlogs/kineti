@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="Check AI pull requests with fixed rules. Never let AI approve a merge. Kineti 1.1.0 runs test rules from main offline on your CI runner and blocks skipped, deleted, shrinking, or outdated tests.">
+<meta name="description" content="Check AI pull requests with fixed rules. Never let AI approve a merge. Kineti 1.2.0 runs test rules from main offline on your CI runner and blocks skipped, deleted, shrinking, or outdated tests.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
@@ -39,7 +39,7 @@
         <h1 id="hero-title">Check AI pull requests with fixed rules. Never let AI approve a merge.</h1>
         <p class="hero-lead">Kineti runs test rules from <code>main</code> offline on your CI runner. It blocks skipped, deleted, shrinking, or outdated tests—never judging code quality or replacing human review.</p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#install">Install kineti 1.1.0</a>
+          <a class="btn btn-primary" href="#install">Install kineti 1.2.0</a>
           <a class="text-link" href="/docs.html">Read the docs</a>
           <span class="hero-meta">Free MIT license, ~2.8 MB binary, 100% offline</span>
         </div>
@@ -108,7 +108,7 @@
 
       <div class="install-block">
         <div class="install-head">
-          <h3>Install kineti 1.1.0</h3>
+          <h3>Install kineti 1.2.0</h3>
           <div class="inst-tabs" role="tablist" aria-label="Installation method">
             <button class="inst-tab" type="button" role="tab" id="inst-npm" aria-selected="true" aria-controls="cmd-bar" data-inst="npm">npm</button>
             <button class="inst-tab" type="button" role="tab" id="inst-cargo" aria-selected="false" aria-controls="cmd-bar" data-inst="cargo">Cargo</button>
@@ -117,7 +117,7 @@
           </div>
         </div>
         <div class="cmd-bar" id="cmd-bar" role="tabpanel" aria-labelledby="inst-npm">
-          <code id="inst-cmd">npm install -g kineti@1.1.0</code>
+          <code id="inst-cmd">npm install -g kineti@1.2.0</code>
           <button class="cmd-copy" id="copy-btn" type="button">Copy</button>
         </div>
         <p class="install-foot">Rust, Python, JS/TS, Go, Java/Kotlin, and JUnit XML on Linux and macOS. Runs offline; no Node runtime needed.</p>
@@ -150,7 +150,7 @@
 
 <footer class="site-footer">
   <div class="shell footer-inner">
-    <span>© 2026 Kineti, MIT license, v1.1.0</span>
+    <span>© 2026 Kineti, MIT license, v1.2.0</span>
     <div class="footer-links">
       <a href="/docs.html">Docs</a>
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
@@ -292,8 +292,8 @@
   };
 
   const INSTALL_CMDS = {
-    npm: { tabId: 'inst-npm', cmd: 'npm install -g kineti@1.1.0' },
-    cargo: { tabId: 'inst-cargo', cmd: "cargo install kineti-cli --version '=1.1.0' --locked" },
+    npm: { tabId: 'inst-npm', cmd: 'npm install -g kineti@1.2.0' },
+    cargo: { tabId: 'inst-cargo', cmd: "cargo install kineti-cli --version '=1.2.0' --locked" },
     shell: { tabId: 'inst-shell', cmd: 'curl -fsSL https://raw.githubusercontent.com/therawlogs/kineti/main/scripts/install.sh | sh' },
     source: { tabId: 'inst-source', cmd: 'cargo build --release --locked --manifest-path core-native/Cargo.toml && ./examples/pilot-demo/run-demo.sh' }
   };

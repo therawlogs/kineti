@@ -1,4 +1,4 @@
-# Kineti 1.1.0 — AI-PR Verification & Anti-Tampering Gate
+# Kineti 1.2.0 — AI-PR Verification & Anti-Tampering Gate
 
 **Fixed rules decide pass or fail. AI investigates and explains what's blocking a safe merge.**
 
@@ -63,20 +63,20 @@ kineti setup --goal "Ship verified pull requests"
 kineti setup --goal "Ship verified pull requests" --apply
 ```
 
-This generates `.kineti/state.json`, a fail-closed starter `.kineti/gate.json` (or accepts explicit `--label` / `--command` / `--required-test`), `.gitignore` rules keeping `.kineti/` runtime state out of Git, one portable agent skill (`.agents/skills/kineti-pr-review/SKILL.md`), optional Codex MCP registration, and a commit-pinned `.github/workflows/kineti-pr-gate.yml` that downloads `kineti-1.1.0.tgz`, verifies its exact SHA-256 and target binary checksum, and runs `therawlogs/kineti@3d70566f5c64c71eef48c37354d0686c202c71d3` (`v1.1.0`) with `permissions: contents: read`.
+This generates `.kineti/state.json`, a fail-closed starter `.kineti/gate.json` (or accepts explicit `--label` / `--command` / `--required-test`), `.gitignore` rules keeping `.kineti/` runtime state out of Git, one portable agent skill (`.agents/skills/kineti-pr-review/SKILL.md`), optional Codex MCP registration, and a commit-pinned `.github/workflows/kineti-pr-gate.yml` that downloads `kineti-1.2.0.tgz`, verifies its exact SHA-256 and target binary checksum, and runs `therawlogs/kineti@059631e2c91561ccb61691f67bdfa85a7a85d9af` (`v1.2.0`) with `permissions: contents: read`.
 
 > **Honest host status:** Generating a workflow, skill, or MCP config does **not** verify host integration and does **not** guarantee an agent will call MCP tools. Linux GitHub Actions and historically pinned macOS arm64 Codex runs are verified; Cursor, Antigravity, and other skill hosts remain unverified.
 
-### Option 3 — Cargo / npm (`1.1.0` Live)
+### Option 3 — Cargo / npm (`1.2.0` Live)
 
-> **Published & 4-platform verified:** Kineti `1.1.0` is live on [crates.io](https://crates.io/crates/kineti-cli/1.1.0), [npm](https://www.npmjs.com/package/kineti/v/1.1.0), and [GitHub Release `v1.1.0`](https://github.com/therawlogs/kineti/releases/tag/v1.1.0), with post-publication exact-archive acceptance verified across `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64` ([Run `46188997336`](https://github.com/therawlogs/kineti/actions/runs/46188997336)). Historical `0.6.1` packages remain retired (deprecated on npm, yanked on crates.io).
+> **Published & 4-platform verified:** Kineti `1.2.0` is live on [crates.io](https://crates.io/crates/kineti-cli/1.2.0), [npm](https://www.npmjs.com/package/kineti/v/1.2.0), and [GitHub Release `v1.2.0`](https://github.com/therawlogs/kineti/releases/tag/v1.2.0), with post-publication exact-archive acceptance verified across `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64` ([Run `47795958380`](https://github.com/therawlogs/kineti/actions/runs/47795958380)). Historical `0.6.1` packages remain retired (deprecated on npm, yanked on crates.io).
 
 ```sh
 # Cargo (requires Rust)
-cargo install kineti-cli --version '=1.1.0' --locked
+cargo install kineti-cli --version '=1.2.0' --locked
 
 # npm (requires Node.js with install scripts enabled; runtime needs neither Node nor Bun)
-npm install -g kineti@1.1.0
+npm install -g kineti@1.2.0
 ```
 
 ---
