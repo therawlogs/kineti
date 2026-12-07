@@ -111,7 +111,7 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.1.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":"1.2.0 open-core candidate; registry publication requires reviewed artifacts and accounting approval"})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
