@@ -21,7 +21,7 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 
 - **Individual developers:** Catches silent agent test skips (`@Disabled`, `@Ignore`, `@pytest.mark.skip`, `it.skip`, `#[ignore]`, `t.Skip`), executed test-count drops vs. `main`, deletions, and 1-byte post-test drift (`exit 4`) before you push; generates a commit-pinned, SHA-256-verified GitHub Actions workflow in one previewable `kineti setup` command; turns noisy failures into a plain-English **`What's Blocking a Safe Merge`** summary plus a redacted `kineti-investigation-packet-v1` for fast fixes.
 - **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `@Disabled`/`@Ignore`, `it.skip`, `#[ignore]`, deleted tests, shrinking test counts, or Maven/Gradle/workflow edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and `Executed vs Baseline` status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
-- **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.5 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and Ed25519-signed `kineti-pr-audit-v1` change-control archives.
+- **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.8 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` change-control archives.
 
 ---
 
@@ -154,8 +154,9 @@ kineti test run --label rust-unit --required-test tests/ --parser auto -- cargo 
 # Allowlisted polyglot verification (pytest, jest, vitest, go test, node --test, make test)
 kineti test run --label unit --required-test tests/test_auth.py --parser exit-code -- pytest -q tests/
 
-# Verify freshness, exact argv, required test presence, and Ed25519 signature
+# Verify freshness, exact argv, required test presence, and ML-DSA-87 / legacy Ed25519 signature
 kineti test check --label unit
+kineti test check --label unit --require-pqc-signatures
 
 # Enforce all base-branch checks (with optional executed test-count baseline vs main)
 kineti ci --require-evidence unit --baseline .kineti/main-baseline.json
@@ -167,7 +168,9 @@ kineti pr-check --base-ref origin/main --head-ref HEAD \
   --audit-out .kineti/pr-audit.json \
   --summary-out .kineti/pr-summary.md
 
-kineti status                      # Inspect project goal, evidence, and reported spend
+kineti key status                  # Inspect active issuer algorithm (ml-dsa-87 default), fingerprint & archived keys
+kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]  # Preview or archive legacy key & rotate to PQC
+kineti status                      # Inspect project goal, issuer key status, and reported spend
 kineti status --project-only       # Inspect project state even if spend records need recovery
 kineti spend check                 # Check operator-reported spending against total/stage limits & 95% stop
 kineti undo push --label cleanup -- rm generated.tmp
@@ -185,18 +188,18 @@ kineti self-test                   # Disposable self-check covering staleness, s
 | `0` | All commands | Check or operation succeeded (fresh evidence, clean PR diff, policy satisfied) |
 | `1` | `review`, `pr-check`, `ci`, `verify`, `test run`, `undo` | Policy/tampering/check failure (`policy_tamper_detected`, skip/deletion/count-drop finding, failing test, or missing command mapping) |
 | `2` | All commands | Invalid arguments, malformed options, disallowed path, or missing explicit confirmation |
-| `3` | `spend`, `undo`, `store`, `receipt` | Spending stop, symlink (`O_NOFOLLOW`) refusal, or damaged/uncertain state or cleanup |
+| `3` | `spend`, `undo`, `store`, `receipt`, `key` | Spending stop, symlink (`O_NOFOLLOW`) refusal, legacy Ed25519 signing refused under `require_pqc_signatures`, or damaged/uncertain state or cleanup |
 | `4` | `test check` | Stale, expired, or changed workspace inputs (including 1-byte drift after test run) |
 | `5` | `test check`, `mcp` | Missing required evidence or missing PR investigation packet |
 | `6` | `test check` | Legacy or unsupported receipt cannot authorize exact-input CI gate |
-| `7` | `test check`, `pr-check`, `ci` | Invalid, altered, or untrusted signature (receipt or `--trusted-baseline-key`) or mismatched command `argv` |
+| `7` | `test check`, `pr-check`, `ci` | Invalid, altered, or untrusted signature, legacy Ed25519 rejected by `require_pqc_signatures` / `--require-pqc-signatures`, or mismatched command `argv` |
 | `9` | `verify` | Missing `verify` declaration or absent/stale command trust |
 
 ---
 
 ## Honest Limits
 
-- **Signatures vs. test quality:** Ed25519 signatures on receipts, `kineti-test-baseline-v1` files, and `kineti-pr-audit-v1` bundles prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
+- **Signatures vs. test quality:** New repositories sign receipts, `kineti-test-baseline-v1` files, and `kineti-pr-audit-v1` bundles with **NIST FIPS 204 / RFC 9881 `ML-DSA-87`** (verifiers accept `ML-DSA-87`, `ML-DSA-65`, and read-only legacy `Ed25519`; set `"require_pqc_signatures": true` in base-branch `.kineti/gate.json` or pass `--require-pqc-signatures` to reject Ed25519 with `exit 7`, and migrate existing repos with `kineti key rotate --apply`). Post-quantum signatures protect against forgery and 256-bit ECC key recovery, but still prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
 - **Two-tier test parsing & baselines:** Count-aware verification (`--parser auto`, `junit`, or `maven`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, and JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`) with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
 - **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts, `pom.xml` plugins, `build.gradle*`). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
 - **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Generating configs or `.agents/skills/` does not verify host integration or guarantee that an agent will invoke MCP tools (`mcp_invocation_guaranteed: false`). Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.

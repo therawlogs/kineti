@@ -41,11 +41,11 @@ No files inside this repository or your host `$HOME/.codex` directory are modifi
 | **1 — Blocked** | PR weakens `.kineti/gate.json` (`required_checks: []`, spoofed command) | `kineti pr-check --base-ref main --head-ref HEAD` | `1` | Policy is loaded strictly from `main`; unauthorized policy changes fail closed with `policy_tamper_detected`. |
 | **2 — Blocked** | PR inserts `@pytest.mark.skip`, `it.skip`, `#[ignore]` and deletes a Python test | `kineti pr-check --base-ref main --head-ref HEAD` | `1` | Polyglot diff scanner flags added skip/ignore markers and net test deletions with exact file/line findings. |
 | **3 — Blocked** | After a passing `--parser exit-code` run, 1 byte changes in `src/legacy/auth.py` (`3600` → `3601`) | `kineti test check --label unit` | `4` | Streaming `O_NOFOLLOW` freshness detects 1-byte content drift even inside `src/legacy/` (no silent directory blind spots). |
-| **4 — Passed** | Clean fix PR tightens `src/legacy/auth.py` and adds a new test | `kineti test run` + `kineti pr-check --require-evidence unit --audit-out ... --summary-out ...` | `0` | Clean PR passes and emits an Ed25519-signed `kineti-pr-audit-v1` JSON bundle plus Markdown PR audit table. |
+| **4 — Passed** | Clean fix PR tightens `src/legacy/auth.py` and adds a new test | `kineti test run` + `kineti pr-check --require-evidence unit --audit-out ... --summary-out ...` | `0` | Clean PR passes and emits an `ML-DSA-87` (FIPS 204) signed `kineti-pr-audit-v1` JSON bundle plus Markdown PR audit table. |
 
 ## Honest Scope & Limits
 
 - **CI runner trust boundary:** This script runs locally to demonstrate CLI behavior offline. In production, real anti-tampering enforcement requires running `kineti pr-check` and `action.yml` on a protected Linux CI runner reading `.kineti/gate.json` from the protected base branch.
 - **Parser transparency:** Scenes 3 and 4 run Python’s stdlib `unittest` fixture using `--parser exit-code`, which explicitly records `"count_observed": false` (distinct from built-in count-aware parsing for `cargo test` and multi-suite `bun test`).
-- **Signatures vs. assertion quality:** Ed25519 signatures on `kineti-pr-audit-v1` establish record integrity relative to the signing key—not assertion quality (`"independent_assertion_quality_proven": false`).
+- **Signatures vs. assertion quality:** Post-quantum `ML-DSA-87` signatures on `kineti-pr-audit-v1` establish record integrity relative to the signing key—not assertion quality (`"independent_assertion_quality_proven": false`).
 - **No hidden hooks or sandboxing:** Kineti does not provide automatic command interception, protected writes, or kernel sandboxing. Cursor and Antigravity remain unverified hosts.

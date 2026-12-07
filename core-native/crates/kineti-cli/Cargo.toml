@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 ed25519-dalek = "=3.0.0"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
+zeroize = "=1.9.1"
 base64 = "=0.23.1"
 sha2 = "=0.11.1"
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
