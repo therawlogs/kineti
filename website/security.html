@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#ffffff">
+<meta name="description" content="Security Policy, trust boundaries, and private vulnerability reporting for Kineti 1.2.">
+<link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=2" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+<link rel="stylesheet" href="/styles.css">
+<title>Kineti 1.2 — Security Policy</title>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand" href="/" aria-label="Kineti home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M4 5h4v14H4V5zm10 0h6v5h-3V8h-3V5zm3 9h3v5h-6v-3h3v-2z" fill="#ffffff"/><path d="M10.5 13l2.5 2.5 5.5-6" stroke="#4ade80" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span>kineti</span>
+    </a>
+    <nav class="nav" aria-label="Page navigation">
+      <a href="/">Home</a>
+      <a href="/docs.html">Docs</a>
+      <a href="/terms.html">Terms</a>
+      <a href="/privacy.html">Privacy</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="shell-narrow legal-main">
+  <p class="section-label">Security &amp; Trust Boundaries</p>
+  <h1>Security Policy</h1>
+  <p class="updated">Last Updated: December 7, 2026</p>
+
+  <div class="legal-card">
+    <h2>1. Supported Versions</h2>
+    <p>Best-effort security triage covers the active <code>1.x</code> MIT-licensed native gate line (<code>1.2.0</code> live), built from the single <code>kineti-cli</code> crate and composite GitHub Action (<code>action.yml</code>). Historical <code>0.6.x</code> registry packages are retired (yanked on crates.io and deprecated on npm), and <code>0.5.x</code> and earlier lines remain unsupported in Git history.</p>
+
+    <h2>2. Private Vulnerability Reporting</h2>
+    <p>Please report suspected vulnerabilities privately rather than opening a public issue before coordination:</p>
+    <ul>
+      <li><strong>Email (primary):</strong> <a href="mailto:security@getkineti.com">security@getkineti.com</a>. We do not publish a PGP key.</li>
+      <li><strong>GitHub Security Advisory:</strong> Open a private advisory on <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">therawlogs/kineti</a> (for authorized repository collaborators).</li>
+    </ul>
+    <p>Include a clear description, minimal reproduction steps or diffs, potential impact, and your OS/architecture, Kineti version, and binary SHA-256 digest. Never send real secrets, API tokens, or private signing keys. Kineti is maintained by a solo founder with best-effort acknowledgement within <strong>5 business days</strong> and coordinated private disclosure (no unconditional patch SLA).</p>
+
+    <h2>3. Trust Boundaries &amp; Execution Controls</h2>
+    <ul>
+      <li><strong>Protected base-branch boundary:</strong> Kineti reads <code>.kineti/gate.json</code> strictly from the protected base commit (<code>git show &lt;base-ref&gt;:.kineti/gate.json</code>) on a protected CI runner. Same-account local runs cannot prevent an agent with local write access from editing files outside Kineti.</li>
+      <li><strong>Scrubbed execution &amp; isolation:</strong> Test execution scrubs ambient credentials (<code>env_clear()</code> + safe allowlist), hashes workspace files with <code>O_NOFOLLOW</code>, requests <code>0600</code> permissions for runtime state and issuer keys, and optionally isolates PR-head checks with <code>--sandbox docker</code> using a digest-pinned <code>--network=none</code> container.</li>
+      <li><strong>Strict allowlisting &amp; host scope:</strong> <code>kineti ci</code> fails closed on undeclared command labels. <code>kineti mcp</code> uses stdin/stdout JSON-RPC with no HTTP listener and exposes read-only investigation plus allowlisted evidence recording (<code>undo</code> and <code>saga</code> remain CLI-only). Local MCP has previously been tested only on specific macOS arm64 Codex versions; Cursor and Antigravity remain unverified.</li>
+      <li><strong>Command-argument handling:</strong> Receipts and undo logs record exact command <code>argv</code> without automatic argument redaction. Pass secrets via CI secrets or environment variables—never on the command line or in fixture files.</li>
+    </ul>
+
+    <h2>4. Signatures, Parsers &amp; Honest Limits</h2>
+    <p>Artifact signatures (<code>ML-DSA-87</code> by default, with read-only legacy <code>Ed25519</code> verification) prove record integrity relative to the signing key—never that test assertions are strong or did not fabricate output (<code>independent_assertion_quality_proven: false</code>). Count-aware test parsing covers <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk reports (<code>--parser junit</code> / <code>junit_reports</code>); runners executed with <code>--parser exit-code</code> explicitly record <code>executed: null</code> and <code>count_observed: false</code>.</p>
+    <p>Kineti provides no automatic command interception, kernel sandboxing, protected writes, atomic authorization of later writes, or provider-bill verification. Read the full <a href="https://github.com/therawlogs/kineti/blob/main/SECURITY.md" rel="noopener noreferrer">SECURITY.md</a> in the repository for complete scope details.</p>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="shell-narrow footer-inner">
+    <span>© 2026 Kineti, MIT license, v1.2.0</span>
+    <div class="footer-links">
+      <a href="/">Home</a>
+      <a href="/docs.html">Docs</a>
+      <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
+      <a href="/terms.html">Terms</a>
+      <a href="/privacy.html">Privacy</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

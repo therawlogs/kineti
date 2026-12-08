@@ -611,10 +611,14 @@ summary:focus-visible {
   color: var(--ink);
   overflow-x: auto;
   white-space: nowrap;
+  min-width: 0;
+  flex: 1;
 }
 
 .cmd-copy {
   flex-shrink: 0;
+  min-width: 68px;
+  text-align: center;
   appearance: none;
   border: 1px solid var(--line-strong);
   background: var(--bg);
@@ -631,7 +635,8 @@ summary:focus-visible {
   border-color: var(--ink);
 }
 
-.cmd-copy.is-copied {
+.cmd-copy.is-copied,
+.cmd-copy.is-copied:hover {
   background: var(--pass);
   border-color: var(--pass);
   color: #ffffff;
@@ -668,6 +673,8 @@ summary:focus-visible {
 
 .copy-btn {
   appearance: none;
+  min-width: 62px;
+  text-align: center;
   border: 1px solid #394654;
   background: #222b35;
   color: var(--term-ink);
@@ -684,7 +691,8 @@ summary:focus-visible {
   border-color: #556678;
 }
 
-.copy-btn.is-copied {
+.copy-btn.is-copied,
+.copy-btn.is-copied:hover {
   background: var(--pass);
   border-color: var(--pass);
   color: #ffffff;
@@ -1028,6 +1036,37 @@ td {
   }
   .site-header.nav-ready .nav a {
     padding: 9px 4px;
+  }
+}
+
+@media (max-width: 640px) {
+  .inspector-bar {
+    padding: 10px 12px;
+    gap: 8px 12px;
+  }
+  .inspector-tabs {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    white-space: normal;
+    margin-bottom: 0;
+    gap: 6px;
+    width: 100%;
+  }
+  .inspector-tab {
+    padding: 6px 10px;
+    font-size: 12.5px;
+    line-height: 1.3;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.65);
+  }
+  .inspector-tab[aria-selected="true"] {
+    background: var(--bg);
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .verdict-pill {
+    margin: 0;
   }
 }
 

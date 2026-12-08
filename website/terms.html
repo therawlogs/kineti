@@ -26,6 +26,7 @@
       <a href="/">Home</a>
       <a href="/docs.html">Docs</a>
       <a href="/privacy.html">Privacy</a>
+      <a href="/security.html">Security</a>
     </nav>
   </div>
 </header>
@@ -33,7 +34,7 @@
 <main id="main" class="shell-narrow legal-main">
   <p class="section-label">Open-Core MIT &amp; Pilot Services</p>
   <h1>Terms of Service</h1>
-  <p class="updated">Last Updated: November 23, 2026</p>
+  <p class="updated">Last Updated: December 7, 2026</p>
 
   <div class="legal-card">
     <h2>1. Open-Core MIT Software &amp; Optional Pilot Services</h2>
@@ -47,7 +48,7 @@
     <h2>3. Signatures, Parsers &amp; Host Limits</h2>
     <ul>
       <li>Cryptographic signatures on receipts and <code>kineti-pr-audit-v1</code> bundles prove record integrity relative to the signing key; they do not prove test assertion quality (<code>independent_assertion_quality_proven: false</code>).</li>
-      <li>Built-in count-aware test parsing covers <code>cargo test</code> and multi-suite <code>bun test</code>. Allowlisted polyglot runners executed with <code>--parser exit-code</code> explicitly record <code>count_observed: false</code>.</li>
+      <li>Built-in count-aware test parsing covers <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk reports (<code>--parser junit</code> / <code>junit_reports</code>). Allowlisted polyglot runners executed with <code>--parser exit-code</code> explicitly record <code>executed: null</code> and <code>count_observed: false</code>.</li>
       <li>Native MCP integration has previously been tested only on specific macOS arm64 Codex versions; Cursor and Antigravity remain unverified.</li>
     </ul>
 
@@ -55,7 +56,7 @@
     <p>GitHub Actions, Git hosting platforms, coding agents, and model providers remain governed by their own terms and privacy policies. Runtime state under <code>.kineti/</code> and generated audit bundles reside strictly on your runners or machines; uninstalling Kineti removes only Kineti-owned integration files while leaving your repository history and backups intact. Do not commit runtime state or credentials to Git.</p>
 
     <h2>5. Warranty Disclaimer &amp; Contact</h2>
-    <p>Consistent with the MIT License—and unless explicitly specified in a signed pilot agreement—Kineti software is provided “as is” without warranties of merchantability, fitness for a particular purpose, or uninterrupted operation. For pilot inquiries, email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a>. For private security disclosures, email <a href="mailto:security@getkineti.com">security@getkineti.com</a>.</p>
+    <p>Consistent with the MIT License—and unless explicitly specified in a signed pilot agreement—Kineti software is provided “as is” without warranties of merchantability, fitness for a particular purpose, or uninterrupted operation. For pilot inquiries, email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a>. For private security disclosures, see our <a href="/security.html">Security Policy</a> or email <a href="mailto:security@getkineti.com">security@getkineti.com</a>.</p>
   </div>
 </main>
 
@@ -65,8 +66,9 @@
     <div class="footer-links">
       <a href="/">Home</a>
       <a href="/docs.html">Docs</a>
+      <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
       <a href="/privacy.html">Privacy</a>
-      <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Contact</a>
+      <a href="/security.html">Security</a>
     </div>
   </div>
 </footer>
