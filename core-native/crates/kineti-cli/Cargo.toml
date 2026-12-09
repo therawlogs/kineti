@@ -18,7 +18,7 @@ ed25519-dalek = "=3.0.0"
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
 zeroize = "=1.9.1"
 base64 = "=0.23.1"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 libc = "0.2"
 regex = "=1.13.2"
