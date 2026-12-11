@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Verify release version parity across manifests/docs/website and internal website links."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
+
+
+class LinkAndIdParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refs: list[tuple[str, str]] = []
+        self.ids: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for key, val in attrs:
+            if not val:
+                continue
+            if key == "id":
+                self.ids.add(val)
+            elif key in ("href", "src"):
+                self.refs.append((key, val))
+
+
+def read_text(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+def main() -> int:
+    errors: list[str] = []
+
+    pkg = json.loads(read_text("package.json"))
+    version = pkg.get("version")
+    if not isinstance(version, str) or not version:
+        errors.append("package.json missing string version")
+        version = ""
+
+    cargo_toml = read_text("core-native/Cargo.toml")
+    m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+    if not m:
+        errors.append("core-native/Cargo.toml missing [workspace.package] version")
+    elif version and m.group(1) != version:
+        errors.append(
+            f"core-native/Cargo.toml version ({m.group(1)}) != package.json version ({version})"
+        )
+
+    install_sh = read_text("scripts/install.sh")
+    m = re.search(r'VERSION="\$\{KINETI_VERSION:-([^}]+)\}"', install_sh)
+    if not m:
+        errors.append("scripts/install.sh missing KINETI_VERSION default")
+    elif version and m.group(1) != version:
+        errors.append(
+            f"scripts/install.sh version ({m.group(1)}) != package.json version ({version})"
+        )
+
+    # Active release documents & website pages must match the active version and avoid stale v1.1.0 asset refs.
+    if version:
+        must_contain_version = [
+            "website/index.html",
+            "website/docs.html",
+            "README.md",
+            "docs/PILOT-OFFER-AND-OUTREACH.md",
+        ]
+        for rel in must_contain_version:
+            text = read_text(rel)
+            if version not in text:
+                errors.append(f"{rel} does not reference current version {version}")
+
+        for rel in (
+            "website/index.html",
+            "website/docs.html",
+            "website/terms.html",
+            "website/security.html",
+            "README.md",
+            "docs/PILOT-OFFER-AND-OUTREACH.md",
+        ):
+            text = read_text(rel)
+            if "kineti-1.1.0" in text or "v1.1.0/" in text or "kineti@1.1.0" in text:
+                errors.append(f"{rel} contains stale 1.1.0 release artifact/tag reference")
+            for bad_ver in ("1.0.0", "1.1.0"):
+                if bad_ver == version:
+                    continue
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    if bad_ver in line:
+                        # Allow explicit historical upgrade mentions (e.g. upgrading v1.1.0 portable skill).
+                        low = line.lower()
+                        if "upgrade" in low or "legacy" in low or "prior" in low or "histor" in low:
+                            continue
+                        errors.append(
+                            f"{rel}:{line_no} contains unexpected stale version '{bad_ver}': {line.strip()}"
+                        )
+
+        # Ensure website/terms.html and website/security.html don't carry a mismatched release version.
+        for rel in ("website/terms.html", "website/security.html"):
+            text = read_text(rel)
+            for match in SEMVER_RE.finditer(text):
+                found = match.group(1)
+                if found.startswith("1.") and found != version:
+                    errors.append(f"{rel} contains version {found} != {version}")
+
+    outreach = read_text("docs/PILOT-OFFER-AND-OUTREACH.md")
+    for forbidden in ("Ed25519-signed", "Ed25519 audit packs"):
+        if forbidden in outreach:
+            errors.append(f"docs/PILOT-OFFER-AND-OUTREACH.md contains stale text: {forbidden!r}")
+
+    # Parse website/*.html and verify internal links & anchors resolve inside website/.
+    website_dir = ROOT / "website"
+    html_files = sorted(website_dir.glob("*.html"))
+    parsed_pages: dict[Path, LinkAndIdParser] = {}
+    for html_path in html_files:
+        parser = LinkAndIdParser()
+        parser.feed(html_path.read_text(encoding="utf-8"))
+        parsed_pages[html_path] = parser
+
+    for html_path, parser in parsed_pages.items():
+        rel_src = html_path.relative_to(ROOT)
+        for attr, raw_ref in parser.refs:
+            if raw_ref.startswith(("https://", "http://", "mailto:", "data:", "tel:")):
+                continue
+            if raw_ref.startswith("#"):
+                anchor = raw_ref[1:]
+                if anchor and anchor not in parser.ids:
+                    errors.append(f"{rel_src}: broken same-page anchor #{anchor}")
+                continue
+            path_part, _, frag = raw_ref.partition("#")
+            path_part, _, _query = path_part.partition("?")
+            if not path_part:
+                continue
+            if path_part.startswith("/"):
+                rel_target = path_part.lstrip("/")
+                if rel_target == "":
+                    candidates = [website_dir / "index.html"]
+                else:
+                    candidates = [
+                        website_dir / rel_target,
+                        website_dir / f"{rel_target}.html",
+                        website_dir / rel_target / "index.html",
+                    ]
+            else:
+                candidates = [
+                    (html_path.parent / path_part),
+                    (html_path.parent / f"{path_part}.html"),
+                ]
+
+            resolved = None
+            for cand in candidates:
+                try:
+                    canon = cand.resolve()
+                except OSError:
+                    continue
+                if not canon.is_relative_to(website_dir.resolve()):
+                    continue
+                if canon.is_file():
+                    resolved = canon
+                    break
+            if resolved is None:
+                errors.append(f"{rel_src}: {attr}={raw_ref!r} does not resolve under website/")
+                continue
+            if frag and resolved in parsed_pages and frag not in parsed_pages[resolved].ids:
+                rel_dst = resolved.relative_to(ROOT)
+                errors.append(
+                    f"{rel_src}: {attr}={raw_ref!r} targets missing anchor #{frag} in {rel_dst}"
+                )
+
+    if errors:
+        for err in errors:
+            print(f"check-site-and-docs error: {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"check-site-and-docs OK (version={version}, html_files={len(html_files)}, outreach=verified)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

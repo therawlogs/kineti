@@ -125,6 +125,32 @@
     </div>
   </section>
 
+  <section class="section-band" id="comparison" aria-labelledby="comparison-title">
+    <div class="shell">
+      <h2 id="comparison-title">Why rulesets, CODEOWNERS, and PR review aren’t enough</h2>
+      <div class="two-col">
+        <div>
+          <h3>Vs. GitHub Rulesets &amp; <code>CODEOWNERS</code></h3>
+          <p><code>CODEOWNERS</code> and branch rulesets can protect <code>.github/workflows/</code> and root runner configs, but they cannot look inside regular test files. Unless senior engineers own every single test file in the repository, an AI agent can add <code>it.skip(...)</code>, <code>@Disabled</code>, or <code>t.Skip</code>, delete twenty test functions, or shrink executed tests from 400 to 150 without triggering a <code>CODEOWNERS</code> gate.</p>
+          <ul class="plain-list">
+            <li>Locks test commands, timeouts, parser modes, and required test paths to the protected base-branch <code>.kineti/gate.json</code>.</li>
+            <li>Scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for skip/ignore markers, weakening runner flags, and deleted test functions.</li>
+            <li>Compares executed test counts against protected base-branch baselines (<code>--compare-base</code> or <code>kineti test baseline</code>) so dropped suites fail closed.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>With Linear Reviews &amp; human code review</h3>
+          <p>Most teams drowning in AI PRs also struggle with comprehension, architecture, security, and weak assertions—where review tools such as Linear Diffs and Guided Reviews help humans read the diff. Kineti solves the orthogonal integrity layer before reviewers spend time reading.</p>
+          <ul class="plain-list">
+            <li>Reports strictly <code>"Configured checks passed"</code> and records <code>"independent_assertion_quality_proven": false</code> in every signed <code>kineti-pr-audit-v1</code> bundle.</li>
+            <li>Never claims functional correctness, security, or strong assertions; a test rewritten to <code>assert True</code> still requires human review.</li>
+            <li>Handles deterministic test-tampering and evidence-freshness checks in CI so human reviewers focus on design and edge cases.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="section-band-last" id="rollout" aria-labelledby="rollout-title">
     <div class="shell">
       <div class="two-col">

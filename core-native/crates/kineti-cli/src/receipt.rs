@@ -50,6 +50,25 @@ pub struct Run {
     pub require_pqc_signatures: bool,
 }
 
+/// Supported `--parser` and `.kineti/gate.json` `"parsers"` values.
+pub const SUPPORTED_PARSERS: &[&str] = &[
+    "auto",
+    "cargo",
+    "bun",
+    "junit",
+    "maven",
+    "pytest",
+    "jest",
+    "vitest",
+    "go-test",
+    "exit-code",
+];
+
+/// Return `true` when `mode` is a supported parser name.
+pub fn is_supported_parser(mode: &str) -> bool {
+    SUPPORTED_PARSERS.contains(&mode)
+}
+
 fn unsigned(v: &Value) -> Result<String> {
     let mut v = v.clone();
     v.as_object_mut()
@@ -141,6 +160,10 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
             let mut es = fs::read_dir(p)?.collect::<std::io::Result<Vec<_>>>()?;
             es.sort_by_key(fs::DirEntry::file_name);
             for e in es {
+                let name = e.file_name();
+                if name == ".git" || name == ".kineti" {
+                    continue;
+                }
                 walk(root, &e.path(), out)?;
             }
         } else {
@@ -292,16 +315,407 @@ fn summary_maven(output: &str) -> Option<(u64, u64, u64)> {
     }
     matched.then_some(sum)
 }
+fn strip_ansi(output: &str) -> std::borrow::Cow<'_, str> {
+    if !output.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(output);
+    }
+    let ansi = regex::Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\([A-Z0-9])").unwrap();
+    ansi.replace_all(output, "")
+}
+fn summary_pytest(output: &str) -> Option<(u64, u64, u64)> {
+    let clean = strip_ansi(output);
+    let line_re = regex::Regex::new(
+        r"(?m)^\s*(?:=+\s+)?([^=\r\n]+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?(?:\s+=+)?\s*$",
+    )
+    .unwrap();
+    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    let mut matched = false;
+    let mut sum = (0u64, 0u64, 0u64);
+    for c in line_re.captures_iter(clean.as_ref()) {
+        let body = c[1].trim();
+        let mut line_p = 0u64;
+        let mut line_f = 0u64;
+        let mut line_s = 0u64;
+        let mut has_outcome = false;
+        let mut valid_line = true;
+        for part in body.split(',') {
+            let tok = part.trim();
+            if tok == "no tests ran" {
+                has_outcome = true;
+                continue;
+            }
+            let Some(tc) = tok_re.captures(tok) else {
+                valid_line = false;
+                break;
+            };
+            let n = tc[1].parse::<u64>().ok()?;
+            match &tc[2] {
+                "passed" => {
+                    has_outcome = true;
+                    line_p = line_p.checked_add(n)?;
+                }
+                "failed" | "error" | "errors" => {
+                    has_outcome = true;
+                    line_f = line_f.checked_add(n)?;
+                }
+                "skipped" | "xfailed" => {
+                    has_outcome = true;
+                    line_s = line_s.checked_add(n)?;
+                }
+                "xpassed" => {
+                    has_outcome = true;
+                }
+                "deselected" | "warning" | "warnings" | "rerun" | "reruns" => {}
+                _ => {
+                    valid_line = false;
+                    break;
+                }
+            }
+        }
+        if !valid_line || !has_outcome {
+            continue;
+        }
+        sum.0 = sum.0.checked_add(line_p)?;
+        sum.1 = sum.1.checked_add(line_f)?;
+        sum.2 = sum.2.checked_add(line_s)?;
+        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
+            return None;
+        }
+        matched = true;
+    }
+    matched.then_some(sum)
+}
+fn extract_jest_vitest_json_counts(v: &Value) -> Option<(u64, u64, u64)> {
+    let obj = v.as_object()?;
+    let total = obj.get("numTotalTests")?.as_u64()?;
+    let passed = obj.get("numPassedTests")?.as_u64()?;
+    let failed = obj.get("numFailedTests")?.as_u64()?;
+    let pending = obj
+        .get("numPendingTests")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let todo = obj.get("numTodoTests").and_then(Value::as_u64).unwrap_or(0);
+    let skipped = pending.checked_add(todo)?;
+    let accounted = passed.checked_add(failed)?.checked_add(skipped)?;
+    if accounted > total || total > MAX_SAFE_INT {
+        return None;
+    }
+    Some((passed, failed, skipped))
+}
+fn summary_jest_or_vitest_json(output: &str) -> Option<(u64, u64, u64)> {
+    let clean = strip_ansi(output);
+    let trimmed = clean.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(counts) = extract_jest_vitest_json_counts(&v) {
+                return Some(counts);
+            }
+        }
+    }
+    let text = clean.as_ref();
+    let mut matched = false;
+    let mut sum = (0u64, 0u64, 0u64);
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let line_end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        let line = &rest[..line_end];
+        let leading_ws = line.len() - line.trim_start().len();
+        if line[leading_ws..].starts_with('{') {
+            let start = cursor + leading_ws;
+            let mut de = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+            if let Some(Ok(v)) = de.next() {
+                let consumed = de.byte_offset();
+                if let Some((p, f, s)) = extract_jest_vitest_json_counts(&v) {
+                    sum.0 = sum.0.checked_add(p)?;
+                    sum.1 = sum.1.checked_add(f)?;
+                    sum.2 = sum.2.checked_add(s)?;
+                    if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
+                        return None;
+                    }
+                    matched = true;
+                    cursor = start + consumed.max(1);
+                    continue;
+                }
+            }
+        }
+        cursor += line_end;
+    }
+    matched.then_some(sum)
+}
+fn summary_jest(output: &str) -> Option<(u64, u64, u64)> {
+    if let Some(counts) = summary_jest_or_vitest_json(output) {
+        return Some(counts);
+    }
+    let clean = strip_ansi(output);
+    let line_re = regex::Regex::new(r"(?m)^\s*Tests:\s+(.+?)\s*$").unwrap();
+    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    let mut matched = false;
+    let mut sum = (0u64, 0u64, 0u64);
+    for c in line_re.captures_iter(clean.as_ref()) {
+        let parts: Vec<&str> = c[1].split(',').map(str::trim).collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let Some(last_caps) = tok_re.captures(parts[parts.len() - 1]) else {
+            continue;
+        };
+        if &last_caps[2] != "total" {
+            continue;
+        }
+        let total = last_caps[1].parse::<u64>().ok()?;
+        let mut line_p = 0u64;
+        let mut line_f = 0u64;
+        let mut line_s = 0u64;
+        let mut valid = true;
+        for part in &parts[..parts.len() - 1] {
+            let Some(tc) = tok_re.captures(part) else {
+                valid = false;
+                break;
+            };
+            let n = tc[1].parse::<u64>().ok()?;
+            match &tc[2] {
+                "passed" => line_p = line_p.checked_add(n)?,
+                "failed" => line_f = line_f.checked_add(n)?,
+                "skipped" | "pending" | "todo" | "disabled" => {
+                    line_s = line_s.checked_add(n)?;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let accounted = line_p.checked_add(line_f)?.checked_add(line_s)?;
+        if accounted > total || total > MAX_SAFE_INT {
+            return None;
+        }
+        sum.0 = sum.0.checked_add(line_p)?;
+        sum.1 = sum.1.checked_add(line_f)?;
+        sum.2 = sum.2.checked_add(line_s)?;
+        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
+            return None;
+        }
+        matched = true;
+    }
+    matched.then_some(sum)
+}
+fn summary_vitest(output: &str) -> Option<(u64, u64, u64)> {
+    if let Some(counts) = summary_jest_or_vitest_json(output) {
+        return Some(counts);
+    }
+    let clean = strip_ansi(output);
+    let line_re = regex::Regex::new(r"(?m)^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$").unwrap();
+    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    let mut matched = false;
+    let mut sum = (0u64, 0u64, 0u64);
+    for c in line_re.captures_iter(clean.as_ref()) {
+        let total = c[2].parse::<u64>().ok()?;
+        let parts: Vec<&str> = c[1].split('|').map(str::trim).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mut line_p = 0u64;
+        let mut line_f = 0u64;
+        let mut line_s = 0u64;
+        let mut valid = true;
+        for part in parts {
+            let Some(tc) = tok_re.captures(part) else {
+                valid = false;
+                break;
+            };
+            let n = tc[1].parse::<u64>().ok()?;
+            match &tc[2] {
+                "passed" => line_p = line_p.checked_add(n)?,
+                "failed" => line_f = line_f.checked_add(n)?,
+                "skipped" | "todo" | "disabled" => {
+                    line_s = line_s.checked_add(n)?;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let accounted = line_p.checked_add(line_f)?.checked_add(line_s)?;
+        if accounted > total || total > MAX_SAFE_INT {
+            return None;
+        }
+        sum.0 = sum.0.checked_add(line_p)?;
+        sum.1 = sum.1.checked_add(line_f)?;
+        sum.2 = sum.2.checked_add(line_s)?;
+        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
+            return None;
+        }
+        matched = true;
+    }
+    matched.then_some(sum)
+}
+fn summary_go_test(output: &str) -> Option<(u64, u64, u64)> {
+    let clean = strip_ansi(output);
+    let mut saw_go_json = false;
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut skipped = 0u64;
+    let mut build_failures = 0u64;
+    let mut pkg_test_failures: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut failed_packages: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for line in clean.as_ref().lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let Some(action) = obj.get("Action").and_then(Value::as_str) else {
+            continue;
+        };
+        let valid_action = matches!(
+            action,
+            "start"
+                | "run"
+                | "output"
+                | "pause"
+                | "cont"
+                | "pass"
+                | "fail"
+                | "skip"
+                | "bench"
+                | "build-output"
+                | "build-fail"
+        );
+        if !valid_action {
+            continue;
+        }
+        if action == "build-fail" {
+            if obj
+                .get("ImportPath")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || obj
+                    .get("Package")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                saw_go_json = true;
+                build_failures = build_failures.checked_add(1)?;
+            }
+            continue;
+        }
+        let Some(pkg) = obj
+            .get("Package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            if action == "build-output"
+                && obj
+                    .get("ImportPath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                saw_go_json = true;
+            }
+            continue;
+        };
+        saw_go_json = true;
+        let test_name = obj
+            .get("Test")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        match (action, test_name) {
+            ("pass", Some(_)) => passed = passed.checked_add(1)?,
+            ("fail", Some(_)) => {
+                failed = failed.checked_add(1)?;
+                pkg_test_failures.insert(pkg.to_owned());
+            }
+            ("skip", Some(_)) => skipped = skipped.checked_add(1)?,
+            ("fail", None) => {
+                failed_packages.insert(pkg.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    if saw_go_json {
+        for pkg in failed_packages {
+            if !pkg_test_failures.contains(&pkg) {
+                failed = failed.checked_add(1)?;
+            }
+        }
+        failed = failed.checked_add(build_failures)?;
+        if passed > MAX_SAFE_INT || failed > MAX_SAFE_INT || skipped > MAX_SAFE_INT {
+            return None;
+        }
+        return (passed > 0 || failed > 0 || skipped > 0).then_some((passed, failed, skipped));
+    }
+
+    let pkg_re = regex::Regex::new(
+        r"(?m)^(ok|FAIL|\?)\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|\[no test files\]|\[build failed\]|\[setup failed\])",
+    )
+    .unwrap();
+    let test_re = regex::Regex::new(r"(?m)^\s*---\s+(PASS|FAIL|SKIP):\s+\S+").unwrap();
+    let mut saw_pkg = false;
+    let mut pkg_failed = false;
+    for c in pkg_re.captures_iter(clean.as_ref()) {
+        saw_pkg = true;
+        if &c[1] == "FAIL" {
+            pkg_failed = true;
+        }
+    }
+    if !saw_pkg {
+        return None;
+    }
+    let mut saw_test = false;
+    for c in test_re.captures_iter(clean.as_ref()) {
+        saw_test = true;
+        match &c[1] {
+            "PASS" => passed = passed.checked_add(1)?,
+            "FAIL" => failed = failed.checked_add(1)?,
+            "SKIP" => skipped = skipped.checked_add(1)?,
+            _ => {}
+        }
+    }
+    if !saw_test {
+        return None;
+    }
+    if pkg_failed && failed == 0 {
+        failed = failed.checked_add(1)?;
+    }
+    if passed > MAX_SAFE_INT || failed > MAX_SAFE_INT || skipped > MAX_SAFE_INT {
+        return None;
+    }
+    Some((passed, failed, skipped))
+}
 fn summary(output: &str, parser: &str) -> Option<(u64, u64, u64)> {
     match parser {
         "cargo" => summary_cargo(output),
         "bun" => summary_bun(output),
         "junit" => summary_junit(output),
         "maven" => summary_maven(output),
+        "pytest" => summary_pytest(output),
+        "jest" => summary_jest(output),
+        "vitest" => summary_vitest(output),
+        "go-test" => summary_go_test(output),
         "auto" => summary_cargo(output)
             .or_else(|| summary_bun(output))
             .or_else(|| summary_junit(output))
-            .or_else(|| summary_maven(output)),
+            .or_else(|| summary_maven(output))
+            .or_else(|| summary_go_test(output))
+            .or_else(|| summary_pytest(output))
+            .or_else(|| summary_jest(output))
+            .or_else(|| summary_vitest(output)),
         _ => None,
     }
 }
@@ -1139,7 +1553,7 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         } else {
             opts.parser.as_str()
         };
-        if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&parser_mode) {
+        if !is_supported_parser(parser_mode) {
             return store::fail(2, format!("invalid parser: {parser_mode}"));
         }
         if opts.min_passed.is_some_and(|n| n == 0 || n > MAX_SAFE_INT) {
@@ -1608,7 +2022,7 @@ fn parse_policy_parser(policy: &Value, label: &str) -> Result<Option<String>> {
     let mode = v
         .as_str()
         .ok_or_else(|| Error(2, "gate.json parser entry must be a string".into()))?;
-    if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&mode) {
+    if !is_supported_parser(mode) {
         return store::fail(2, format!("invalid configured parser: {mode}"));
     }
     Ok(Some(mode.to_owned()))
@@ -3176,5 +3590,161 @@ mod parser_and_signing_tests {
             }
         });
         assert_eq!(receipt_executed_count(&exit_only), None);
+    }
+
+    #[test]
+    fn summary_parses_pytest_jest_vitest_and_go_test_with_strict_guards() {
+        // pytest: standard, decorated banner, mixed outcomes, ANSI colors, multi-run, no-tests-ran, invalid prose.
+        assert_eq!(summary("12 passed in 0.42s\n", "pytest"), Some((12, 0, 0)));
+        assert_eq!(
+            summary("==== 12 passed in 0.42s (0:00:01) ====\n", "pytest"),
+            Some((12, 0, 0))
+        );
+        assert_eq!(
+            summary(
+                "=== 3 passed, 1 failed, 2 errors, 1 skipped, 1 xfailed, 1 xpassed, 4 deselected, 2 warnings, 1 rerun in 1.25s ===\n",
+                "pytest"
+            ),
+            Some((3, 3, 2))
+        );
+        assert_eq!(
+            summary(
+                "\x1b[32m=== 5 passed, 1 warning in 0.12s ===\x1b[0m\n",
+                "pytest"
+            ),
+            Some((5, 0, 0))
+        );
+        assert_eq!(
+            summary(
+                "====== 3 passed in 0.10s ======\n====== 4 passed, 1 failed in 0.20s ======\n",
+                "pytest"
+            ),
+            Some((7, 1, 0))
+        );
+        assert_eq!(
+            summary("=== no tests ran in 0.01s ===\n", "pytest"),
+            Some((0, 0, 0))
+        );
+        assert_eq!(summary("finished 3 tasks in 1.0s\n", "pytest"), None);
+
+        // jest: text, mixed outcomes, ANSI colors, pure JSON, banner + JSON, count mismatch rejection.
+        assert_eq!(
+            summary("Tests:       12 passed, 12 total\n", "jest"),
+            Some((12, 0, 0))
+        );
+        assert_eq!(
+            summary(
+                "\x1b[1mTests:\x1b[22m 1 failed, 2 skipped, 1 pending, 1 todo, 8 passed, 13 total\n",
+                "jest"
+            ),
+            Some((8, 1, 4))
+        );
+        assert_eq!(
+            summary(
+                r#"{"numTotalTests":10,"numPassedTests":7,"numFailedTests":1,"numPendingTests":1,"numTodoTests":1}"#,
+                "jest"
+            ),
+            Some((7, 1, 2))
+        );
+        assert_eq!(
+            summary(
+                "PASS src/app.test.ts\n{\"numTotalTests\":4,\"numPassedTests\":4,\"numFailedTests\":0}\n",
+                "jest"
+            ),
+            Some((4, 0, 0))
+        );
+        assert_eq!(
+            summary("Tests: 3 passed, 1 failed, 2 total\n", "jest"),
+            None
+        );
+        assert_eq!(
+            summary(
+                r#"{"numTotalTests":3,"numPassedTests":3,"numFailedTests":1}"#,
+                "jest"
+            ),
+            None
+        );
+
+        // vitest: pipe-delimited text, ANSI colors, JSON reporter, mismatch rejection.
+        assert_eq!(
+            summary("      Tests  14 passed (14)\n", "vitest"),
+            Some((14, 0, 0))
+        );
+        assert_eq!(
+            summary(
+                "\x1b[32m Tests \x1b[39m 1 failed | 2 passed | 3 skipped | 1 todo (7)\n",
+                "vitest"
+            ),
+            Some((2, 1, 4))
+        );
+        assert_eq!(
+            summary(
+                "RUN v2.1.0\n{\"numTotalTests\":6,\"numPassedTests\":5,\"numFailedTests\":0,\"numPendingTests\":1}\n",
+                "vitest"
+            ),
+            Some((5, 0, 1))
+        );
+        assert_eq!(summary("Tests  4 passed (2)\n", "vitest"), None);
+
+        // go-test: -json NDJSON (including package fail without Test field & build-fail) + -v text fallback.
+        let go_json = "\
+{\"Action\":\"run\",\"Package\":\"example.com/a\",\"Test\":\"TestAlpha\"}\n\
+{\"Action\":\"pass\",\"Package\":\"example.com/a\",\"Test\":\"TestAlpha\"}\n\
+{\"Action\":\"run\",\"Package\":\"example.com/a\",\"Test\":\"TestSkip\"}\n\
+{\"Action\":\"skip\",\"Package\":\"example.com/a\",\"Test\":\"TestSkip\"}\n\
+{\"Action\":\"pass\",\"Package\":\"example.com/a\"}\n\
+{\"Action\":\"fail\",\"Package\":\"example.com/b\"}\n\
+{\"ImportPath\":\"example.com/c\",\"Action\":\"build-fail\"}\n";
+        assert_eq!(summary(go_json, "go-test"), Some((1, 2, 1)));
+
+        let go_verbose = "\
+=== RUN   TestOne\n\
+--- PASS: TestOne (0.00s)\n\
+=== RUN   TestTwo\n\
+--- FAIL: TestTwo (0.01s)\n\
+=== RUN   TestThree\n\
+--- SKIP: TestThree (0.00s)\n\
+FAIL\texample.com/pkg\t0.02s\n";
+        assert_eq!(summary(go_verbose, "go-test"), Some((1, 1, 1)));
+
+        // Verbose Go output missing package summary line (`ok`/`FAIL ...`) must not match.
+        assert_eq!(
+            summary("=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n", "go-test"),
+            None
+        );
+
+        // `auto` dispatch handles all four new formats without matching random prose.
+        assert_eq!(summary("6 passed in 0.11s\n", "auto"), Some((6, 0, 0)));
+        assert_eq!(
+            summary("Tests: 9 passed, 9 total\n", "auto"),
+            Some((9, 0, 0))
+        );
+        assert_eq!(summary("Tests  7 passed (7)\n", "auto"), Some((7, 0, 0)));
+        assert_eq!(summary(go_json, "auto"), Some((1, 2, 1)));
+        assert_eq!(summary("all checks ok in 0.5s\n", "auto"), None);
+
+        // End-to-end receipt::run with explicit pytest parser records executed counts cleanly.
+        let f = Fixture::new();
+        let rec = run(
+            &f.0,
+            Run {
+                label: "py-unit".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '==== 3 passed in 0.02s ====\\n'".into(),
+                ],
+                tests: vec!["test.txt".into()],
+                timeout: 10,
+                kind: "test".into(),
+                parser: "pytest".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec["verification"]["count_observed"], true);
+        assert_eq!(rec["verification"]["passed"], 3);
+        assert_eq!(rec["verification"]["executed"], 3);
+        check(&f.0, "py-unit", 60, None).unwrap();
     }
 }
