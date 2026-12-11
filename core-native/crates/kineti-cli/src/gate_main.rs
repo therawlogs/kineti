@@ -115,13 +115,13 @@ fn help() -> Value {
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
-        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "key" => "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
-        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
+        "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -333,6 +333,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--baseline",
                     "--base-executed",
                     "--trusted-baseline-key",
+                    "--override-evidence",
                 ],
                 &[
                     "--run",
@@ -343,6 +344,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--require-ci",
                     "--allow-local-reuse",
                     "--compare-base",
+                    "--linear-risk-score",
                 ],
             )?;
             if a.separator {
@@ -435,6 +437,8 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     compare_base: a.yes("--compare-base"),
                     trusted_baseline_key,
                     require_pqc_signatures: a.yes("--require-pqc-signatures"),
+                    override_evidence_path: a.one("--override-evidence")?.map(PathBuf::from),
+                    linear_risk_score: a.yes("--linear-risk-score"),
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {

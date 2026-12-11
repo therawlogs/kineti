@@ -34,6 +34,14 @@ inputs:
     description: Set to 'true' to explicitly permit net test-function deletions or executed test-count drops below baseline.
     required: false
     default: 'false'
+  resolve-pr-overrides:
+    description: Set to 'true' to fetch pull request reviews from the GitHub REST API and evaluate base-branch .kineti/gate.json overrides rules fail-closed.
+    required: false
+    default: 'false'
+  github-token:
+    description: GitHub token with pull-requests:read used only when resolve-pr-overrides is 'true'.
+    required: false
+    default: ${{ github.token }}
   baseline:
     description: Optional path to a kineti-test-baseline-v1 JSON file exported from main for executed test-count comparison.
     required: false
@@ -78,6 +86,10 @@ inputs:
     description: Set to 'true' to append the generated Markdown PR summary to GITHUB_STEP_SUMMARY.
     required: false
     default: 'true'
+  linear-risk-score:
+    description: Set to 'true' to embed an opt-in Linear Reviews riskScore HTML comment block in summary-out (emits levels 2-4 only; never emits level 1).
+    required: false
+    default: 'false'
 
 outputs:
   verdict:
@@ -179,6 +191,13 @@ runs:
         GITHUB_CURRENT_REF_NAME: ${{ github.ref_name }}
         INPUT_ALLOW_POLICY_CHANGE: ${{ inputs.allow-policy-change }}
         INPUT_ALLOW_TEST_REDUCTION: ${{ inputs.allow-test-reduction }}
+        INPUT_RESOLVE_PR_OVERRIDES: ${{ inputs.resolve-pr-overrides }}
+        INPUT_LINEAR_RISK_SCORE: ${{ inputs.linear-risk-score }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_EVENT_PATH: ${{ github.event_path }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        KINETI_GH_TOKEN: ${{ inputs.github-token }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_BASE_EXECUTED: ${{ inputs.base-executed }}
         INPUT_COMPARE_BASE: ${{ inputs.compare-base }}
@@ -261,6 +280,17 @@ runs:
           echo "::error::write-step-summary must be 'true' or 'false'." >&2
           exit 2
         fi
+        if [[ "$INPUT_RESOLVE_PR_OVERRIDES" != "true" && "$INPUT_RESOLVE_PR_OVERRIDES" != "false" ]]; then
+          echo "::error::resolve-pr-overrides must be 'true' or 'false'." >&2
+          exit 2
+        fi
+        if [[ "$INPUT_LINEAR_RISK_SCORE" != "true" && "$INPUT_LINEAR_RISK_SCORE" != "false" ]]; then
+          echo "::error::linear-risk-score must be 'true' or 'false'." >&2
+          exit 2
+        fi
+        if [[ "$INPUT_RESOLVE_PR_OVERRIDES" != "true" ]]; then
+          unset KINETI_GH_TOKEN
+        fi
 
         for out_val in "$AUDIT_OUT" "$SUMMARY_OUT"; do
           if [[ -z "$out_val" || "$out_val" == -* || "$out_val" == *$'\n'* || "$out_val" == *$'\r'* ]]; then
@@ -330,6 +360,135 @@ runs:
           echo "::error::Unable to resolve head-ref '$HEAD_REF'." >&2
           exit 2
         fi
+        WORKSPACE_HEAD_SHA="$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)"
+        if [[ "$WORKSPACE_HEAD_SHA" != "$HEAD_SHA" && ( "$GITHUB_EVENT_NAME" == "pull_request_review" || "$INPUT_RESOLVE_PR_OVERRIDES" == "true" ) ]]; then
+          echo "::error::Checked-out HEAD ($WORKSPACE_HEAD_SHA) must match head-ref ($HEAD_SHA) for ${GITHUB_EVENT_NAME:-event} / resolve-pr-overrides. Pass 'ref: \${{ github.event.pull_request.head.sha }}' to actions/checkout." >&2
+          exit 2
+        fi
+        if [[ "$GITHUB_EVENT_NAME" == "pull_request_review" ]]; then
+          if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "$GITHUB_EVENT_PATH" ]]; then
+            echo "::error::GITHUB_EVENT_PATH is required on pull_request_review events." >&2
+            exit 2
+          fi
+          REVIEW_EVENT_HEAD_SHA="$(jq -r '(.pull_request.head.sha // "") | if type == "string" then . else "" end' "$GITHUB_EVENT_PATH")"
+          if [[ -z "$REVIEW_EVENT_HEAD_SHA" ]]; then
+            echo "::error::pull_request_review payload missing pull_request.head.sha." >&2
+            exit 2
+          fi
+          HEAD_SHA_LC="$(printf '%s' "$HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          EVENT_SHA_LC="$(printf '%s' "$REVIEW_EVENT_HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$HEAD_SHA_LC" != "$EVENT_SHA_LC" ]]; then
+            echo "::error::pull_request_review defaults actions/checkout to the base branch. Pass 'ref: \${{ github.event.pull_request.head.sha }}' to actions/checkout (head-ref=$HEAD_SHA, pull_request.head.sha=$REVIEW_EVENT_HEAD_SHA)." >&2
+            exit 2
+          fi
+        fi
+
+        OVERRIDE_EVIDENCE_FILE=""
+        if [[ "$INPUT_RESOLVE_PR_OVERRIDES" == "true" ]]; then
+          if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "$GITHUB_EVENT_PATH" ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::GITHUB_EVENT_PATH is required when resolve-pr-overrides is 'true'." >&2
+            exit 2
+          fi
+          if ! command -v curl >/dev/null 2>&1; then
+            unset KINETI_GH_TOKEN
+            echo "::error::curl is required when resolve-pr-overrides is 'true'." >&2
+            exit 2
+          fi
+          PR_NUMBER="$(jq -r '(.pull_request.number // empty) | if (type == "number" and . > 0 and floor == .) then tostring else "" end' "$GITHUB_EVENT_PATH")"
+          PR_AUTHOR="$(jq -r '(.pull_request.user.login // "") | if type == "string" then . else "" end' "$GITHUB_EVENT_PATH")"
+          EVENT_HEAD_SHA="$(jq -r '(.pull_request.head.sha // "") | if type == "string" then . else "" end' "$GITHUB_EVENT_PATH")"
+          if [[ -z "$PR_NUMBER" || -z "$PR_AUTHOR" || ! "$EVENT_HEAD_SHA" =~ ^[0-9a-fA-F]{40,64}$ ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::resolve-pr-overrides requires a pull_request event payload with pull_request.number, pull_request.user.login, and pull_request.head.sha." >&2
+            exit 2
+          fi
+          HEAD_SHA_LC="$(printf '%s' "$HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          EVENT_SHA_LC="$(printf '%s' "$EVENT_HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$HEAD_SHA_LC" != "$EVENT_SHA_LC" ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::resolve-pr-overrides requires checking out pull_request.head.sha ('ref: \${{ github.event.pull_request.head.sha }}') so reviews bind to the tested commit ($HEAD_SHA != $EVENT_HEAD_SHA)." >&2
+            exit 2
+          fi
+          if [[ -z "${GITHUB_REPOSITORY:-}" || ! "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::Invalid or missing GITHUB_REPOSITORY for resolve-pr-overrides." >&2
+            exit 2
+          fi
+          API_URL="${GITHUB_API_URL%/}"
+          if [[ -z "$API_URL" || ! "$API_URL" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::GITHUB_API_URL must be a valid https:// URL when resolve-pr-overrides is 'true'." >&2
+            exit 2
+          fi
+          if [[ -z "${KINETI_GH_TOKEN:-}" ]]; then
+            unset KINETI_GH_TOKEN
+            echo "::error::github-token is required when resolve-pr-overrides is 'true'." >&2
+            exit 2
+          fi
+
+          CURL_HDR="$WORK_TMP/gh-auth.cfg"
+          (umask 077 && printf 'header = "Authorization: Bearer %s"\n' "$KINETI_GH_TOKEN" > "$CURL_HDR")
+          unset KINETI_GH_TOKEN
+
+          PAGES_FILE="$WORK_TMP/override-review-pages.json"
+          : > "$PAGES_FILE"
+          PAGE=1
+          while true; do
+            PAGE_OUT="$WORK_TMP/override-reviews-page-${PAGE}.json"
+            if ! curl --proto '=https' --tlsv1.2 -fsSL \
+              -K "$CURL_HDR" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100&page=${PAGE}" \
+              -o "$PAGE_OUT"; then
+              rm -f "$CURL_HDR"
+              echo "::error::Failed to fetch pull request reviews from GitHub REST API (fail-closed)." >&2
+              exit 3
+            fi
+            if ! jq -e 'type == "array"' "$PAGE_OUT" >/dev/null 2>&1; then
+              rm -f "$CURL_HDR"
+              echo "::error::GitHub pull request reviews API returned a non-array payload." >&2
+              exit 3
+            fi
+            cat "$PAGE_OUT" >> "$PAGES_FILE"
+            printf '\n' >> "$PAGES_FILE"
+            PAGE_COUNT="$(jq -r 'length' "$PAGE_OUT")"
+            if [[ "$PAGE_COUNT" -lt 100 ]]; then
+              break
+            fi
+            PAGE=$((PAGE + 1))
+            if [[ "$PAGE" -gt 50 ]]; then
+              rm -f "$CURL_HDR"
+              echo "::error::Exceeded 50 pages fetching pull request reviews." >&2
+              exit 3
+            fi
+          done
+          rm -f "$CURL_HDR"
+
+          OVERRIDE_EVIDENCE_FILE="$WORK_TMP/override-evidence.json"
+          jq -s \
+            --arg head_sha "$HEAD_SHA" \
+            --arg pr_author "$PR_AUTHOR" \
+            --argjson pr_number "$PR_NUMBER" \
+            '{
+              schema: "kineti-override-evidence-v1",
+              pr_number: $pr_number,
+              head_sha: $head_sha,
+              pr_author: $pr_author,
+              reviews: [
+                (add // [])[] | {
+                  id: .id,
+                  reviewer: (.user.login // ""),
+                  state: (.state // ""),
+                  commit_id: (.commit_id // ""),
+                  submitted_at: (.submitted_at // null),
+                  body: (.body // "")
+                }
+              ]
+            }' "$PAGES_FILE" > "$OVERRIDE_EVIDENCE_FILE"
+        fi
+        unset KINETI_GH_TOKEN
 
         BASE_TREE_LINE="$(git ls-tree "$BASE_SHA" -- .kineti/gate.json)"
         if [[ -z "$BASE_TREE_LINE" ]]; then
@@ -365,6 +524,12 @@ runs:
           --audit-out "$AUDIT_OUT"
           --summary-out "$SUMMARY_OUT"
         )
+        if [[ -n "$OVERRIDE_EVIDENCE_FILE" ]]; then
+          PREFLIGHT_CMD+=(--override-evidence "$OVERRIDE_EVIDENCE_FILE")
+        fi
+        if [[ "$INPUT_LINEAR_RISK_SCORE" == "true" ]]; then
+          PREFLIGHT_CMD+=(--linear-risk-score)
+        fi
         if [[ "$INPUT_ALLOW_POLICY_CHANGE" == "true" ]]; then
           PREFLIGHT_CMD+=(--allow-policy-change)
         fi
@@ -532,7 +697,8 @@ runs:
               if [[ -n "$INPUT_TRUSTED_BASELINE_KEY" ]]; then
                 CI_CMD+=(--trusted-baseline-key "$INPUT_TRUSTED_BASELINE_KEY")
               fi
-              if [[ "$INPUT_ALLOW_TEST_REDUCTION" == "true" && ( -n "$INPUT_BASELINE" || "${#BASE_EXECUTED_ARGS[@]}" -gt 0 || "$REQUIRE_BASELINE" == "true" ) ]]; then
+              PREFLIGHT_TEST_REDUCTION_ALLOWED="$(jq -r '(.test_counts.test_reduction_allowed // false) | tostring' "$AUDIT_OUT" 2>/dev/null || echo false)"
+              if [[ ( "$INPUT_ALLOW_TEST_REDUCTION" == "true" || "$PREFLIGHT_TEST_REDUCTION_ALLOWED" == "true" ) && ( -n "$INPUT_BASELINE" || "${#BASE_EXECUTED_ARGS[@]}" -gt 0 || "$REQUIRE_BASELINE" == "true" ) ]]; then
                 CI_CMD+=(--allow-test-reduction)
               fi
               if [[ "$INPUT_REQUIRE_PQC_SIGNATURES" == "true" ]]; then
@@ -577,6 +743,12 @@ runs:
         fi
         if [[ -n "$INPUT_TRUSTED_BASELINE_KEY" ]]; then
           PR_CMD+=(--trusted-baseline-key "$INPUT_TRUSTED_BASELINE_KEY")
+        fi
+        if [[ -n "$OVERRIDE_EVIDENCE_FILE" ]]; then
+          PR_CMD+=(--override-evidence "$OVERRIDE_EVIDENCE_FILE")
+        fi
+        if [[ "$INPUT_LINEAR_RISK_SCORE" == "true" ]]; then
+          PR_CMD+=(--linear-risk-score)
         fi
         if [[ "$INPUT_ALLOW_POLICY_CHANGE" == "true" ]]; then
           PR_CMD+=(--allow-policy-change)
