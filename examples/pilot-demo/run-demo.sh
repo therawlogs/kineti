@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kineti 1.0 — Self-Contained Offline AI-PR Gate Demo
+# Kineti — Self-Contained Offline AI-PR Gate Demo
 # Runs 4 scenes in a disposable temporary Git repository with zero network access:
 #   Scene 1 (Blocked, exit 1): PR weakens base-branch .kineti/gate.json
 #   Scene 2 (Blocked, exit 1): PR adds @pytest.mark.skip / it.skip / #[ignore] and deletes a test
@@ -70,6 +70,8 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 2
 fi
 
+BIN_VERSION="$("$BIN_PATH" --version | python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["version"])')"
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kineti-pilot-demo.XXXXXX")"
 WORK_DIR="$TMP_DIR/repo"
 DEMO_HOME="$TMP_DIR/home"
@@ -81,7 +83,7 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$WORK_DIR/.kineti" "$WORK_DIR/src/legacy" "$WORK_DIR/tests" "$DEMO_HOME"
 
-banner "Kineti 1.0 Offline AI-PR Gate Demo (Zero Network Calls)"
+banner "Kineti ${BIN_VERSION} Offline AI-PR Gate Demo (Zero Network Calls)"
 printf 'Executable : %s\n' "$BIN_PATH"
 printf 'Workspace  : disposable temp repo (auto-cleaned on exit)\n'
 
@@ -200,7 +202,7 @@ git commit -q -m "chore: establish protected base branch and kineti gate policy"
 
 # Initialize local runtime state using an isolated HOME so host configs are untouched.
 env -u CODEX_HOME HOME="$DEMO_HOME" \
-  "$BIN_PATH" init --goal "Kineti 1.0 offline AI-PR gate demo" --apply >/dev/null
+  "$BIN_PATH" init --goal "Kineti ${BIN_VERSION} offline AI-PR gate demo" --apply >/dev/null
 
 # ------------------------------------------------------------------------------
 # SCENE 1 (Blocked): AI PR weakens base-branch .kineti/gate.json

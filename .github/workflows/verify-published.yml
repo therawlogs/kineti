@@ -7,7 +7,6 @@ on:
         description: "Published version to verify (e.g. 1.2.0)"
         type: string
         required: true
-        default: "1.2.0"
       expected_cargo_sha256:
         description: "Exact separately approved SHA-256 of kineti-cli-<version>.crate"
         type: string
@@ -79,7 +78,7 @@ jobs:
           for name in ["HOME", "CODEX_HOME", "CARGO_HOME", "npm_config_cache"]:
               Path(env[name]).mkdir(parents=True, exist_ok=True)
           work = Path(os.environ["RUNNER_TEMP"]) / f"kineti-published-{ver}-acceptance"
-          argv = [sys.executable, "scripts/accept-native-install.py", "--published-registry", "--artifacts", f".kineti/published-{ver}/packages",
+          argv = [sys.executable, "scripts/accept-native-install.py", "--published-registry", "--version", ver, "--artifacts", f".kineti/published-{ver}/packages",
                   "--expected-cargo-sha256", os.environ["EXPECTED_CARGO_SHA256"], "--expected-npm-sha256", os.environ["EXPECTED_NPM_SHA256"],
                   "--target", os.environ["TARGET_KEY"], "--rust-target", os.environ["RUST_TARGET"], "--work-root", str(work)]
           subprocess.run(argv, env=env, check=True, timeout=1500)

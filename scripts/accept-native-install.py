@@ -13,10 +13,7 @@ import tarfile
 import urllib.parse
 import urllib.request
 
-VERSION = "1.2.0"
-
-
-def fetch_published_archives(destination, cargo_sha256, npm_sha256):
+def fetch_published_archives(destination, version, cargo_sha256, npm_sha256):
     """Read fixed registries only and retain exact approved bytes before installs."""
     class RegistryRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, request, response, code, message, headers, location):
@@ -28,27 +25,27 @@ def fetch_published_archives(destination, cargo_sha256, npm_sha256):
     opener = urllib.request.build_opener(RegistryRedirects())
 
     def fetch(url):
-        request = urllib.request.Request(url, headers={"User-Agent": "Kineti-published-acceptance/" + VERSION})
+        request = urllib.request.Request(url, headers={"User-Agent": "Kineti-published-acceptance/" + version})
         with opener.open(request, timeout=60) as response:
             raw = response.read(20_000_001)
         if len(raw) > 20_000_000:
             raise RuntimeError("Published archive response exceeds the acceptance download bound")
         return raw
 
-    cargo_metadata = json.loads(fetch("https://crates.io/api/v1/crates/kineti-cli/" + VERSION))
-    npm_metadata = json.loads(fetch("https://registry.npmjs.org/kineti/" + VERSION))
-    assert cargo_metadata["version"]["num"] == VERSION
+    cargo_metadata = json.loads(fetch("https://crates.io/api/v1/crates/kineti-cli/" + version))
+    npm_metadata = json.loads(fetch("https://registry.npmjs.org/kineti/" + version))
+    assert cargo_metadata["version"]["num"] == version
     assert cargo_metadata["version"]["checksum"] == cargo_sha256
-    assert npm_metadata["name"] == "kineti" and npm_metadata["version"] == VERSION
-    npm_url = "https://registry.npmjs.org/kineti/-/kineti-" + VERSION + ".tgz"
+    assert npm_metadata["name"] == "kineti" and npm_metadata["version"] == version
+    npm_url = "https://registry.npmjs.org/kineti/-/kineti-" + version + ".tgz"
     assert npm_metadata["dist"]["tarball"] == npm_url
     if destination.exists() and any(destination.iterdir()):
         raise RuntimeError("Published download directory already contains evidence; preserve before rerun")
     destination.mkdir(parents=True, exist_ok=True)
     sums = {}
     for name, url, expected in [
-        ("kineti-cli-" + VERSION + ".crate", "https://crates.io/api/v1/crates/kineti-cli/" + VERSION + "/download", cargo_sha256),
-        ("kineti-" + VERSION + ".tgz", npm_url, npm_sha256),
+        ("kineti-cli-" + version + ".crate", "https://crates.io/api/v1/crates/kineti-cli/" + version + "/download", cargo_sha256),
+        ("kineti-" + version + ".tgz", npm_url, npm_sha256),
     ]:
         raw = fetch(url)
         if hashlib.sha256(raw).hexdigest() != expected:
@@ -57,7 +54,7 @@ def fetch_published_archives(destination, cargo_sha256, npm_sha256):
             output.write(raw)
         sums[name] = expected
     (destination / "SHA256SUMS.json").write_text(json.dumps(sums, indent=2) + "\n")
-    (destination / "registry-metadata.json").write_text(json.dumps({"version": VERSION, "cargo_checksum": cargo_sha256,
+    (destination / "registry-metadata.json").write_text(json.dumps({"version": version, "cargo_checksum": cargo_sha256,
         "npm_tarball": npm_url, "npm_archive_sha256": npm_sha256, "provider_billing_verified": False}, indent=2) + "\n")
 
 parser = argparse.ArgumentParser()
@@ -65,11 +62,15 @@ parser.add_argument("--artifacts", required=True)
 parser.add_argument("--target", required=True)
 parser.add_argument("--rust-target", required=True)
 parser.add_argument("--work-root")
+parser.add_argument("--version")
 parser.add_argument("--published-registry", action="store_true")
 parser.add_argument("--expected-cargo-sha256")
 parser.add_argument("--expected-npm-sha256")
 options = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
+VERSION = options.version or json.loads((root / "package.json").read_text())["version"]
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", VERSION):
+    parser.error("invalid release version: " + str(VERSION))
 artifacts = Path(options.artifacts).resolve()
 expected_hosts = {"linux-x64": ("Linux", "x86_64"), "linux-arm64": ("Linux", "aarch64"),
                   "darwin-x64": ("Darwin", "x86_64"), "darwin-arm64": ("Darwin", "arm64")}
@@ -82,7 +83,7 @@ if options.rust_target != expected_triples[options.target]:
 if options.published_registry:
     if any(not re.fullmatch(r"[a-f0-9]{64}", value or "") for value in [options.expected_cargo_sha256, options.expected_npm_sha256]):
         parser.error("published acceptance requires both exact reviewed lowercase SHA-256 archive digests")
-    fetch_published_archives(artifacts, options.expected_cargo_sha256, options.expected_npm_sha256)
+    fetch_published_archives(artifacts, VERSION, options.expected_cargo_sha256, options.expected_npm_sha256)
 elif options.expected_cargo_sha256 or options.expected_npm_sha256:
     parser.error("reviewed registry digests require --published-registry")
 declared_archives = json.loads((artifacts / "SHA256SUMS.json").read_text())
