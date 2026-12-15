@@ -42,6 +42,28 @@ def main() -> int:
         errors.append("package.json missing string version")
         version = ""
 
+    server_json = json.loads(read_text("server.json"))
+    if version and server_json.get("version") != version:
+        errors.append(
+            f"server.json version ({server_json.get('version')}) != package.json version ({version})"
+        )
+    server_packages = server_json.get("packages")
+    if (
+        not isinstance(server_packages, list)
+        or not server_packages
+        or (version and server_packages[0].get("version") != version)
+    ):
+        found_pkg_ver = server_packages[0].get("version") if server_packages else None
+        errors.append(
+            f"server.json packages[0].version ({found_pkg_ver}) != package.json version ({version})"
+        )
+
+    kineti_config = json.loads(read_text("kineti.config.json"))
+    if version and kineti_config.get("version") != version:
+        errors.append(
+            f"kineti.config.json version ({kineti_config.get('version')}) != package.json version ({version})"
+        )
+
     cargo_toml = read_text("core-native/Cargo.toml")
     m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
     if not m:
@@ -66,6 +88,11 @@ def main() -> int:
             "website/index.html",
             "website/docs.html",
             "README.md",
+            "SECURITY.md",
+            "core-native/README.md",
+            "core-native/crates/kineti-cli/README.md",
+            "examples/pilot-demo/README.md",
+            "install.sh",
             "docs/PILOT-OFFER-AND-OUTREACH.md",
         ]
         for rel in must_contain_version:
@@ -79,6 +106,10 @@ def main() -> int:
             "website/terms.html",
             "website/security.html",
             "README.md",
+            "core-native/README.md",
+            "core-native/crates/kineti-cli/README.md",
+            "examples/pilot-demo/README.md",
+            "install.sh",
             "docs/PILOT-OFFER-AND-OUTREACH.md",
         ):
             text = read_text(rel)
@@ -109,6 +140,21 @@ def main() -> int:
     for forbidden in ("Ed25519-signed", "Ed25519 audit packs"):
         if forbidden in outreach:
             errors.append(f"docs/PILOT-OFFER-AND-OUTREACH.md contains stale text: {forbidden!r}")
+
+    security_md = read_text("SECURITY.md")
+    if "ML-DSA-87" not in security_md:
+        errors.append("SECURITY.md missing expected 'ML-DSA-87' signing policy")
+    for forbidden in ("Kineti 1.0", "An Ed25519 signature"):
+        if forbidden in security_md:
+            errors.append(f"SECURITY.md contains stale text: {forbidden!r}")
+
+    demo_sh = read_text("examples/pilot-demo/run-demo.sh")
+    if "Kineti 1.0" in demo_sh:
+        errors.append("examples/pilot-demo/run-demo.sh contains stale text: 'Kineti 1.0'")
+
+    for legacy_rel in ("public/privacy.html", "public/terms.html"):
+        if (ROOT / legacy_rel).exists():
+            errors.append(f"stale unreferenced duplicate HTML still exists: {legacy_rel}")
 
     # Parse website/*.html and verify internal links & anchors resolve inside website/.
     website_dir = ROOT / "website"
