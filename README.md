@@ -23,6 +23,11 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 - **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `@Disabled`/`@Ignore`, `it.skip`, `#[ignore]`, deleted tests, shrinking test counts, or Maven/Gradle/workflow edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and `Executed vs Baseline` status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
 - **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.8 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` change-control archives.
 
+### How Kineti Compares (`CODEOWNERS`, Rulesets & Linear Reviews)
+
+- **Why not just GitHub Rulesets + `CODEOWNERS`?** Branch rulesets and `CODEOWNERS` can lock `.github/workflows/` and root test configs, but cannot inspect edits inside regular test files. Unless senior engineers become `CODEOWNERS` of every test file in the repository, an agent can add `it.skip(...)` / `@Disabled` / `t.Skip`, delete 20 test cases, or shrink executed tests from 400 to 150 without triggering a `CODEOWNERS` check. Kineti inspects diffs and executed test counts against protected base-branch `.kineti/gate.json` baselines.
+- **Why use Kineti alongside Linear Reviews (or other human/AI code reviewers)?** Most human review bottlenecks are comprehension, architecture, security, and weak assertions (`assert True`)—exactly what Linear Diffs and Guided Reviews target. Kineti checks deterministic test integrity before review (`"Configured checks passed"`, `"independent_assertion_quality_proven": false`), and on `main` (upcoming `1.3.0`) adds an opt-in `--linear-risk-score` comment block so tamper findings surface right inside Linear Reviews with zero API calls.
+
 ---
 
 ## Open-Core (MIT) & Founding Team Pilot
@@ -119,7 +124,9 @@ jobs:
 | `base-ref` / `head-ref` | Base commit/ref (defaults to PR base SHA) and head commit/ref (defaults to `HEAD`). |
 | `baseline` / `base-executed` / `compare-base` | Block executed test-count drops against a signed `kineti-test-baseline-v1` file, inline `label=count` pairs, or automatic merge-base measurement. |
 | `trusted-baseline-key` / `require-pqc-signatures` | Require signature verification on baselines and reject legacy Ed25519 keys with `exit 7` (`require-pqc-signatures: "true"`). |
-| `allow-policy-change` / `allow-test-reduction` | Explicit opt-in flags after maintainer review (`false` by default). |
+| `allow-policy-change` / `allow-test-reduction` | Explicit static opt-in flags (`false` by default). |
+| `resolve-pr-overrides` / `github-token` | *(Available on `main`, upcoming `1.3.0`.)* Opt-in (`false` by default). Fetches PR reviews via GitHub REST API (`permissions: pull-requests: read`), checks `actions/checkout` `ref: ${{ github.event.pull_request.head.sha }}`, evaluates base-branch `.kineti/gate.json` `overrides` rules fail-closed, and records approvers in signed `kineti-pr-audit-v1`. |
+| `linear-risk-score` | *(Available on `main`, upcoming `1.3.0`.)* Opt-in (`false` by default). Embeds a `<!-- linear:extension ... -->` `riskScore` JSON comment inside `summary-out` (levels `2`–`4` only; never emits level `1`). |
 | `audit-out` / `summary-out` / `packet-out` / `baseline-out` | Output paths for the `ML-DSA-87`-signed audit JSON, Markdown summary (`$GITHUB_STEP_SUMMARY`), sanitized investigation packet, and optional exported baseline. |
 | Outputs: `verdict`, `audit-path`, `summary-path`, `packet-path`, `baseline-path` | Structured step outputs (`verdict` is `passed` or `blocked`). |
 
@@ -192,11 +199,17 @@ kineti test run --label unit --parser junit --junit-report '**/target/surefire-r
   --required-test src/test/java -- ./mvnw test
 kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
 
-# Built-in count-aware verification (cargo test, multi-suite bun test, or Maven Surefire stdout)
+# Built-in count-aware verification in 1.2.0 (cargo test, multi-suite bun test, or Maven Surefire stdout)
 kineti test run --label rust-unit --required-test tests/ --parser auto -- cargo test
 
-# Allowlisted polyglot verification (pytest, jest, vitest, go test, node --test, make test)
-kineti test run --label unit --required-test tests/test_auth.py --parser exit-code -- pytest -q tests/
+# Native count-aware polyglot verification (available on `main`, upcoming `1.3.0`;
+# on published `1.2.0` use `--parser exit-code` or JUnit XML via `--parser junit`)
+kineti test run --label py-unit --required-test tests/test_auth.py --parser pytest -- pytest -q tests/
+kineti test run --label js-unit --required-test src/app.test.ts --parser vitest -- npx vitest run
+kineti test run --label go-unit --required-test pkg/app_test.go --parser go-test -- go test -count=1 -json ./...
+
+# Allowlisted exit-code wrapper for custom runners (`node --test`, `make test`, etc.)
+kineti test run --label custom --required-test tests/run.sh --parser exit-code -- make test
 
 # Verify freshness, exact argv, required test presence, and ML-DSA-87 / legacy Ed25519 signature
 kineti test check --label unit
@@ -206,6 +219,7 @@ kineti test check --label unit --require-pqc-signatures
 kineti ci --require-evidence unit --baseline .kineti/main-baseline.json
 
 # Scan PR diff against base branch and emit signed kineti-pr-audit-v1 + Markdown summary
+# (`--override-evidence` and `--linear-risk-score` are available on `main`, upcoming `1.3.0`)
 kineti pr-check --base-ref origin/main --head-ref HEAD \
   --require-ci --require-evidence unit \
   --baseline .kineti/main-baseline.json \
@@ -244,7 +258,7 @@ kineti self-test                   # Disposable self-check covering staleness, s
 ## Honest Limits
 
 - **Signatures vs. test quality:** New repositories sign receipts, `kineti-test-baseline-v1` files, and `kineti-pr-audit-v1` bundles with **NIST FIPS 204 / RFC 9881 `ML-DSA-87`** (verifiers accept `ML-DSA-87`, `ML-DSA-65`, and read-only legacy `Ed25519`; set `"require_pqc_signatures": true` in base-branch `.kineti/gate.json` or pass `--require-pqc-signatures` to reject Ed25519 with `exit 7`, and migrate existing repos with `kineti key rotate --apply`). Post-quantum signatures protect against forgery and 256-bit ECC key recovery, but still prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
-- **Two-tier test parsing & baselines:** Count-aware verification (`--parser auto`, `junit`, or `maven`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, and JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`) with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). Allowlisted polyglot runners via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
+- **Two-tier test parsing & baselines:** In published `1.2.0`, count-aware verification (`--parser auto`, `junit`, or `maven`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, and JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`) with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). On `main` (upcoming `1.3.0`), native pure-Rust `pytest`, `jest`, `vitest`, and `go-test` parsers also record executed counts directly. Custom allowlisted wrappers via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
 - **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts, `pom.xml` plugins, `build.gradle*`). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
 - **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Generating configs or `.agents/skills/` does not verify host integration or guarantee that an agent will invoke MCP tools (`mcp_invocation_guaranteed: false`). Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
 - **No automatic secret redaction in `argv`:** Receipts persist exact command `argv`; pass secrets via CI secrets/environment variables, never on command lines.

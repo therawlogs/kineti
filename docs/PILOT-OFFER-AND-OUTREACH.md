@@ -1,6 +1,6 @@
 # Kineti 1.2.0 — Open-Core & Founding Team Pilot Playbook
 
-**Date:** November 23, 2026  
+**Date:** December 10, 2026  
 **Product:** Kineti `1.2.0` — AI-PR Verification & Anti-Tampering Gate  
 **License / Delivery Posture:** **Open-Core (MIT CLI & GitHub Action) + Paid B2B Founding Team Pilot** (CLI, `action.yml`, and offline demo are MIT-licensed; paid pilot covers hands-on Week 1 org rollout, policy design, custom rule/parser tuning, and direct founder support)  
 **Contact:** `hello@getkineti.com`
@@ -15,16 +15,16 @@ Engineering organizations (10–150 engineers) where developers actively open pu
 ### The Concrete Failure Modes Kineti Stops
 Standard CI trusts the pull request branch’s own test files and runner scripts. When an AI coding agent hits a stubborn test failure, standard CI turns green if the agent:
 1. **Weakens policy or workflows** (edits `.kineti/gate.json`, `.github/workflows/**`, `pytest.ini`, or `jest.config.*`).
-2. **Silently skips or deletes tests** (adds `@pytest.mark.skip`, `@pytest.mark.xfail`, `it.skip`, `test.only`, `#[ignore]`, `t.Skip`, deletes a test function, or appends `--passWithNoTests`).
+2. **Silently skips or deletes tests** (adds `@pytest.mark.skip`, `@pytest.mark.xfail`, `it.skip`, `test.only`, `#[ignore]`, `t.Skip`, `@Disabled`, `@Ignore`, deletes a test function, or appends `--passWithNoTests`).
 3. **Claims tests passed locally before a final edit** (even a 1-byte edit inside `src/legacy/` invalidates prior evidence with exit `4`).
 
-Kineti runs offline on your Linux GitHub Actions runner (`permissions: contents: read`), loads `.kineti/gate.json` strictly from the **protected base branch**, scans the PR diff across Rust, Python, JS/TS, and Go, runs exact base-branch allowlisted test commands under POSIX process-group supervision, and emits an Ed25519-signed `kineti-pr-audit-v1` JSON compliance bundle plus a formatted GitHub Step Summary table.
+Kineti runs offline on your Linux GitHub Actions runner (`permissions: contents: read`), loads `.kineti/gate.json` strictly from the **protected base branch**, scans the PR diff across Rust, Python, JS/TS, Go, and Java/Kotlin, runs exact base-branch allowlisted test commands under POSIX process-group supervision, compares executed test counts against protected base-branch baselines (`--compare-base` or `kineti test baseline`), and emits an ML-DSA-87 (FIPS 204) signed `kineti-pr-audit-v1` JSON compliance bundle (with read-only verification for legacy Ed25519 keys) plus a formatted GitHub Step Summary table.
 
 ### Open-Core & Founding Team Pilot Pricing
 
 | Option | Price / License | Scope | Best For |
 | --- | --- | --- | --- |
-| **Open-Core CLI & Action** | **Free (MIT License)** | Full native Rust `kineti` binary, `kineti pr-check`, `action.yml`, polyglot diff scanner, Ed25519 audit packs, offline 4-scene demo | Individual engineers and self-serve teams evaluating or rolling out on their own |
+| **Open-Core CLI & Action** | **Free (MIT License)** | Full native Rust `kineti` binary, `kineti pr-check`, `action.yml`, polyglot diff scanner (Rust/Python/JS/TS/Go/Java/Kotlin), ML-DSA-87 audit packs, executed-count baselines, offline 4-scene demo | Individual engineers and self-serve teams evaluating or rolling out on their own |
 | **Founding Team Setup** | **$1,500 one-time** | Fixed-scope Week 1 hands-on rollout across your GitHub org (unlimited repos during pilot), base-branch `.kineti/gate.json` + CODEOWNERS policy design, audit-pack wiring, + 30 days of direct founder tuning | Teams wanting a fast, zero-disruption org rollout without burning internal staff-engineer cycles |
 | **Design-Partner Pilot** | **$299 / month per org** | Ongoing org support across unlimited repos during pilot, prebuilt Linux `x86_64` / `aarch64` binaries, rule/parser tuning, priority CI hotfixes, cancel anytime with 30 days’ notice | Teams wanting continuous pilot tuning and direct founder engineering access |
 
@@ -70,12 +70,17 @@ No. Kineti is not a VM, container, or kernel sandbox, and it provides no protect
 
 ### Q4: "Does the signed `kineti-pr-audit-v1` bundle prove our tests are high quality or grant SOC 2 compliance?"
 No—and we explicitly encode those limits in the JSON schema itself:
-- Every audit bundle carries `"independent_assertion_quality_proven": false`. An Ed25519 signature proves **record integrity relative to the signing key**, not that test assertions are meaningful or cannot fabricate passing output.
-- Count-aware verification (`--parser auto`) applies to `cargo test` and multi-suite `bun test`. Allowlisted polyglot runners (`pytest`, `jest`, `vitest`, `go test`, `node --test`, `make test`) run with `--parser exit-code` and explicitly record `"count_observed": false` alongside exit status, exact `argv`, required test path presence, and tree freshness.
+- Every audit bundle carries `"independent_assertion_quality_proven": false`. An ML-DSA-87 (FIPS 204) or legacy Ed25519 signature proves **record integrity relative to the signing key**, not that test assertions are meaningful or cannot fabricate passing output.
+- In published `1.2.0`, count-aware verification covers `cargo test`, multi-suite `bun test`, Maven (`--parser maven`), and JUnit XML stdout/disk reports (`--parser junit` / `junit_reports`). Other allowlisted runners (`pytest`, `jest`, `vitest`, `go test`, `node --test`, `make test`) can use JUnit XML (`junit`) today or `--parser exit-code` (which explicitly records `"count_observed": false`), while native pure-Rust `pytest`, `jest`, `vitest`, and `go-test` parsers are landed on `main` for upcoming `1.3.0`.
 - What `kineti-pr-audit-v1` *does* provide for SOC 2 / change-control reviews is a tamper-evident, machine-verifiable record binding base/head SHAs, base-branch policy SHA-256, PR-diff anti-tampering findings, and supervised test receipts.
 
 ### Q5: "Does our source code or test output leave our GitHub Actions runner?"
-No. The Rust binary is 100% offline, performs zero telemetry or outbound network calls, and runs with `permissions: contents: read` inside your own Linux runner.
+No. The Rust binary is 100% offline, performs zero telemetry or outbound network calls, and runs with `permissions: contents: read` inside your own Linux runner (unless your workflow explicitly opts into `resolve-pr-overrides` with a read-only `github-token` to verify PR maintainer approvals via GitHub REST API).
+
+### Q6: "Why not just use GitHub Rulesets + `CODEOWNERS` or Linear Reviews?"
+They solve adjacent layers, not the test-tampering gap:
+- **`CODEOWNERS` + branch rulesets** protect `.github/workflows/` and root runner configs, but cannot inspect regular test files to stop an agent from inserting `it.skip(...)` / `@Disabled` / `t.Skip`, deleting test functions, or dropping executed tests from 400 to 150 unless senior engineers become `CODEOWNERS` of every test file in the repository.
+- **Human & AI code review tools (e.g. Linear Diffs / Guided Reviews)** help reviewers understand logic, architecture, security, and weak assertions (`assert True`), whereas Kineti verifies deterministically before review that the configured test suite ran unmodified and untruncated (`"Configured checks passed"`).
 
 ---
 
@@ -93,8 +98,8 @@ Standard CI turns green on all of those because it trusts the PR branch.
 
 I built **Kineti** (open-core MIT), a single offline Rust binary + Linux GitHub Action (`permissions: contents: read`) that:
 - Loads `.kineti/gate.json` strictly from your protected base branch (blocks PR edits to gate rules or `.github/workflows/**`).
-- Scans PR diffs across Rust, Python, JS/TS, and Go for added skip/ignore markers, deleted tests, and weakening runner flags.
-- Runs your exact allowlisted test commands and outputs an Ed25519-signed `kineti-pr-audit-v1` JSON bundle + GitHub Step Summary.
+- Scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for added skip/ignore markers, deleted tests, and weakening runner flags, and checks executed counts against base-branch baselines.
+- Runs your exact allowlisted test commands and outputs an ML-DSA-87-signed `kineti-pr-audit-v1` JSON bundle + GitHub Step Summary.
 
 Nothing leaves your CI runner, the core CLI/Action is MIT-licensed, and we’re explicit about limits (signatures prove record integrity, not assertion quality).
 

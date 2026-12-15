@@ -73,6 +73,10 @@ pub struct PrCheckOpts {
     pub trusted_baseline_key: Option<String>,
     /// Reject legacy Ed25519 receipts, baselines, and trusted keys (`exit 7`) and refuse Ed25519 signing (`exit 3`).
     pub require_pqc_signatures: bool,
+    /// Optional path to a `kineti-override-evidence-v1` JSON file (e.g., from GitHub PR reviews).
+    pub override_evidence_path: Option<PathBuf>,
+    /// Append an opt-in offline Linear Reviews `riskScore` extension comment block to `pr-summary.md`.
+    pub linear_risk_score: bool,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -88,6 +92,15 @@ pub struct PrRunOutcome {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct OverridePolicy {
+    maintainers: Vec<String>,
+    allow_self_approval: bool,
+    min_approvals: usize,
+    allow_policy_change_token: String,
+    allow_test_reduction_token: String,
+}
+
 #[derive(Debug, Default)]
 struct BasePolicy {
     protected_paths: Vec<String>,
@@ -98,6 +111,7 @@ struct BasePolicy {
     require_baseline: bool,
     require_pqc_signatures: bool,
     max_age_minutes: Option<u64>,
+    overrides: Option<OverridePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,10 +653,33 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         }
     }
     let policy_tamper_files: Vec<String> = protected_touched.into_iter().collect();
-    let policy_tamper_detected = !policy_tamper_files.is_empty() && !opts.allow_policy_change;
+    let override_eval = match opts.override_evidence_path.as_deref() {
+        Some(path) => {
+            let resolved = resolve_override_evidence_path(root, path, &changed_files)?;
+            evaluate_override_evidence(&resolved, &head_sha, &policy)?
+        }
+        None => OverrideEval {
+            policy_hint_token: policy
+                .overrides
+                .as_ref()
+                .filter(|o| !o.maintainers.is_empty())
+                .map(|o| o.allow_policy_change_token.clone()),
+            test_reduction_hint_token: policy
+                .overrides
+                .as_ref()
+                .filter(|o| !o.maintainers.is_empty())
+                .map(|o| o.allow_test_reduction_token.clone()),
+            ..Default::default()
+        },
+    };
+    let effective_allow_policy_change =
+        opts.allow_policy_change || override_eval.policy_change_allowed;
+    let effective_allow_test_reduction =
+        opts.allow_test_reduction || override_eval.test_reduction_allowed;
+    let policy_tamper_detected = !policy_tamper_files.is_empty() && !effective_allow_policy_change;
 
     let mut findings =
-        detect_deleted_test_files(&changed_files, &policy, opts.allow_test_reduction);
+        detect_deleted_test_files(&changed_files, &policy, effective_allow_test_reduction);
 
     let diff_text = git_diff_unified_zero(root, &diff_base_sha, &head_sha)?;
     let patterns = Patterns::new();
@@ -663,7 +700,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         .max_deleted_tests
         .or(policy.max_deleted_tests)
         .unwrap_or(0);
-    if net_deleted_tests > max_deleted_tests && !opts.allow_test_reduction {
+    if net_deleted_tests > max_deleted_tests && !effective_allow_test_reduction {
         findings.push(TamperFinding {
             file: "*".to_owned(),
             line: 0,
@@ -753,9 +790,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     .and_then(Value::as_str)
                     .unwrap_or("auto")
                     .to_owned();
-                if !["auto", "cargo", "bun", "junit", "maven", "exit-code"]
-                    .contains(&parser.as_str())
-                {
+                if !receipt::is_supported_parser(&parser) {
                     evidence_failures.push(json!({
                         "label": label,
                         "code": 2,
@@ -1054,7 +1089,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         &loaded_baseline,
         max_test_count_drop,
         policy.require_baseline && !required_labels.is_empty(),
-        opts.allow_test_reduction,
+        effective_allow_test_reduction,
         Some(&diff_base_sha),
     );
     for bf in &baseline_eval.findings {
@@ -1129,6 +1164,63 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         );
     }
 
+    let sensitive_env = sanitize::sensitive_host_env_values();
+    let policy_source = if opts.allow_policy_change {
+        "cli_flag"
+    } else if override_eval.policy_change_allowed {
+        "github_pr_review"
+    } else {
+        "none"
+    };
+    let test_source = if opts.allow_test_reduction {
+        "cli_flag"
+    } else if override_eval.test_reduction_allowed {
+        "github_pr_review"
+    } else {
+        "none"
+    };
+    let policy_approvers_json: Vec<Value> = if policy_source == "github_pr_review" {
+        override_eval
+            .policy_approvers
+            .iter()
+            .map(|a| a.to_json(&sensitive_env))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let test_approvers_json: Vec<Value> = if test_source == "github_pr_review" {
+        override_eval
+            .test_reduction_approvers
+            .iter()
+            .map(|a| a.to_json(&sensitive_env))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut overrides_json = json!({
+        "policy_change": {
+            "allowed": effective_allow_policy_change,
+            "source": policy_source,
+            "approvers": policy_approvers_json,
+            "authority_note": override_authority_note(policy_source),
+        },
+        "test_reduction": {
+            "allowed": effective_allow_test_reduction,
+            "source": test_source,
+            "approvers": test_approvers_json,
+            "authority_note": override_authority_note(test_source),
+        },
+    });
+    if override_eval.evidence_supplied {
+        let capped: Vec<Value> = override_eval
+            .rejected_reviews
+            .iter()
+            .take(20)
+            .cloned()
+            .collect();
+        overrides_json["rejected_reviews"] = json!(capped);
+    }
+
     let mut audit = json!({
         "schema": "kineti-pr-audit-v1",
         "encoding": "kineti-canonical-v2",
@@ -1143,7 +1235,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         "pqc_signature": issuer_alg.is_pqc(),
         "require_pqc_signatures": require_pqc,
         "policy_tamper_detected": policy_tamper_detected,
-        "policy_change_allowed": opts.allow_policy_change,
+        "policy_change_allowed": effective_allow_policy_change,
         "policy_tamper_files": policy_tamper_files,
         "test_tamper_findings": finding_values,
         "test_counts": {
@@ -1151,8 +1243,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             "deleted": scan.deleted_tests,
             "net_deleted": net_deleted_tests,
             "max_deleted_tests": max_deleted_tests,
-            "test_reduction_allowed": opts.allow_test_reduction,
+            "test_reduction_allowed": effective_allow_test_reduction,
         },
+        "overrides": overrides_json,
         "baseline_comparison": baseline_eval.summary,
         "evidence_checks": evidence_checks,
         "evidence_failures": evidence_failures,
@@ -1179,7 +1272,6 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         store::atomic(out_path, pretty.as_bytes())?;
     }
 
-    let sensitive_env = sanitize::sensitive_host_env_values();
     let packet = build_investigation_packet(&audit, &diff_text, &check_logs, &sensitive_env);
     if let Some(ref out_path) = resolved_packet_out {
         let pretty = format!("{}\n", serde_json::to_string_pretty(&packet)?);
@@ -1191,7 +1283,15 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         .as_deref()
         .and_then(|cmd| run_explainer(root, cmd, &packet, &sensitive_env));
 
-    let summary_md = render_summary_with_explanation(&audit, advisory_explanation.as_deref());
+    let summary_md = render_summary_with_options(
+        &audit,
+        &SummaryRenderOpts {
+            advisory_explanation: advisory_explanation.as_deref(),
+            linear_risk_score: opts.linear_risk_score,
+            policy_hint_token: override_eval.policy_hint_token.as_deref(),
+            test_reduction_hint_token: override_eval.test_reduction_hint_token.as_deref(),
+        },
+    );
     if let Some(ref out_path) = resolved_summary_out {
         store::atomic(out_path, summary_md.as_bytes())?;
     }
@@ -1536,6 +1636,127 @@ fn parse_required_tests(value: &Value) -> Result<Vec<String>> {
     store::fail(1, "base policy 'required_tests' must be an array or object")
 }
 
+fn is_valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_override_token(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    default: &str,
+) -> Result<String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                Error(1, format!("base policy 'overrides.{key}' must be a string"))
+            })?;
+            if s.is_empty() || s.len() > 128 || !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return store::fail(
+                    1,
+                    format!(
+                        "base policy 'overrides.{key}' must be 1..=128 printable ASCII characters without whitespace"
+                    ),
+                );
+            }
+            Ok(s.to_owned())
+        }
+    }
+}
+
+fn parse_override_policy(value: &Value) -> Result<Option<OverridePolicy>> {
+    let Some(raw) = value.get("overrides") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| Error(1, "base policy 'overrides' must be an object".into()))?;
+    let raw_maintainers = obj
+        .get("maintainers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Error(
+                1,
+                "base policy 'overrides.maintainers' must be an array of GitHub logins".into(),
+            )
+        })?;
+    let mut set = BTreeSet::new();
+    for entry in raw_maintainers {
+        let login = entry.as_str().ok_or_else(|| {
+            Error(
+                1,
+                "base policy 'overrides.maintainers' entries must be strings".into(),
+            )
+        })?;
+        if !is_valid_github_login(login) {
+            return store::fail(
+                1,
+                format!(
+                    "base policy 'overrides.maintainers' contains invalid GitHub login '{login}'"
+                ),
+            );
+        }
+        set.insert(login.to_ascii_lowercase());
+    }
+    let allow_self_approval = match obj.get("allow_self_approval") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            Error(
+                1,
+                "base policy 'overrides.allow_self_approval' must be a boolean".into(),
+            )
+        })?,
+    };
+    let min_approvals = match obj.get("min_approvals") {
+        None | Some(Value::Null) => 1usize,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                Error(
+                    1,
+                    "base policy 'overrides.min_approvals' must be an integer".into(),
+                )
+            })?;
+            if !(1..=10).contains(&n) {
+                return store::fail(1, "base policy 'overrides.min_approvals' must be in 1..=10");
+            }
+            n as usize
+        }
+    };
+    let allow_policy_change_token = parse_override_token(
+        obj,
+        "allow_policy_change_token",
+        "kineti:allow-policy-change",
+    )?;
+    let allow_test_reduction_token = parse_override_token(
+        obj,
+        "allow_test_reduction_token",
+        "kineti:allow-test-reduction",
+    )?;
+    if allow_policy_change_token == allow_test_reduction_token {
+        return store::fail(
+            1,
+            "base policy 'overrides.allow_policy_change_token' and 'allow_test_reduction_token' must be distinct",
+        );
+    }
+    Ok(Some(OverridePolicy {
+        maintainers: set.into_iter().collect(),
+        allow_self_approval,
+        min_approvals,
+        allow_policy_change_token,
+        allow_test_reduction_token,
+    }))
+}
+
 fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
     let protected_paths = parse_string_list(value, "protected_paths")?;
     let required_tests = parse_required_tests(value)?;
@@ -1591,6 +1812,7 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
             Some(n)
         }
     };
+    let overrides = parse_override_policy(value)?;
 
     Ok(BasePolicy {
         protected_paths,
@@ -1601,7 +1823,365 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
         require_baseline,
         require_pqc_signatures,
         max_age_minutes,
+        overrides,
     })
+}
+
+#[derive(Debug, Clone)]
+struct OverrideApprover {
+    reviewer: String,
+    review_id: Option<u64>,
+    commit_id: String,
+    submitted_at: Option<String>,
+    reason: Option<String>,
+    self_approved: bool,
+}
+
+impl OverrideApprover {
+    fn to_json(&self, sensitive_env: &[String]) -> Value {
+        let redacted_reason = self
+            .reason
+            .as_deref()
+            .map(|r| sanitize::redact_secrets(r, sensitive_env));
+        json!({
+            "reviewer": self.reviewer,
+            "review_id": self.review_id,
+            "commit_id": self.commit_id,
+            "submitted_at": self.submitted_at,
+            "reason": redacted_reason,
+            "self_approved": self.self_approved,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct OverrideEval {
+    evidence_supplied: bool,
+    policy_change_allowed: bool,
+    test_reduction_allowed: bool,
+    policy_approvers: Vec<OverrideApprover>,
+    test_reduction_approvers: Vec<OverrideApprover>,
+    rejected_reviews: Vec<Value>,
+    policy_hint_token: Option<String>,
+    test_reduction_hint_token: Option<String>,
+}
+
+fn override_authority_note(source: &str) -> Value {
+    match source {
+        "github_pr_review" => json!(
+            "GitHub API reported PR review actor; does not cryptographically prove human identity"
+        ),
+        "cli_flag" => json!("Explicit CLI or workflow flag; does not prove human identity"),
+        _ => Value::Null,
+    }
+}
+
+fn resolve_override_evidence_path(
+    root: &Path,
+    path: &Path,
+    changed_files: &[ChangedFile],
+) -> Result<PathBuf> {
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return store::fail(
+            2,
+            "--override-evidence path must be nonempty without NUL bytes",
+        );
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return store::fail(
+            2,
+            "--override-evidence path must not traverse parent directories",
+        );
+    }
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let meta = fs::symlink_metadata(&candidate).map_err(|_| {
+        Error(
+            1,
+            format!("override evidence file not found: {}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return store::fail(3, "symbolic-link override evidence file refused");
+    }
+    if !meta.file_type().is_file() {
+        return store::fail(3, "override evidence path must be a regular file");
+    }
+    if let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), candidate.canonicalize()) {
+        if let Ok(rel_path) = canon_file.strip_prefix(&canon_root) {
+            let rel = normalize_rel_path(&rel_path.to_string_lossy());
+            let touched_by_pr = changed_files
+                .iter()
+                .any(|f| f.old_path == rel || f.new_path.as_deref() == Some(rel.as_str()));
+            if touched_by_pr {
+                return store::fail(
+                    1,
+                    format!(
+                        "override evidence file '{rel}' was modified by this PR; override evidence must come from CI or outside PR diff"
+                    ),
+                );
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+fn parse_override_token_reason(body: &str, token: &str) -> Option<Option<String>> {
+    let mut found: Option<Option<String>> = None;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('>') {
+            continue;
+        }
+        if line == token {
+            found = Some(None);
+        } else if let Some(rest) = line.strip_prefix(token) {
+            if let Some(reason_part) = rest.strip_prefix(':') {
+                let cleaned = reason_part.trim();
+                if cleaned.is_empty() {
+                    found = Some(None);
+                } else {
+                    let capped: String = cleaned.chars().take(200).collect();
+                    found = Some(Some(capped));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[derive(Default)]
+struct ReviewerOverrideGrants {
+    policy: Option<OverrideApprover>,
+    test: Option<OverrideApprover>,
+}
+
+fn evaluate_override_evidence(
+    path: &Path,
+    head_sha: &str,
+    policy: &BasePolicy,
+) -> Result<OverrideEval> {
+    let mut eval = OverrideEval {
+        evidence_supplied: true,
+        policy_hint_token: policy
+            .overrides
+            .as_ref()
+            .filter(|o| !o.maintainers.is_empty())
+            .map(|o| o.allow_policy_change_token.clone()),
+        test_reduction_hint_token: policy
+            .overrides
+            .as_ref()
+            .filter(|o| !o.maintainers.is_empty())
+            .map(|o| o.allow_test_reduction_token.clone()),
+        ..Default::default()
+    };
+
+    let bytes = store::read_bytes_nofollow(path)?;
+    let doc: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error(1, format!("invalid override evidence JSON: {e}")))?;
+    if doc.get("schema").and_then(Value::as_str) != Some("kineti-override-evidence-v1") {
+        return store::fail(
+            1,
+            "override evidence schema must be 'kineti-override-evidence-v1'",
+        );
+    }
+    let reviews = doc
+        .get("reviews")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error(1, "override evidence 'reviews' must be an array".into()))?;
+
+    let ev_head_sha = doc
+        .get("head_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !is_hex_sha(ev_head_sha) || !ev_head_sha.eq_ignore_ascii_case(head_sha) {
+        eval.rejected_reviews.push(json!({
+            "reason": "head_sha_mismatch",
+            "expected": head_sha,
+            "got": ev_head_sha,
+        }));
+        return Ok(eval);
+    }
+
+    let Some(cfg) = policy
+        .overrides
+        .as_ref()
+        .filter(|o| !o.maintainers.is_empty())
+    else {
+        eval.rejected_reviews.push(json!({
+            "reason": "overrides_not_configured",
+        }));
+        return Ok(eval);
+    };
+
+    let pr_author = doc
+        .get("pr_author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !cfg.allow_self_approval && pr_author.is_empty() {
+        eval.rejected_reviews.push(json!({
+            "reason": "missing_pr_author",
+        }));
+        return Ok(eval);
+    }
+
+    let mut per_reviewer: BTreeMap<String, ReviewerOverrideGrants> = BTreeMap::new();
+    for r in reviews {
+        let reviewer = r
+            .get("reviewer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let state = r
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let commit_id = r
+            .get("commit_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let review_id = r.get("id").and_then(Value::as_u64);
+        let submitted_at = r
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let body = r.get("body").and_then(Value::as_str).unwrap_or("");
+
+        let policy_tok = parse_override_token_reason(body, &cfg.allow_policy_change_token);
+        let test_tok = parse_override_token_reason(body, &cfg.allow_test_reduction_token);
+        let has_any_token = policy_tok.is_some() || test_tok.is_some();
+
+        if !is_hex_sha(commit_id) || !commit_id.eq_ignore_ascii_case(head_sha) {
+            if has_any_token {
+                eval.rejected_reviews.push(json!({
+                    "reviewer": reviewer,
+                    "review_id": review_id,
+                    "commit_id": commit_id,
+                    "reason": "stale_commit_id",
+                }));
+            }
+            continue;
+        }
+
+        if state == "COMMENTED" || state == "PENDING" {
+            if has_any_token {
+                eval.rejected_reviews.push(json!({
+                    "reviewer": reviewer,
+                    "review_id": review_id,
+                    "commit_id": commit_id,
+                    "reason": "review_not_approved",
+                }));
+            }
+            continue;
+        }
+
+        if state == "CHANGES_REQUESTED" || state == "DISMISSED" {
+            if let Some(grants) = per_reviewer.get_mut(&reviewer) {
+                if grants.policy.is_some() || grants.test.is_some() {
+                    eval.rejected_reviews.push(json!({
+                        "reviewer": reviewer,
+                        "review_id": review_id,
+                        "commit_id": commit_id,
+                        "reason": "superseded_or_dismissed",
+                    }));
+                }
+                grants.policy = None;
+                grants.test = None;
+            }
+            if has_any_token {
+                eval.rejected_reviews.push(json!({
+                    "reviewer": reviewer,
+                    "review_id": review_id,
+                    "commit_id": commit_id,
+                    "reason": "review_not_approved",
+                }));
+            }
+            continue;
+        }
+
+        if state != "APPROVED" {
+            if has_any_token {
+                eval.rejected_reviews.push(json!({
+                    "reviewer": reviewer,
+                    "review_id": review_id,
+                    "commit_id": commit_id,
+                    "reason": "review_not_approved",
+                }));
+            }
+            continue;
+        }
+
+        if !has_any_token {
+            continue;
+        }
+
+        if reviewer.is_empty() || !cfg.maintainers.contains(&reviewer) {
+            eval.rejected_reviews.push(json!({
+                "reviewer": reviewer,
+                "review_id": review_id,
+                "commit_id": commit_id,
+                "reason": "reviewer_not_in_base_maintainers",
+            }));
+            continue;
+        }
+
+        let self_approved = !pr_author.is_empty() && reviewer == pr_author;
+        if self_approved && !cfg.allow_self_approval {
+            eval.rejected_reviews.push(json!({
+                "reviewer": reviewer,
+                "review_id": review_id,
+                "commit_id": commit_id,
+                "reason": "self_approval_disallowed",
+            }));
+            continue;
+        }
+
+        let entry = per_reviewer.entry(reviewer.clone()).or_default();
+        if let Some(reason) = policy_tok {
+            entry.policy = Some(OverrideApprover {
+                reviewer: reviewer.clone(),
+                review_id,
+                commit_id: commit_id.to_ascii_lowercase(),
+                submitted_at: submitted_at.clone(),
+                reason,
+                self_approved,
+            });
+        }
+        if let Some(reason) = test_tok {
+            entry.test = Some(OverrideApprover {
+                reviewer,
+                review_id,
+                commit_id: commit_id.to_ascii_lowercase(),
+                submitted_at,
+                reason,
+                self_approved,
+            });
+        }
+    }
+
+    for grants in per_reviewer.into_values() {
+        if let Some(ap) = grants.policy {
+            eval.policy_approvers.push(ap);
+        }
+        if let Some(ap) = grants.test {
+            eval.test_reduction_approvers.push(ap);
+        }
+    }
+
+    eval.policy_change_allowed = eval.policy_approvers.len() >= cfg.min_approvals;
+    eval.test_reduction_allowed = eval.test_reduction_approvers.len() >= cfg.min_approvals;
+    Ok(eval)
 }
 
 fn timeout_for_check_label(base_policy: &Value, label: &str) -> u64 {
@@ -1795,7 +2375,7 @@ fn measure_or_load_base_baseline(
             if parser == "exit-code" {
                 continue;
             }
-            if !["auto", "cargo", "bun", "junit", "maven"].contains(&parser.as_str()) {
+            if !receipt::is_supported_parser(&parser) {
                 return store::fail(
                     2,
                     format!("invalid configured parser for base check '{label}': {parser}"),
@@ -2754,12 +3334,229 @@ fn run_explainer(
     }
 }
 
-#[allow(dead_code)]
-fn render_summary(audit: &Value) -> String {
-    render_summary_with_explanation(audit, None)
+#[derive(Default)]
+struct SummaryRenderOpts<'a> {
+    advisory_explanation: Option<&'a str>,
+    linear_risk_score: bool,
+    policy_hint_token: Option<&'a str>,
+    test_reduction_hint_token: Option<&'a str>,
 }
 
+fn format_approvers_summary(approvers: &[Value]) -> String {
+    approvers
+        .iter()
+        .filter_map(|a| {
+            let reviewer = a["reviewer"].as_str().filter(|s| !s.is_empty())?;
+            let mut label = format!("@{reviewer}");
+            let mut details = Vec::new();
+            if let Some(id) = a["review_id"].as_u64() {
+                details.push(format!("review #{id}"));
+            }
+            if let Some(sha) = a["commit_id"].as_str().filter(|s| !s.is_empty()) {
+                details.push(format!("commit {}", short_sha(sha)));
+            }
+            if !details.is_empty() {
+                let _ = write!(label, " ({})", details.join(", "));
+            }
+            Some(label)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn sanitize_linear_text(text: &str, max_chars: usize) -> String {
+    let mut collapsed = text
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    while collapsed.contains("--") {
+        collapsed = collapsed.replace("--", "-");
+    }
+    let trimmed: String = collapsed.chars().take(max_chars).collect();
+    let final_str = trimmed.trim().to_owned();
+    if final_str.is_empty() {
+        "Details unavailable".to_owned()
+    } else {
+        final_str
+    }
+}
+
+fn render_linear_risk_score_comment(audit: &Value) -> String {
+    let head_sha = audit["head_sha"].as_str().unwrap_or("");
+    let policy_tamper = audit["policy_tamper_detected"].as_bool().unwrap_or(false);
+    let policy_allowed = audit["policy_change_allowed"].as_bool().unwrap_or(false);
+    let test_reduction_allowed = audit["test_counts"]["test_reduction_allowed"]
+        .as_bool()
+        .unwrap_or(false);
+    let policy_files_len = audit["policy_tamper_files"].as_array().map_or(0, Vec::len);
+    let findings_len = audit["test_tamper_findings"].as_array().map_or(0, Vec::len);
+    let ev_checks_len = audit["evidence_checks"].as_array().map_or(0, Vec::len);
+    let ev_failures_len = audit["evidence_failures"].as_array().map_or(0, Vec::len);
+
+    let overall_level: u8 = if policy_tamper || findings_len > 0 {
+        4
+    } else if ev_failures_len > 0 {
+        3
+    } else {
+        // Never emit level 1 ("Low risk") so Linear Auto-Approval is not nudged without human review.
+        2
+    };
+
+    let policy_source = audit["overrides"]["policy_change"]["source"]
+        .as_str()
+        .unwrap_or("none");
+    let test_source = audit["overrides"]["test_reduction"]["source"]
+        .as_str()
+        .unwrap_or("none");
+    let override_active = policy_allowed || test_reduction_allowed;
+
+    let mut explanations = Vec::new();
+    if overall_level == 4 {
+        explanations.push(sanitize_linear_text(
+            "Blocked by Kineti deterministic PR gate (policy or test tampering detected)",
+            200,
+        ));
+        if policy_tamper {
+            explanations.push(sanitize_linear_text(
+                &format!(
+                    "PR modifies {policy_files_len} protected policy/workflow file(s) without override"
+                ),
+                200,
+            ));
+        }
+        if findings_len > 0 {
+            explanations.push(sanitize_linear_text(
+                &format!("Detected {findings_len} test-tampering or count-drop finding(s)"),
+                200,
+            ));
+        }
+    } else if overall_level == 3 {
+        explanations.push(sanitize_linear_text(
+            &format!(
+                "Blocked by Kineti deterministic PR gate ({ev_failures_len} configured check(s) failed)"
+            ),
+            200,
+        ));
+    } else if override_active {
+        explanations.push(sanitize_linear_text(
+            "Configured checks passed with active maintainer or CLI override; human review still applies",
+            200,
+        ));
+    } else {
+        explanations.push(sanitize_linear_text(
+            "Configured checks passed; Kineti does not judge code quality or security - human review still applies",
+            200,
+        ));
+    }
+    explanations.truncate(8);
+
+    let mut areas = Vec::new();
+    let policy_exp = if policy_files_len == 0 {
+        "No protected policy or workflow files modified".to_owned()
+    } else if policy_tamper {
+        format!("{policy_files_len} protected policy/workflow file(s) modified without override")
+    } else {
+        format!("{policy_files_len} protected file(s) modified under override ({policy_source})")
+    };
+    areas.push(json!({
+        "name": sanitize_linear_text("CI Policy Integrity", 60),
+        "level": if policy_tamper { 4 } else { 2 },
+        "explanation": sanitize_linear_text(&policy_exp, 200),
+    }));
+
+    let tamper_exp = if findings_len > 0 {
+        format!("{findings_len} test skip, weakening, deletion, or count-drop finding(s)")
+    } else {
+        "No skip markers or disallowed test reductions detected".to_owned()
+    };
+    areas.push(json!({
+        "name": sanitize_linear_text("Test Anti-Tampering", 60),
+        "level": if findings_len > 0 { 4 } else { 2 },
+        "explanation": sanitize_linear_text(&tamper_exp, 200),
+    }));
+
+    let total_ev = ev_checks_len + ev_failures_len;
+    let checks_exp = if total_ev == 0 {
+        "No configured evidence checks requested".to_owned()
+    } else if ev_failures_len > 0 {
+        format!("{ev_failures_len}/{total_ev} configured check(s) failed or missing")
+    } else {
+        format!("{ev_checks_len}/{total_ev} configured check(s) passed on final commit")
+    };
+    areas.push(json!({
+        "name": sanitize_linear_text("Configured Checks", 60),
+        "level": if ev_failures_len > 0 { 3 } else { 2 },
+        "explanation": sanitize_linear_text(&checks_exp, 200),
+    }));
+
+    if override_active {
+        let mut parts = Vec::new();
+        if policy_allowed {
+            let apps = audit["overrides"]["policy_change"]["approvers"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let who = format_approvers_summary(apps);
+            if who.is_empty() {
+                parts.push(format!("policy_change via {policy_source}"));
+            } else {
+                parts.push(format!("policy_change via {policy_source}: {who}"));
+            }
+        }
+        if test_reduction_allowed {
+            let apps = audit["overrides"]["test_reduction"]["approvers"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let who = format_approvers_summary(apps);
+            if who.is_empty() {
+                parts.push(format!("test_reduction via {test_source}"));
+            } else {
+                parts.push(format!("test_reduction via {test_source}: {who}"));
+            }
+        }
+        areas.push(json!({
+            "name": sanitize_linear_text("Maintainer Override", 60),
+            "level": 2,
+            "explanation": sanitize_linear_text(&parts.join("; "), 200),
+        }));
+    }
+    areas.truncate(8);
+
+    let mut plugin = json!({
+        "plugin": "riskScore",
+        "level": overall_level,
+        "override": false,
+        "explanations": explanations,
+        "areas": areas,
+    });
+    if head_sha.len() == 40 && head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        plugin["sha"] = json!(head_sha.to_ascii_lowercase());
+    }
+    let payload = json!({
+        "version": 1,
+        "plugins": [plugin],
+    });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    format!("<!-- linear:extension {serialized} -->")
+}
+
+#[allow(dead_code)]
+fn render_summary(audit: &Value) -> String {
+    render_summary_with_options(audit, &SummaryRenderOpts::default())
+}
+
+#[allow(dead_code)]
 fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&str>) -> String {
+    render_summary_with_options(
+        audit,
+        &SummaryRenderOpts {
+            advisory_explanation,
+            ..Default::default()
+        },
+    )
+}
+
+fn render_summary_with_options(audit: &Value, render_opts: &SummaryRenderOpts<'_>) -> String {
     let verdict = audit["verdict"].as_str().unwrap_or("blocked");
     let badge = if verdict == "passed" {
         "Configured checks passed"
@@ -2773,6 +3570,9 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     let at = audit["at"].as_str().unwrap_or("");
     let policy_tamper = audit["policy_tamper_detected"].as_bool().unwrap_or(false);
     let policy_allowed = audit["policy_change_allowed"].as_bool().unwrap_or(false);
+    let test_reduction_allowed = audit["test_counts"]["test_reduction_allowed"]
+        .as_bool()
+        .unwrap_or(false);
     let policy_files: &[Value] = audit["policy_tamper_files"]
         .as_array()
         .map_or(&[], Vec::as_slice);
@@ -2796,15 +3596,36 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         .as_u64()
         .unwrap_or(0);
 
+    let policy_source = audit["overrides"]["policy_change"]["source"]
+        .as_str()
+        .unwrap_or("none");
+    let policy_approvers = audit["overrides"]["policy_change"]["approvers"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let test_source = audit["overrides"]["test_reduction"]["source"]
+        .as_str()
+        .unwrap_or("none");
+    let test_approvers = audit["overrides"]["test_reduction"]["approvers"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+
     let policy_status = if policy_files.is_empty() {
         "Clean (0 protected files touched)".to_owned()
     } else if policy_tamper {
         format!("BLOCKED ({} protected file(s) touched)", policy_files.len())
     } else if policy_allowed {
-        format!(
-            "Allowed override ({} protected file(s) touched)",
-            policy_files.len()
-        )
+        let who = format_approvers_summary(policy_approvers);
+        if policy_source == "github_pr_review" && !who.is_empty() {
+            format!(
+                "Allowed override via PR review ({who}) ({} protected file(s) touched)",
+                policy_files.len()
+            )
+        } else {
+            format!(
+                "Allowed override ({} protected file(s) touched)",
+                policy_files.len()
+            )
+        }
     } else {
         format!("{} protected file(s) touched", policy_files.len())
     };
@@ -2866,6 +3687,35 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         "| Protected Policy Status | {} |",
         md_cell(&policy_status)
     );
+    if policy_allowed || test_reduction_allowed {
+        let mut override_parts = Vec::new();
+        if policy_allowed {
+            let who = format_approvers_summary(policy_approvers);
+            if who.is_empty() {
+                override_parts.push(format!("policy_change via {policy_source}"));
+            } else {
+                override_parts.push(format!("policy_change via {policy_source}: {who}"));
+            }
+        }
+        if test_reduction_allowed {
+            let who = format_approvers_summary(test_approvers);
+            if who.is_empty() {
+                override_parts.push(format!("test_reduction via {test_source}"));
+            } else {
+                override_parts.push(format!("test_reduction via {test_source}: {who}"));
+            }
+        }
+        if policy_source == "github_pr_review" || test_source == "github_pr_review" {
+            override_parts.push(
+                "GitHub API reported PR review actor; does not prove human identity".to_owned(),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "| Override Approvals | {} |",
+            md_cell(&override_parts.join("; "))
+        );
+    }
     let _ = writeln!(out, "| Test Tampering Findings | {} |", findings.len());
     let _ = writeln!(
         out,
@@ -2899,10 +3749,19 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
     if verdict == "blocked" {
         let _ = writeln!(out, "\n### What's Blocking a Safe Merge\n");
         if policy_tamper {
+            let hint = match render_opts.policy_hint_token {
+                Some(tok) => format!(
+                    " Revert changes to protected policy/CI files, pass `--allow-policy-change`, or have a base-branch maintainer approve commit `{}` with a line containing `{}`.",
+                    short_sha(head_sha),
+                    md_cell(tok)
+                ),
+                None => " Revert changes to protected policy/CI files or obtain explicit CODEOWNER sign-off.".to_owned(),
+            };
             let _ = writeln!(
                 out,
-                "- **Policy / workflow tampering:** This PR modifies {} protected file(s) without `--allow-policy-change`. Revert changes to protected policy/CI files or obtain explicit CODEOWNER sign-off.",
-                policy_files.len()
+                "- **Policy / workflow tampering:** This PR modifies {} protected file(s) without `--allow-policy-change`.{}",
+                policy_files.len(),
+                hint
             );
         }
         for item in findings {
@@ -2917,11 +3776,20 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
             };
             match rule {
                 "executed_test_count_drop" => {
+                    let hint = match render_opts.test_reduction_hint_token {
+                        Some(tok) => format!(
+                            " Restore the missing/disabled tests, pass `--allow-test-reduction`, or have a base-branch maintainer approve commit `{}` with a line containing `{}`.",
+                            short_sha(head_sha),
+                            md_cell(tok)
+                        ),
+                        None => " Restore the missing/disabled tests or pass `--allow-test-reduction` after reviewer approval.".to_owned(),
+                    };
                     let _ = writeln!(
                         out,
-                        "- **Executed test count dropped (`{}`):** {}. Restore the missing/disabled tests or pass `--allow-test-reduction` after reviewer approval.",
+                        "- **Executed test count dropped (`{}`):** {}.{}",
                         md_cell(file),
-                        md_cell(snippet)
+                        md_cell(snippet),
+                        hint
                     );
                 }
                 "missing_test_baseline" | "unobserved_test_count" => {
@@ -2938,6 +3806,24 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
                         "- **Disabled or ignored Java/Kotlin test (`{}`)** at {}: Remove `@Disabled` / `@Ignore` (or TestNG `enabled = false` / `Assumptions.abort`) and fix the underlying test.",
                         md_cell(rule),
                         loc
+                    );
+                }
+                "net_test_deletion" => {
+                    let hint = match render_opts.test_reduction_hint_token {
+                        Some(tok) => format!(
+                            " Restore deleted test(s), pass `--allow-test-reduction`, or have a base-branch maintainer approve commit `{}` with a line containing `{}`.",
+                            short_sha(head_sha),
+                            md_cell(tok)
+                        ),
+                        None => " Restore deleted test(s) or get explicit `--allow-test-reduction` approval.".to_owned(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "- **Net test deletion (`{}`)** at {}: {}.{}",
+                        md_cell(rule),
+                        loc,
+                        md_cell(snippet),
+                        hint
                     );
                 }
                 _ => {
@@ -3047,7 +3933,7 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         }
     }
 
-    if let Some(expl) = advisory_explanation {
+    if let Some(expl) = render_opts.advisory_explanation {
         let _ = writeln!(
             out,
             "\n### AI Investigation (Advisory — Fixed Rules Decide Verdict)\n\n{expl}"
@@ -3059,6 +3945,10 @@ fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&
         out,
         "\n> **Verification Boundary & Limits:** Policy was loaded from the base-branch `.kineti/gate.json` (`execution_profile: {profile}`). Signatures bind this audit bundle and linked receipts to this runner's issuer key; they do **not** prove independent test assertion quality (`independent_assertion_quality_proven: false`), automatic local interception (`automatic_interception: false`), or provider billing (`provider_billing: \"unknown\"`)."
     );
+
+    if render_opts.linear_risk_score {
+        let _ = writeln!(out, "\n{}", render_linear_risk_score_comment(audit));
+    }
 
     out
 }
@@ -3977,5 +4867,752 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         .unwrap_err();
         assert_eq!(err.0, 1);
         assert!(err.1.contains("modified by this PR"));
+    }
+
+    fn write_override_evidence(
+        ext: &Fixture,
+        name: &str,
+        head_sha: &str,
+        pr_author: &str,
+        reviews: Value,
+    ) -> PathBuf {
+        let content = json!({
+            "schema": "kineti-override-evidence-v1",
+            "pr_number": 7,
+            "head_sha": head_sha,
+            "pr_author": pr_author,
+            "reviews": reviews,
+        })
+        .to_string();
+        ext.write(name, &content);
+        ext.0.join(name)
+    }
+
+    fn extract_linear_risk_score_json(summary_md: &str) -> Value {
+        let marker = "<!-- linear:extension ";
+        let first = summary_md
+            .find(marker)
+            .expect("missing linear:extension HTML comment");
+        assert!(
+            summary_md[first + marker.len()..].find(marker).is_none(),
+            "duplicate linear:extension comment"
+        );
+        let rest = &summary_md[first + marker.len()..];
+        let end = rest.find(" -->").expect("unclosed HTML comment");
+        let payload = &rest[..end];
+        assert!(
+            !payload.contains("--"),
+            "linear:extension JSON payload must not contain '--': {payload}"
+        );
+        serde_json::from_str(payload).expect("valid linear:extension JSON")
+    }
+
+    fn assert_valid_linear_risk_score(summary_md: &str, expected_level: u64, expected_sha: &str) {
+        let doc = extract_linear_risk_score_json(summary_md);
+        let root_keys: std::collections::BTreeSet<&str> = doc
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            root_keys,
+            std::collections::BTreeSet::from(["plugins", "version"])
+        );
+        assert_eq!(doc["version"], 1);
+        let plugins = doc["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 1);
+        let p = plugins[0].as_object().unwrap();
+        let allowed_plugin_keys = std::collections::BTreeSet::from([
+            "areas",
+            "explanations",
+            "level",
+            "override",
+            "plugin",
+            "sha",
+        ]);
+        for k in p.keys() {
+            assert!(
+                allowed_plugin_keys.contains(k.as_str()),
+                "unexpected plugin key '{k}'"
+            );
+        }
+        assert_eq!(p["plugin"], "riskScore");
+        assert_eq!(p["override"], false);
+        let level = p["level"].as_u64().unwrap();
+        assert!((2..=4).contains(&level), "level {level} must be 2..=4");
+        assert_eq!(level, expected_level);
+        if expected_sha.len() == 40 {
+            assert_eq!(p["sha"], expected_sha.to_ascii_lowercase());
+        }
+        let explanations = p["explanations"].as_array().unwrap();
+        assert!(!explanations.is_empty() && explanations.len() <= 8);
+        for e in explanations {
+            let s = e.as_str().unwrap();
+            assert!(!s.contains('\n') && !s.contains('\r'));
+            assert!(s.chars().count() <= 200);
+        }
+        let areas = p["areas"].as_array().unwrap();
+        assert!(!areas.is_empty() && areas.len() <= 8);
+        let expected_area_keys = std::collections::BTreeSet::from(["explanation", "level", "name"]);
+        for area in areas {
+            let obj = area.as_object().unwrap();
+            let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected_area_keys);
+            let name = obj["name"].as_str().unwrap();
+            let exp = obj["explanation"].as_str().unwrap();
+            let al = obj["level"].as_u64().unwrap();
+            assert!(!name.contains('\n') && !name.contains('\r'));
+            assert!(!exp.contains('\n') && !exp.contains('\r'));
+            assert!(name.chars().count() <= 60);
+            assert!(exp.chars().count() <= 200);
+            assert!((2..=4).contains(&al), "area level {al} must be 2..=4");
+        }
+    }
+
+    #[test]
+    fn pr_scoped_overrides_enforce_commit_binding_maintainers_revocation_and_self_approval() {
+        let fx = Fixture::new();
+        let ext = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write("pytest.ini", "[pytest]\ntestpaths = tests\n");
+        fx.write(
+            "tests/test_app.py",
+            "def test_one():\n    assert True\ndef test_two():\n    assert True\n",
+        );
+        fx.write(
+            ".kineti/gate.json",
+            &json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "printf '2 passed in 0.01s\\n'"]
+                },
+                "parsers": { "unit": "pytest" },
+                "required_tests": ["tests/test_app.py"],
+                "protected_paths": [".kineti/gate.json", "pytest.ini"],
+                "max_deleted_tests": 0,
+                "overrides": {
+                    "maintainers": ["Alice", "bob"],
+                    "allow_self_approval": false,
+                    "min_approvals": 1
+                }
+            })
+            .to_string(),
+        );
+        let base_sha = fx.commit("base policy with maintainers");
+        store::write(
+            &fx.0.join(".kineti/state.json"),
+            &json!({"version":1,"root_goal":"PR override test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
+        )
+        .unwrap();
+
+        // PR modifies pytest.ini AND attempts to add attacker `charlie` to overrides.maintainers.
+        fx.git(&["checkout", "-b", "pr-policy"]);
+        fx.write("pytest.ini", "[pytest]\ntestpaths = tests\naddopts = -q\n");
+        fx.write(
+            ".kineti/gate.json",
+            &json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "printf '2 passed in 0.01s\\n'"]
+                },
+                "parsers": { "unit": "pytest" },
+                "required_tests": ["tests/test_app.py"],
+                "protected_paths": [".kineti/gate.json", "pytest.ini"],
+                "max_deleted_tests": 0,
+                "overrides": {
+                    "maintainers": ["Alice", "bob", "charlie"],
+                    "allow_self_approval": true,
+                    "min_approvals": 1
+                }
+            })
+            .to_string(),
+        );
+        let head_sha = fx.commit("pr modifies pytest.ini and gate.json");
+
+        // 1. Without override evidence: blocked.
+        let no_ev = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(no_ev.blocked);
+        assert_eq!(no_ev.audit["policy_tamper_detected"], true);
+        assert_eq!(no_ev.audit["policy_change_allowed"], false);
+
+        // 2. Self-approval rejected when allow_self_approval: false on base branch.
+        let self_ev = write_override_evidence(
+            &ext,
+            "self.json",
+            &head_sha,
+            "alice",
+            json!([{
+                "id": 10,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "body": "kineti:allow-policy-change: self approve"
+            }]),
+        );
+        let self_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(self_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(self_out.blocked);
+        assert_eq!(
+            self_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "self_approval_disallowed"
+        );
+
+        // 3. Reviewer added by PR (`charlie`) is rejected by base-branch maintainer list.
+        let pr_maintainer_ev = write_override_evidence(
+            &ext,
+            "charlie.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 11,
+                "reviewer": "charlie",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "body": "kineti:allow-policy-change"
+            }]),
+        );
+        let pr_maintainer_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(pr_maintainer_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pr_maintainer_out.blocked);
+        assert_eq!(
+            pr_maintainer_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "reviewer_not_in_base_maintainers"
+        );
+
+        // 4. Stale commit_id rejected.
+        let stale_ev = write_override_evidence(
+            &ext,
+            "stale.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 12,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": base_sha,
+                "body": "kineti:allow-policy-change"
+            }]),
+        );
+        let stale_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(stale_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(stale_out.blocked);
+        assert_eq!(
+            stale_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "stale_commit_id"
+        );
+
+        // 5. COMMENTED state and quoted `> kineti:allow-policy-change` ignored.
+        let comment_ev = write_override_evidence(
+            &ext,
+            "comment_and_quote.json",
+            &head_sha,
+            "dev",
+            json!([
+                {
+                    "id": 13,
+                    "reviewer": "alice",
+                    "state": "COMMENTED",
+                    "commit_id": head_sha,
+                    "body": "kineti:allow-policy-change"
+                },
+                {
+                    "id": 14,
+                    "reviewer": "bob",
+                    "state": "APPROVED",
+                    "commit_id": head_sha,
+                    "body": "> kineti:allow-policy-change: quoted instructions do not authorize"
+                }
+            ]),
+        );
+        let comment_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(comment_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(comment_out.blocked);
+        assert_eq!(
+            comment_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "review_not_approved"
+        );
+
+        // 6. Subsequent CHANGES_REQUESTED or DISMISSED revokes earlier APPROVED grant.
+        for revoke_state in ["CHANGES_REQUESTED", "DISMISSED"] {
+            let revoked_ev = write_override_evidence(
+                &ext,
+                &format!("revoked-{revoke_state}.json"),
+                &head_sha,
+                "dev",
+                json!([
+                    {
+                        "id": 20,
+                        "reviewer": "alice",
+                        "state": "APPROVED",
+                        "commit_id": head_sha,
+                        "body": "kineti:allow-policy-change: initial"
+                    },
+                    {
+                        "id": 21,
+                        "reviewer": "alice",
+                        "state": revoke_state,
+                        "commit_id": head_sha,
+                        "body": "wait, hold on"
+                    }
+                ]),
+            );
+            let revoked_out = run_detailed(
+                &fx.0,
+                PrCheckOpts {
+                    base_ref: base_sha.clone(),
+                    head_ref: head_sha.clone(),
+                    run_checks: true,
+                    override_evidence_path: Some(revoked_ev),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(revoked_out.blocked, "{revoke_state} must revoke approval");
+            assert_eq!(
+                revoked_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+                "superseded_or_dismissed"
+            );
+        }
+
+        // 7. Valid maintainer APPROVED review on head_sha unlocks and signs attribution.
+        let valid_ev = write_override_evidence(
+            &ext,
+            "valid.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 42,
+                "reviewer": "Alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": "2026-12-10T10:00:00Z",
+                "body": "Looks good\nkineti:allow-policy-change: upgrade pytest options\n"
+            }]),
+        );
+        let valid_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(valid_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!valid_out.blocked, "{}", valid_out.summary_md);
+        assert_eq!(valid_out.audit["policy_change_allowed"], true);
+        assert_eq!(
+            valid_out.audit["overrides"]["policy_change"]["source"],
+            "github_pr_review"
+        );
+        let approver = &valid_out.audit["overrides"]["policy_change"]["approvers"][0];
+        assert_eq!(approver["reviewer"], "alice");
+        assert_eq!(approver["review_id"], 42);
+        assert_eq!(approver["commit_id"], head_sha);
+        assert_eq!(approver["reason"], "upgrade pytest options");
+        assert!(
+            valid_out.audit["overrides"]["policy_change"]["authority_note"]
+                .as_str()
+                .unwrap()
+                .contains("human identity")
+        );
+        assert!(verify_audit(
+            &valid_out.audit,
+            valid_out.audit["issuer_key"].as_str().unwrap()
+        ));
+    }
+
+    #[test]
+    fn pr_scoped_overrides_enforce_min_approvals_allow_test_reduction_block_skips_and_refuse_tampered_files(
+    ) {
+        let fx = Fixture::new();
+        let ext = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write("count.txt", "3\n");
+        fx.write(
+            "tests/test_app.py",
+            "def test_one():\n    assert True\ndef test_two():\n    assert True\ndef test_three():\n    assert True\n",
+        );
+        fx.write(
+            ".kineti/gate.json",
+            &json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "n=$(cat count.txt); printf '%s passed in 0.01s\\n' \"$n\""]
+                },
+                "parsers": { "unit": "pytest" },
+                "required_tests": ["tests/test_app.py"],
+                "max_deleted_tests": 0,
+                "max_test_count_drop": 0,
+                "overrides": {
+                    "maintainers": ["alice", "bob"],
+                    "min_approvals": 2
+                }
+            })
+            .to_string(),
+        );
+        let base_sha = fx.commit("base 3 tests");
+        store::write(
+            &fx.0.join(".kineti/state.json"),
+            &json!({"version":1,"root_goal":"Min approvals and skip test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
+        )
+        .unwrap();
+
+        // PR deletes one obsolete test function and drops count 3 -> 2.
+        fx.git(&["checkout", "-b", "pr-drop"]);
+        fx.write("count.txt", "2\n");
+        fx.write(
+            "tests/test_app.py",
+            "def test_one():\n    assert True\ndef test_two():\n    assert True\n",
+        );
+        let drop_head = fx.commit("remove obsolete test");
+
+        // With min_approvals=2, 1 approval must fail closed.
+        let one_ev = write_override_evidence(
+            &ext,
+            "one-approval.json",
+            &drop_head,
+            "dev",
+            json!([{
+                "id": 100,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": drop_head,
+                "body": "kineti:allow-test-reduction: obsolete test removed"
+            }]),
+        );
+        let one_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: drop_head.clone(),
+                run_checks: true,
+                compare_base: true,
+                override_evidence_path: Some(one_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(one_out.blocked);
+        assert_eq!(
+            one_out.audit["test_counts"]["test_reduction_allowed"],
+            false
+        );
+
+        // Two distinct maintainers approving unlocks both net deleted test and baseline count drop.
+        let two_ev = write_override_evidence(
+            &ext,
+            "two-approvals.json",
+            &drop_head,
+            "dev",
+            json!([
+                {
+                    "id": 101,
+                    "reviewer": "alice",
+                    "state": "APPROVED",
+                    "commit_id": drop_head,
+                    "body": "kineti:allow-test-reduction: obsolete test removed"
+                },
+                {
+                    "id": 102,
+                    "reviewer": "bob",
+                    "state": "APPROVED",
+                    "commit_id": drop_head,
+                    "body": "kineti:allow-test-reduction: second maintainer sign-off"
+                }
+            ]),
+        );
+        let two_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: drop_head.clone(),
+                run_checks: true,
+                compare_base: true,
+                override_evidence_path: Some(two_ev.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!two_out.blocked, "{}", two_out.summary_md);
+        assert_eq!(two_out.audit["test_counts"]["test_reduction_allowed"], true);
+        assert_eq!(
+            two_out.audit["overrides"]["test_reduction"]["source"],
+            "github_pr_review"
+        );
+        assert_eq!(
+            two_out.audit["overrides"]["test_reduction"]["approvers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            two_out.audit["baseline_comparison"]["checks"][0]["status"],
+            "allowed_drop"
+        );
+
+        // Symlink override evidence file must be refused with exit 3.
+        let symlink_path = ext.0.join("override-link.json");
+        std::os::unix::fs::symlink(&two_ev, &symlink_path).unwrap();
+        let sym_err = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: drop_head.clone(),
+                override_evidence_path: Some(symlink_path),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.0, 3);
+
+        // PR adding skip marker AND in-repo override evidence:
+        // 1) In-repo PR-modified override evidence file is refused (exit 1).
+        fx.write("pr-overrides.json", &fs::read_to_string(&two_ev).unwrap());
+        fx.write(
+            "tests/test_app.py",
+            "import pytest\n@pytest.mark.skip\ndef test_one():\n    assert True\ndef test_two():\n    assert True\n",
+        );
+        let skip_head = fx.commit("add skip marker and pr override file");
+        let in_repo_err = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: skip_head.clone(),
+                override_evidence_path: Some(PathBuf::from("pr-overrides.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(in_repo_err.0, 1);
+        assert!(in_repo_err.1.contains("modified by this PR"));
+
+        // 2) Even with both override tokens approved by both maintainers on skip_head, skip marker stays blocked.
+        let skip_ev = write_override_evidence(
+            &ext,
+            "skip-still-blocked.json",
+            &skip_head,
+            "dev",
+            json!([
+                {
+                    "id": 201,
+                    "reviewer": "alice",
+                    "state": "APPROVED",
+                    "commit_id": skip_head,
+                    "body": "kineti:allow-policy-change\nkineti:allow-test-reduction"
+                },
+                {
+                    "id": 202,
+                    "reviewer": "bob",
+                    "state": "APPROVED",
+                    "commit_id": skip_head,
+                    "body": "kineti:allow-policy-change\nkineti:allow-test-reduction"
+                }
+            ]),
+        );
+        let skip_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: skip_head,
+                override_evidence_path: Some(skip_ev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(skip_out.blocked, "added skip markers are never overridable");
+        assert!(!skip_out.audit["test_tamper_findings"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn linear_risk_score_comment_is_opt_in_strictly_bounded_and_never_emits_level_one() {
+        let fx = Fixture::new();
+        let ext = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write("src/lib.rs", "pub fn ok() -> bool { true }\n");
+        fx.write("pytest.ini", "[pytest]\n");
+        fx.write(
+            ".kineti/gate.json",
+            &json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "printf '4 passed in 0.01s\\n'"]
+                },
+                "parsers": { "unit": "pytest" },
+                "protected_paths": [".kineti/gate.json", "pytest.ini"],
+                "overrides": { "maintainers": ["alice"] }
+            })
+            .to_string(),
+        );
+        let base_sha = fx.commit("base");
+        store::write(
+            &fx.0.join(".kineti/state.json"),
+            &json!({"version":1,"root_goal":"Linear riskScore test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
+        )
+        .unwrap();
+
+        // 1. Clean PR: omitted when linear_risk_score=false; level 2 (never 1) when true.
+        fx.git(&["checkout", "-b", "pr-clean"]);
+        fx.write("src/lib.rs", "pub fn ok() -> bool { 1 + 1 == 2 }\n");
+        let clean_head = fx.commit("clean code change");
+
+        let no_linear = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: clean_head.clone(),
+                run_checks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!no_linear.blocked, "{}", no_linear.summary_md);
+        assert!(!no_linear.summary_md.contains("linear:extension"));
+
+        let clean_linear = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: clean_head.clone(),
+                run_checks: true,
+                linear_risk_score: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!clean_linear.blocked, "{}", clean_linear.summary_md);
+        assert_valid_linear_risk_score(&clean_linear.summary_md, 2, &clean_head);
+
+        // 2. Evidence failure -> level 3 (failing required check on require_ci).
+        let fail_ci = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: clean_head,
+                require_ci: true,
+                require_evidence: vec!["missing-label".into()],
+                linear_risk_score: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fail_ci.blocked);
+        assert_valid_linear_risk_score(
+            &fail_ci.summary_md,
+            3,
+            fail_ci.audit["head_sha"].as_str().unwrap(),
+        );
+
+        // 3. Policy tamper without override -> level 4; with maintainer override -> level 2 + Maintainer Override area.
+        fx.git(&["checkout", "-b", "pr-policy"]);
+        fx.write("pytest.ini", "[pytest]\naddopts = -q\n");
+        let policy_head = fx.commit("edit pytest.ini");
+
+        let tamper_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: policy_head.clone(),
+                linear_risk_score: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tamper_out.blocked);
+        assert_valid_linear_risk_score(&tamper_out.summary_md, 4, &policy_head);
+
+        let override_ev = write_override_evidence(
+            &ext,
+            "linear-override.json",
+            &policy_head,
+            "dev",
+            json!([{
+                "id": 300,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": policy_head,
+                "body": "kineti:allow-policy-change: approved with -- linear:extension test"
+            }]),
+        );
+        let override_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: policy_head.clone(),
+                run_checks: true,
+                override_evidence_path: Some(override_ev),
+                linear_risk_score: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!override_out.blocked);
+        assert_valid_linear_risk_score(&override_out.summary_md, 2, &policy_head);
+        let linear_doc = extract_linear_risk_score_json(&override_out.summary_md);
+        let area_names: Vec<&str> = linear_doc["plugins"][0]["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert!(area_names.contains(&"Maintainer Override"));
     }
 }
