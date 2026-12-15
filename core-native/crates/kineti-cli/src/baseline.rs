@@ -395,7 +395,7 @@ pub fn export_from_receipts(
             return store::fail(
                 1,
                 format!(
-                    "check '{label}' did not observe test counts (count_observed=false); baseline requires a count-aware parser (cargo, bun, junit, or maven)"
+                    "check '{label}' did not observe test counts (count_observed=false); baseline requires a count-aware parser (cargo, bun, junit, maven, pytest, jest, vitest, or go-test)"
                 ),
             );
         };
@@ -498,7 +498,7 @@ pub fn evaluate_counts(
             }
             (Some(base_executed), None) => {
                 let detail = format!(
-                    "check '{label}': baseline expects {base_executed} executed test(s), but head check did not observe test counts (use a count-aware parser such as junit, maven, cargo, or bun)"
+                    "check '{label}': baseline expects {base_executed} executed test(s), but head check did not observe test counts (use a count-aware parser such as junit, maven, cargo, bun, pytest, jest, vitest, or go-test)"
                 );
                 findings.push(BaselineFinding {
                     label: label.clone(),

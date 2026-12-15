@@ -114,6 +114,14 @@ done
 3. If `WE1` (P-256) is still served as February 2027 approaches, trigger a Universal SSL CA rotation (or select a non-P-256 CA such as DigiCert / Let’s Encrypt P-384/RSA chain) and re-run the audit command above until every CA certificate in the served chain passes without `prime256v1`.
 4. Confirm **SSL/TLS → Edge Certificates → Post-Quantum Encryption** remains enabled (Cloudflare serves `X25519MLKEM768` by default; note that OpenSSL 3.5+ or modern Chrome/Firefox is required on the client side to negotiate and display `X25519MLKEM768`).
 
+### Release closeout site deployment (`deploy-website.yml`)
+
+After publishing a release on GitHub/crates.io/npm (and updating `package.json`, `core-native/Cargo.toml`, `scripts/install.sh`, `website/`, and `README.md` in lockstep):
+
+1. Run `python3 scripts/check-site-and-docs.py` locally (also enforced on every PR/push in `.github/workflows/kineti-gate.yml`).
+2. Manually dispatch `.github/workflows/deploy-website.yml` (`environment: website-production`, requires `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` environment secrets + separate maintainer approval).
+3. Confirm the workflow's post-deploy smoke check verifies `https://getkineti.com/` and `https://getkineti.com/docs.html` serve the exact `package.json` version (without leaking `1.3.0` upcoming-only flags on `website/index.html` while `1.2.0` is live).
+
 ### Baseline snapshot recorded December 6, 2026
 
 Both `getkineti.com` and `www.getkineti.com` served:

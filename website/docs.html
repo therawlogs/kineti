@@ -133,7 +133,7 @@ kineti setup --goal "Enforce verified AI pull requests" \
       <ul>
         <li><code>required_checks</code>: Labels that <code>kineti ci</code> and <code>action.yml</code> must verify before passing.</li>
         <li><code>commands</code>: Exact shell-free <code>argv</code> arrays keyed by label. <code>kineti ci</code> fails closed (exit <code>1</code>) whenever a required label lacks a declared command mapping (unless explicitly passed via <code>--evidence-commands</code>).</li>
-        <li><code>parsers</code>: Optional per-label parser mode (<code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"junit"</code>, <code>"maven"</code>, or <code>"exit-code"</code>).</li>
+        <li><code>parsers</code>: Optional per-label parser mode. Published <code>1.2.0</code> supports <code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"junit"</code>, <code>"maven"</code>, and <code>"exit-code"</code>; <code>main</code> (upcoming <code>1.3.0</code>) also adds native <code>"pytest"</code>, <code>"jest"</code>, <code>"vitest"</code>, and <code>"go-test"</code> parsers.</li>
         <li><code>junit_reports</code>: Optional relative JUnit XML report file/directory/glob path(s) on disk (string, string array, or per-label map, such as <code>"**/target/surefire-reports/TEST-*.xml"</code> or <code>"**/build/test-results/test/TEST-*.xml"</code>). Pre-run stale XML files are automatically excluded; zero fresh reports fail closed.</li>
         <li><code>min_passed</code>: Optional minimum observed passing count (either a positive integer or per-label map) for count-aware runners.</li>
         <li><code>require_baseline</code> &amp; <code>max_test_count_drop</code>: Optional executed test-count baseline rules (defaults: <code>false</code> and <code>0</code>). When <code>require_baseline</code> is <code>true</code>, PRs fail closed (exit <code>1</code>) unless an executed-count baseline is supplied (or <code>--compare-base</code> is used) and every required check reports observed counts (cannot use <code>exit-code</code>).</li>
@@ -186,12 +186,12 @@ kineti key rotate --algorithm ml-dsa-87 --apply</code></pre>
           <tbody>
             <tr>
               <td><code>--parser auto</code> / <code>junit</code> / <code>maven</code></td>
-              <td><code>cargo test</code>, <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>maven</code>), and JUnit XML stdout or disk files (<code>--junit-report</code> / <code>junit_reports</code>)</td>
+              <td>Published <code>1.2.0</code>: <code>cargo test</code>, <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>maven</code>), and JUnit XML stdout or disk files (<code>--junit-report</code> / <code>junit_reports</code>).<br><em>Available on <code>main</code> (upcoming <code>1.3.0</code>):</em> <code>pytest</code>, <code>jest</code> (text or <code>--json</code>), <code>vitest</code> (text or <code>--reporter=json</code>), and <code>go-test</code> (<code>go test -count=1 -json ./...</code> or <code>-v</code> fallback).</td>
               <td>Count-aware parsing. Records <code>executed = passed + failed</code> across all suites, requires <code>passed &gt; 0</code>, <code>failed == 0</code>, and <code>skipped == 0</code> unless <code>--allow-ignored</code> is explicitly passed. Disk JUnit XML reports snapshot pre-run identity so stale files in <code>target/surefire-reports</code> or <code>build/test-results</code> are excluded (Gradle users should pass <code>--rerun-tasks</code> so Gradle emits fresh XMLs). Supports <code>min_passed</code> floors and baseline count comparisons.</td>
             </tr>
             <tr>
               <td><code>--parser exit-code</code></td>
-              <td>Any allowlisted command (<code>pytest</code>, <code>jest</code>, <code>vitest</code>, <code>go test</code>, <code>node --test</code>, <code>make test</code>)</td>
+              <td>Any allowlisted command (e.g., <code>node --test</code>, <code>make test</code>, custom test wrappers, or <code>pytest</code>/<code>jest</code>/<code>vitest</code>/<code>go test</code> on published <code>1.2.0</code> without JUnit XML)</td>
               <td>Enforces exit status <code>0</code>, exact <code>argv</code>, required test path presence, untruncated capture, non-mutated workspace tree, and POSIX timeout cleanup. Explicitly records <code>"parser": "kineti-exit-code-v1"</code>, <code>"executed": null</code>, and <code>"count_observed": false</code>.</td>
             </tr>
           </tbody>
@@ -231,7 +231,7 @@ kineti pr-check \
   --summary-out .kineti/pr-summary.md</code></pre>
       </div>
       <ul>
-        <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> (for example, after CODEOWNER review).</li>
+        <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> or <em>(on <code>main</code>, upcoming <code>1.3.0</code>)</em> base-branch <code>.kineti/gate.json</code> <code>overrides</code> rules verify a PR-scoped maintainer <code>APPROVED</code> review via <code>--override-evidence</code> (PR edits to <code>overrides.maintainers</code> are ignored, and skip/weakening markers are never overridable).</li>
         <li><strong>Executed test count baseline vs. <code>main</code>:</strong> Compare PR executed counts against a <code>kineti-test-baseline-v1</code> JSON artifact from <code>main</code> (<code>--baseline &lt;path&gt;</code>, optionally signature-pinned via <code>--trusted-baseline-key &lt;pem&gt;</code>; PR-modified in-repo baseline files are refused), inline <code>--base-executed &lt;label=count&gt;</code> pairs, or local self-contained <code>--compare-base</code> (materializes <code>diff_base_sha</code>, runs base checks, and caches a locally signed baseline in <code>.kineti/baselines/</code>). Any drop beyond <code>max_test_count_drop</code> (default <code>0</code>) blocks the PR (exit <code>1</code>, <code>executed_test_count_drop</code>) unless <code>--allow-test-reduction</code> is explicitly passed.</li>
         <li><strong>Strict local checkout guard &amp; isolated <code>--sandbox docker</code>:</strong> Without <code>--sandbox docker</code>, <code>kineti review</code> refuses to execute checks locally (exit <code>2</code>) unless <code>HEAD</code> matches the resolved <code>head_sha</code> and the working tree is clean. With <code>--sandbox docker</code>, Kineti materializes and verifies the exact <code>head_sha</code> Git tree via <code>git ls-tree -r -z</code> + <code>git cat-file --batch</code> (immune to PR <code>.gitattributes</code> <code>export-ignore</code>/<code>export-subst</code>, excluding <code>.git/</code> and rejecting escaping symlinks), requires an immutable digest-pinned image (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code> in base-branch <code>sandbox.image</code> or <code>--sandbox-image</code>), runs with <code>--network=none</code>, <code>--read-only</code>, <code>--cap-drop=ALL</code>, bounded writable <code>/tmp</code> tmpfs build outputs, and zero host credentials (dependencies come from the pinned image or vendored in-repo), and logs explicit cleanup intent/outcomes in <code>.kineti/sandbox-cleanup.jsonl</code> (surfacing exit <code>3</code> with manual cleanup commands on cleanup failure).</li>
         <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser + <code>junit_reports</code>), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist (including non-secret JVM vars like <code>JAVA_HOME</code>, <code>MAVEN_HOME</code>, <code>GRADLE_HOME</code>) and Unix resource limits.</li>
@@ -313,6 +313,112 @@ jobs:
           write-step-summary: "true"</code></pre>
       </div>
       <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code (catching <code>@Disabled</code>/<code>@Ignore</code>, skip markers, and policy edits immediately); extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>junit_reports</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code> and executed-count baselines (<code>baseline</code>, <code>base-executed</code>, or <code>compare-base</code>); writes the final signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>; and optionally exports <code>baseline-out</code> when all checks pass (pass <code>require-pqc-signatures: "true"</code> to reject legacy Ed25519 keys).</p>
+
+      <h3 id="pr-overrides">Opt-in PR-scoped maintainer overrides <em>(Available on <code>main</code>, upcoming <code>1.3.0</code>)</em></h3>
+      <p>Instead of editing static workflow inputs to pass legitimate refactors, repositories can declare a protected base-branch <code>overrides</code> policy in <code>.kineti/gate.json</code> and opt into <code>resolve-pr-overrides: "true"</code>. Kineti stays fail-closed by default and enforces strict commit binding:</p>
+      <ul>
+        <li><strong>Maintainer list is locked to the base branch:</strong> Any PR edit to <code>overrides.maintainers</code> or <code>.kineti/gate.json</code> is ignored when evaluating approvals.</li>
+        <li><strong>Commit-bound &amp; revocable:</strong> Only GitHub <code>APPROVED</code> reviews whose <code>commit_id</code> matches the exact resolved <code>head_sha</code> count. Pushing a new commit automatically invalidates earlier approvals (<code>stale_commit_id</code>), and a later <code>CHANGES_REQUESTED</code> or <code>DISMISSED</code> review revokes an earlier approval from that reviewer. <code>COMMENTED</code> reviews and quoted lines starting with <code>&gt;</code> are ignored.</li>
+        <li><strong>Self-approval &amp; threshold:</strong> <code>allow_self_approval</code> defaults to <code>false</code> (the PR author cannot approve their own override) and <code>min_approvals</code> defaults to <code>1</code> (configurable <code>1..=10</code>). Approvers place <code>kineti:allow-policy-change</code> or <code>kineti:allow-test-reduction</code> (optionally followed by <code>: reason</code>) on its own line in their PR approval body.</li>
+        <li><strong>Non-overridable tamper rules:</strong> Maintainer overrides permit protected policy/workflow edits, net deleted tests, and baseline count drops—<strong>never</strong> newly added skip/focus markers (<code>it.skip</code>, <code>@Disabled</code>, <code>t.Skip</code>, <code>#[ignore]</code>) or weakening runner flags (<code>-DskipTests</code>, <code>--passWithNoTests</code>).</li>
+        <li><strong>Checkout &amp; token hygiene:</strong> Trigger on both <code>pull_request</code> and <code>pull_request_review: types: [submitted, dismissed]</code>, grant <code>pull-requests: read</code>, and pass <code>ref: ${{ github.event.pull_request.head.sha }}</code> with <code>fetch-depth: 0</code> on <code>actions/checkout</code> (because GitHub checks out <code>refs/pull/N/merge</code> on <code>pull_request</code> and the base branch by default on <code>pull_request_review</code>). <code>action.yml</code> unsets <code>KINETI_GH_TOKEN</code> before running any test commands or explainers.</li>
+      </ul>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>Base-branch .kineti/gate.json overrides block (main / upcoming 1.3.0)</span>
+          <button class="copy-btn" type="button" data-copy-target="doc-overrides-policy">Copy</button>
+        </div>
+        <pre id="doc-overrides-policy"><code>{
+  "version": 1,
+  "required_checks": ["unit"],
+  "commands": { "unit": ["pytest", "-q"] },
+  "parsers": { "unit": "pytest" },
+  "overrides": {
+    "maintainers": ["alice", "bob"],
+    "allow_self_approval": false,
+    "min_approvals": 1,
+    "allow_policy_change_token": "kineti:allow-policy-change",
+    "allow_test_reduction_token": "kineti:allow-test-reduction"
+  }
+}</code></pre>
+      </div>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>Workflow snippet for pull_request + pull_request_review overrides (main / upcoming 1.3.0)</span>
+          <button class="copy-btn" type="button" data-copy-target="doc-overrides-workflow">Copy</button>
+        </div>
+        <pre id="doc-overrides-workflow"><code>on:
+  pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  kineti-pr-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: therawlogs/kineti@&lt;commit-sha&gt;
+        with:
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          head-ref: ${{ github.event.pull_request.head.sha }}
+          resolve-pr-overrides: "true"
+          github-token: ${{ github.token }}</code></pre>
+      </div>
+
+      <h3 id="linear-risk-score">Opt-in Linear Reviews <code>riskScore</code> <em>(Available on <code>main</code>, upcoming <code>1.3.0</code>)</em></h3>
+      <p>Pass <code>--linear-risk-score</code> to <code>kineti pr-check</code> (or <code>linear-risk-score: "true"</code> in <code>action.yml</code>) to append an offline-generated <code>&lt;!-- linear:extension {"version":1,"plugins":[{"plugin":"riskScore",...}]} --&gt;</code> HTML comment to <code>summary-out</code>. Kineti makes zero API calls to Linear, emits risk levels <code>2</code>–<code>4</code> only (never level <code>1</code> so Linear Auto-Approval is not nudged without human review), sets <code>"override": false</code>, and binds the 40-hex commit SHA when present.</p>
+      <p>To keep untrusted PR test execution isolated from write tokens, use a two-job workflow so only same-repository PRs post the generated summary comment:</p>
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>Safe two-job workflow posting Linear riskScore PR comments (main / upcoming 1.3.0)</span>
+          <button class="copy-btn" type="button" data-copy-target="doc-linear-workflow">Copy</button>
+        </div>
+        <pre id="doc-linear-workflow"><code>jobs:
+  kineti-pr-gate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: therawlogs/kineti@&lt;commit-sha&gt;
+        with:
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          head-ref: ${{ github.event.pull_request.head.sha }}
+          linear-risk-score: "true"
+          summary-out: .kineti/pr-summary.md
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kineti-pr-summary
+          path: .kineti/pr-summary.md
+
+  post-linear-comment:
+    needs: [kineti-pr-gate]
+    if: always() &amp;&amp; github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kineti-pr-summary
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_REPO: ${{ github.repository }}
+        run: gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body-file pr-summary.md</code></pre>
+      </div>
     </section>
 
     <section class="docs-section" id="exits">
@@ -434,7 +540,7 @@ jobs:
       <ul>
         <li><strong>CI vs. local boundary:</strong> A protected CI runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti.</li>
         <li><strong>Signatures are not assertion quality:</strong> Artifact signatures (<code>ML-DSA-87</code> by default, with read-only legacy <code>Ed25519</code> verification) prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
-        <li><strong>Baseline trust &amp; parser transparency:</strong> Count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
+        <li><strong>Baseline trust &amp; parser transparency:</strong> In published <code>1.2.0</code>, count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). On <code>main</code> (upcoming <code>1.3.0</code>), native pure-Rust <code>pytest</code>, <code>jest</code>, <code>vitest</code>, and <code>go-test</code> parsers also record executed counts directly. <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
         <li><strong>No hidden interception or guaranteed MCP invocation:</strong> No automatic command interception, no protected writes, no atomic authorization of later writes, and no automatic redaction of credentials placed inside command arguments. Generating host configs or <code>.agents/skills/</code> does not verify host integration or guarantee that an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>).</li>
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>

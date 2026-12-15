@@ -168,10 +168,10 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
                     let p = v
                         .as_str()
                         .ok_or_else(|| Error(2, "invalid MCP argument parser".into()))?;
-                    if !["auto", "cargo", "bun", "junit", "maven", "exit-code"].contains(&p) {
+                    if !receipt::is_supported_parser(p) {
                         return store::fail(
                             2,
-                            "MCP parser must be one of: auto, cargo, bun, junit, maven, exit-code",
+                            "MCP parser must be one of: auto, cargo, bun, junit, maven, pytest, jest, vitest, go-test, exit-code",
                         );
                     }
                     p.to_string()
@@ -330,4 +330,69 @@ pub fn serve(root: &Path) -> Result<()> {
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../.kineti/native-gate-tests")
+                .join(store::nonce().unwrap());
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn evidence_record_accepts_new_polyglot_parsers_and_rejects_unknown_parser() {
+        let dir = TempRoot::new();
+
+        for parser in ["pytest", "jest", "vitest", "go-test"] {
+            let err = call(
+                &dir.0,
+                "kineti_evidence_record",
+                &json!({
+                    "label": "unit",
+                    "command": ["true"],
+                    "required_tests": ["tests/"],
+                    "parser": parser
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                !err.1.contains("MCP parser must be one of"),
+                "parser '{parser}' should be accepted by MCP validation, got: {}",
+                err.1
+            );
+        }
+
+        let err = call(
+            &dir.0,
+            "kineti_evidence_record",
+            &json!({
+                "label": "unit",
+                "command": ["true"],
+                "required_tests": ["tests/"],
+                "parser": "bogus-parser"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("MCP parser must be one of"));
+        assert!(err.1.contains("pytest"));
+        assert!(err.1.contains("go-test"));
+    }
 }
