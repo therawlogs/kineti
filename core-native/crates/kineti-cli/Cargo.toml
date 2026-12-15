@@ -6,8 +6,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://getkineti.com"
+documentation = "https://getkineti.com/docs.html"
 readme = "README.md"
 description = "Record checks, detect changed inputs, and gate participating CI on evidence and reported spending"
+keywords = ["ci", "github-actions", "verification", "mcp", "security"]
+categories = ["command-line-utilities", "development-tools::testing"]
 
 [lints]
 workspace = true

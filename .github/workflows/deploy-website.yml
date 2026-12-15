@@ -25,8 +25,16 @@ jobs:
       - name: Verify version and link parity
         run: python3 scripts/check-site-and-docs.py
 
-      - name: Verify Wrangler configuration
-        run: jq -e '.name == "kineti" and .assets.directory == "./website"' wrangler.jsonc >/dev/null
+      - name: Verify Wrangler configuration and live release parity
+        run: |
+          set -euo pipefail
+          jq -e '.name == "kineti" and .assets.directory == "./website"' wrangler.jsonc >/dev/null
+          PKG_VER="$(jq -r '.version' package.json)"
+          INST_VER="$(sed -n 's/^VERSION="\${KINETI_VERSION:-\([^}]*\)}"$/\1/p' scripts/install.sh)"
+          if [[ -z "$PKG_VER" || "$PKG_VER" != "$INST_VER" ]]; then
+            echo "::error::Refusing to deploy website while package.json ($PKG_VER) differs from live scripts/install.sh ($INST_VER)." >&2
+            exit 1
+          fi
 
       - name: Deploy static site with Wrangler
         env:
