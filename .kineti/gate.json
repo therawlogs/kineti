@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "required_checks": ["rust-unit"],
+  "commands": {
+    "rust-unit": [
+      "cargo",
+      "test",
+      "--locked",
+      "--manifest-path",
+      "core-native/Cargo.toml"
+    ]
+  },
+  "parsers": {
+    "rust-unit": "cargo"
+  },
+  "required_tests": {
+    "rust-unit": [
+      "core-native/crates/kineti-cli/src",
+      "core-native/crates/kineti-cli/tests/native_gate.rs"
+    ]
+  },
+  "protected_paths": [
+    ".kineti/gate.json",
+    ".github/workflows/",
+    "action.yml"
+  ],
+  "timeouts": {
+    "rust-unit": 600
+  },
+  "max_deleted_tests": 0,
+  "max_age_minutes": 240,
+  "require_pqc_signatures": true,
+  "overrides": {
+    "maintainers": ["therawlogs"],
+    "allow_self_approval": false,
+    "min_approvals": 1
+  }
+}
