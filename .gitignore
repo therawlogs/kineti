@@ -12,9 +12,10 @@ coverage/
 *.bun-build
 *.tgz
 
-# Local runtime state & secrets (never commit)
-.kineti/
-**/.kineti/
+# Local runtime state & secrets (never commit; .kineti/gate.json is the sole tracked base-branch policy)
+.kineti/*
+**/.kineti/*
+!.kineti/gate.json
 .agents/
 .env
 .env.*
