@@ -189,6 +189,51 @@ def main() -> int:
         if (ROOT / legacy_rel).exists():
             errors.append(f"stale unreferenced duplicate HTML still exists: {legacy_rel}")
 
+    action_verify = ROOT / "scripts" / "action-verify.sh"
+    if not action_verify.is_file() or action_verify.stat().st_size == 0:
+        errors.append("scripts/action-verify.sh must exist and be non-empty")
+
+    action_lines = read_text("action.yml").splitlines()
+    run_blocks: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(action_lines):
+        line = action_lines[idx]
+        m_block = re.match(r"^(\s*)run:\s*[|>][-+]?\s*$", line)
+        if m_block:
+            key_indent = len(m_block.group(1))
+            start_line = idx + 1
+            block_lines: list[str] = []
+            idx += 1
+            while idx < len(action_lines):
+                cur = action_lines[idx]
+                if cur.strip() == "":
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if cur_indent <= key_indent:
+                    break
+                block_lines.append(cur)
+                idx += 1
+            run_blocks.append((start_line, "\n".join(block_lines)))
+            continue
+        m_inline = re.match(r"^\s*run:\s*(.+)$", line)
+        if m_inline and not m_inline.group(1).startswith("#"):
+            run_blocks.append((idx + 1, m_inline.group(1)))
+        idx += 1
+
+    if not run_blocks:
+        errors.append("action.yml: expected at least one step run block")
+    for start_line, block_text in run_blocks:
+        if len(block_text) > 18_000:
+            errors.append(
+                f"action.yml:{start_line} run block length {len(block_text)} exceeds 18000-char limit (GitHub Actions cap is 21000)"
+            )
+        if "${{" in block_text:
+            errors.append(
+                f"action.yml:{start_line} run block must not contain '${{{{' template expressions"
+            )
+
     # Parse website/*.html and verify internal links & anchors resolve inside website/.
     website_dir = ROOT / "website"
     html_files = sorted(website_dir.glob("*.html"))

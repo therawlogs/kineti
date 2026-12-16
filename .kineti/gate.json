@@ -22,7 +22,8 @@
   "protected_paths": [
     ".kineti/gate.json",
     ".github/workflows/",
-    "action.yml"
+    "action.yml",
+    "scripts/action-verify.sh"
   ],
   "timeouts": {
     "rust-unit": 600
