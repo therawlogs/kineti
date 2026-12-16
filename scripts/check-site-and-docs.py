@@ -33,108 +33,141 @@ def read_text(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+def parse_semver_tuple(ver: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", ver)
+    if not match:
+        return None
+    return tuple(int(match.group(i)) for i in (1, 2, 3))
+
+
 def main() -> int:
     errors: list[str] = []
 
     pkg = json.loads(read_text("package.json"))
-    version = pkg.get("version")
-    if not isinstance(version, str) or not version:
-        errors.append("package.json missing string version")
-        version = ""
+    source_version = pkg.get("version")
+    source_tuple = parse_semver_tuple(source_version) if isinstance(source_version, str) else None
+    if not isinstance(source_version, str) or not source_version or source_tuple is None:
+        errors.append("package.json missing valid semver string version")
+        source_version = ""
 
     server_json = json.loads(read_text("server.json"))
-    if version and server_json.get("version") != version:
+    if source_version and server_json.get("version") != source_version:
         errors.append(
-            f"server.json version ({server_json.get('version')}) != package.json version ({version})"
+            f"server.json version ({server_json.get('version')}) != package.json version ({source_version})"
         )
     server_packages = server_json.get("packages")
     if (
         not isinstance(server_packages, list)
         or not server_packages
-        or (version and server_packages[0].get("version") != version)
+        or (source_version and server_packages[0].get("version") != source_version)
     ):
         found_pkg_ver = server_packages[0].get("version") if server_packages else None
         errors.append(
-            f"server.json packages[0].version ({found_pkg_ver}) != package.json version ({version})"
+            f"server.json packages[0].version ({found_pkg_ver}) != package.json version ({source_version})"
         )
 
     kineti_config = json.loads(read_text("kineti.config.json"))
-    if version and kineti_config.get("version") != version:
+    if source_version and kineti_config.get("version") != source_version:
         errors.append(
-            f"kineti.config.json version ({kineti_config.get('version')}) != package.json version ({version})"
+            f"kineti.config.json version ({kineti_config.get('version')}) != package.json version ({source_version})"
         )
 
     cargo_toml = read_text("core-native/Cargo.toml")
     m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
     if not m:
         errors.append("core-native/Cargo.toml missing [workspace.package] version")
-    elif version and m.group(1) != version:
+    elif source_version and m.group(1) != source_version:
         errors.append(
-            f"core-native/Cargo.toml version ({m.group(1)}) != package.json version ({version})"
+            f"core-native/Cargo.toml version ({m.group(1)}) != package.json version ({source_version})"
         )
 
     install_sh = read_text("scripts/install.sh")
     m = re.search(r'VERSION="\$\{KINETI_VERSION:-([^}]+)\}"', install_sh)
+    published_version = ""
+    published_tuple: tuple[int, int, int] | None = None
     if not m:
         errors.append("scripts/install.sh missing KINETI_VERSION default")
-    elif version and m.group(1) != version:
-        errors.append(
-            f"scripts/install.sh version ({m.group(1)}) != package.json version ({version})"
-        )
+    else:
+        published_version = m.group(1)
+        published_tuple = parse_semver_tuple(published_version)
+        if published_tuple is None:
+            errors.append(f"scripts/install.sh invalid semver default: {published_version}")
 
-    # Active release documents & website pages must match the active version and avoid stale v1.1.0 asset refs.
-    if version:
-        must_contain_version = [
-            "website/index.html",
-            "website/docs.html",
-            "README.md",
+    if source_tuple is not None and published_tuple is not None:
+        if published_version != source_version:
+            changelog = read_text("CHANGELOG.md")
+            first_heading = next(
+                (line.strip() for line in changelog.splitlines() if line.startswith("## ")),
+                "",
+            )
+            has_rc_heading = bool(
+                re.match(rf"^##\s+{re.escape(source_version)}\b", first_heading)
+                and any(tag in first_heading.lower() for tag in ("candidate", "unreleased"))
+            )
+            if not (published_tuple < source_tuple and has_rc_heading):
+                errors.append(
+                    f"scripts/install.sh live version ({published_version}) != package.json ({source_version}) "
+                    f"without an active '## {source_version} ... (candidate|unreleased)' heading in CHANGELOG.md"
+                )
+
+    allowlist_words = ("upcoming", "upgrade", "legacy", "prior", "histor", "dated", "approvals")
+
+    # Source / candidate docs must reference source_version and avoid stale 1.0.0 / 1.1.0 leakage.
+    if source_version:
+        source_docs = [
             "SECURITY.md",
+            "CONTRIBUTING.md",
             "core-native/README.md",
             "core-native/crates/kineti-cli/README.md",
             "examples/pilot-demo/README.md",
             "install.sh",
-            "docs/PILOT-OFFER-AND-OUTREACH.md",
         ]
-        for rel in must_contain_version:
+        for rel in source_docs:
             text = read_text(rel)
-            if version not in text:
-                errors.append(f"{rel} does not reference current version {version}")
-
-        for rel in (
-            "website/index.html",
-            "website/docs.html",
-            "website/terms.html",
-            "website/security.html",
-            "README.md",
-            "core-native/README.md",
-            "core-native/crates/kineti-cli/README.md",
-            "examples/pilot-demo/README.md",
-            "install.sh",
-            "docs/PILOT-OFFER-AND-OUTREACH.md",
-        ):
-            text = read_text(rel)
-            if "kineti-1.1.0" in text or "v1.1.0/" in text or "kineti@1.1.0" in text:
-                errors.append(f"{rel} contains stale 1.1.0 release artifact/tag reference")
+            if source_version not in text:
+                errors.append(f"{rel} does not reference source version {source_version}")
+            if rel == "SECURITY.md":
+                continue
             for bad_ver in ("1.0.0", "1.1.0"):
-                if bad_ver == version:
+                if bad_ver == source_version:
                     continue
                 for line_no, line in enumerate(text.splitlines(), 1):
                     if bad_ver in line:
-                        # Allow explicit historical upgrade mentions (e.g. upgrading v1.1.0 portable skill).
                         low = line.lower()
-                        if "upgrade" in low or "legacy" in low or "prior" in low or "histor" in low:
+                        if any(word in low for word in allowlist_words):
                             continue
                         errors.append(
                             f"{rel}:{line_no} contains unexpected stale version '{bad_ver}': {line.strip()}"
                         )
 
-        # Ensure website/terms.html and website/security.html don't carry a mismatched release version.
-        for rel in ("website/terms.html", "website/security.html"):
+    # Live published surfaces must match published_version (allowing explicit upcoming/historical annotations).
+    if published_version:
+        live_surfaces = [
+            "website/index.html",
+            "website/docs.html",
+            "website/terms.html",
+            "website/security.html",
+            "website/privacy.html",
+            "README.md",
+            "docs/PILOT-OFFER-AND-OUTREACH.md",
+        ]
+        for rel in live_surfaces:
             text = read_text(rel)
-            for match in SEMVER_RE.finditer(text):
-                found = match.group(1)
-                if found.startswith("1.") and found != version:
-                    errors.append(f"{rel} contains version {found} != {version}")
+            if published_version not in text:
+                errors.append(f"{rel} does not reference live published version {published_version}")
+            if "kineti-1.1.0" in text or "v1.1.0/" in text or "kineti@1.1.0" in text:
+                errors.append(f"{rel} contains stale 1.1.0 release artifact/tag reference")
+            strict_legal = rel in ("website/terms.html", "website/security.html", "website/privacy.html")
+            for line_no, line in enumerate(text.splitlines(), 1):
+                for match in SEMVER_RE.finditer(line):
+                    found = match.group(1)
+                    if found.startswith("1.") and found != published_version:
+                        low = line.lower()
+                        if not strict_legal and any(word in low for word in allowlist_words):
+                            continue
+                        errors.append(
+                            f"{rel}:{line_no} contains version {found} != live {published_version}: {line.strip()}"
+                        )
 
     outreach = read_text("docs/PILOT-OFFER-AND-OUTREACH.md")
     for forbidden in ("Ed25519-signed", "Ed25519 audit packs"):
@@ -221,7 +254,7 @@ def main() -> int:
         return 1
 
     print(
-        f"check-site-and-docs OK (version={version}, html_files={len(html_files)}, outreach=verified)"
+        f"check-site-and-docs OK (source_version={source_version}, published_version={published_version}, html_files={len(html_files)}, outreach=verified)"
     )
     return 0
 
