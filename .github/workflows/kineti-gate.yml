@@ -1,12 +1,15 @@
 name: Native gate checks
 on:
   pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
   push:
     branches: [main]
 permissions:
   contents: read
 jobs:
   test:
+    if: github.event_name != 'pull_request_review'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -21,3 +24,28 @@ jobs:
       - run: python3 scripts/check-site-and-docs.py
       - run: cargo build --release --locked --manifest-path core-native/Cargo.toml
       - run: KINETI_BIN="$PWD/core-native/target/release/kineti" ./examples/pilot-demo/run-demo.sh
+
+  kineti-pr-gate:
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - name: Run Kineti PR Verification Gate (self-dogfood)
+        uses: ./
+        with:
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          head-ref: ${{ github.event.pull_request.head.sha }}
+          resolve-pr-overrides: "true"
+          github-token: ${{ github.token }}
+          require-pqc-signatures: "true"
+          linear-risk-score: "true"
+          write-step-summary: "true"
