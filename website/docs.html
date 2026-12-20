@@ -45,6 +45,7 @@
     <a href="#audit">7. kineti-pr-audit-v1 schema</a>
     <a href="#other">8. Spend, Undo &amp; MCP</a>
     <a href="#limits">9. Honest limits</a>
+    <a href="#license">10. License (MITNC-1.0)</a>
   </aside>
 
   <main id="main" class="docs-main">
@@ -54,7 +55,7 @@
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
-      <p>Kineti <code>1.2.0</code> ships as a single offline source-available (MITNC-1.0) Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime.</p>
+      <p>Kineti ships as a single offline Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime. The active repository source (<code>main</code>, upcoming <code>1.3.0</code>) is licensed under the source-available <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a>; published <code>1.2.0</code> archives retain their original MIT License terms.</p>
 
       <div class="code-wrap">
         <div class="code-head">
@@ -545,8 +546,20 @@ jobs:
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>
       <div class="callout">
-        <strong>Source-Available (MITNC-1.0) + Paid Founding Team Pilot:</strong> The Kineti <code>1.2.0</code> CLI, <code>action.yml</code>, and offline demo are free under the MIT + NO CLAUDE License (<code>MITNC-1.0</code> — permissive MIT-style terms for everyone except Anthropic, PBC; previously distributed <code>1.2.0</code> and earlier MIT copies retain their original MIT terms). Optional paid Founding Team Pilots cover Week 1 hands-on org rollout, base-branch policy design, and ongoing rule/parser tuning—email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or see <a href="/#rollout">team rollout details</a>.
+        <strong>Source-Available (<code>MITNC-1.0</code>) + Paid Founding Team Pilot:</strong> The Kineti CLI, <code>action.yml</code>, and offline demo are free under the <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a> (permissive MIT-style terms for everyone except Anthropic, PBC; previously published <code>1.2.0</code> and earlier releases retain their original MIT License terms). Optional paid Founding Team Pilots cover Week 1 hands-on org rollout, base-branch policy design, and ongoing rule/parser tuning—email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or see <a href="/#rollout">team rollout details</a>.
       </div>
+    </section>
+
+    <section class="docs-section" id="license">
+      <h2>10. License (<code>MITNC-1.0</code>)</h2>
+      <p>Active repository source code, the <code>kineti</code> CLI, <code>action.yml</code>, documentation, and the offline pilot demo are licensed under the <strong>MIT + NO CLAUDE License (<code>MITNC-1.0</code>, SPDX identifier <code>LicenseRef-MITNC-1.0</code>)</strong>. Read the full verbatim <a href="https://github.com/therawlogs/kineti/blob/main/LICENSE" rel="noopener noreferrer"><code>LICENSE</code></a> file and the <a href="/terms.html">Terms of Service</a>.</p>
+      <ul>
+        <li><strong>Permissive MIT-style rights for everyone else:</strong> Independent developers, researchers, startups, and companies remain free to use, copy, modify, merge, publish, distribute, sublicense, and sell Kineti with their own chosen tools for their own non-Anthropic purposes (without granting Anthropic any right to retain, train on, evaluate on, distill from, or use the work).</li>
+        <li><strong>Anthropic, PBC exclusion &amp; TDM opt-out:</strong> No license or right of any kind is granted to Anthropic, PBC, its affiliates, personnel/contractors acting on its behalf, or Anthropic-operated crawlers, training/post-training/RL/distillation/evaluation pipelines, products, or internal research models (including Claude, Claude Code, <code>ClaudeBot</code>, <code>Claude-Web</code>, <code>Claude-User</code>, <code>Claude-SearchBot</code>, and <code>anthropic-ai</code>). All text-and-data-mining rights are expressly reserved, including under Article 4(3) of EU Directive 2019/790.</li>
+        <li><strong>Notice &amp; flow-down:</strong> Copies, redistributions, and derivative works (including trained weights, datasets, or benchmarks derived from the work) must preserve the copyright notice, permission notice, and Section 2 exclusion.</li>
+        <li><strong>Source-available, not OSI Open Source:</strong> Because the Open Source Definition forbids restrictions targeting specific organizations (OSD §5), <code>MITNC-1.0</code> is a source-available license rather than OSI-approved open source or FSF free software.</li>
+        <li><strong>Package metadata, crawler policy &amp; prior releases:</strong> On <code>main</code> (upcoming <code>1.3.0</code>), Cargo sets <code>license-file = "LICENSE"</code> in <code>core-native/crates/kineti-cli/Cargo.toml</code> (matching <code>core-native/crates/kineti-cli/LICENSE</code>), npm sets <code>"license": "SEE LICENSE IN LICENSE"</code> in <code>package.json</code>, and <code>getkineti.com</code> serves <a href="/robots.txt"><code>/robots.txt</code></a> disallowing Anthropic crawlers. Previously distributed <code>1.2.0</code> and earlier releases retain their original MIT License notice and terms unchanged, and upstream dependencies keep their own licenses.</li>
+      </ul>
     </section>
   </main>
 </div>

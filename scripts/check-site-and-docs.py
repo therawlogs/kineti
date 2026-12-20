@@ -293,13 +293,60 @@ def main() -> int:
                     f"{rel_src}: {attr}={raw_ref!r} targets missing anchor #{frag} in {rel_dst}"
                 )
 
+    # Verify MITNC-1.0 license parity across LICENSE files, manifests, robots.txt, and website HTML.
+    root_license_path = ROOT / "LICENSE"
+    crate_license_path = ROOT / "core-native" / "crates" / "kineti-cli" / "LICENSE"
+    if not root_license_path.is_file() or not crate_license_path.is_file():
+        errors.append("LICENSE and core-native/crates/kineti-cli/LICENSE must both exist")
+    else:
+        root_license_bytes = root_license_path.read_bytes()
+        crate_license_bytes = crate_license_path.read_bytes()
+        if root_license_bytes != crate_license_bytes:
+            errors.append("LICENSE and core-native/crates/kineti-cli/LICENSE must be byte-for-byte identical")
+        if b"SPDX-License-Identifier: LicenseRef-MITNC-1.0" not in root_license_bytes:
+            errors.append("LICENSE missing 'SPDX-License-Identifier: LicenseRef-MITNC-1.0'")
+
+    if pkg.get("license") != "SEE LICENSE IN LICENSE":
+        errors.append(
+            f"package.json license ({pkg.get('license')!r}) != 'SEE LICENSE IN LICENSE'"
+        )
+    pkg_files = pkg.get("files")
+    if not isinstance(pkg_files, list) or "LICENSE" not in pkg_files:
+        errors.append("package.json files array must include 'LICENSE'")
+
+    ws_block_match = re.search(r"(?ms)^\[workspace\.package\](.*?)(?=^\[|\Z)", cargo_toml)
+    if ws_block_match and re.search(r'(?m)^license\s*=\s*"MIT"', ws_block_match.group(1)):
+        errors.append('core-native/Cargo.toml [workspace.package] must not contain license = "MIT"')
+
+    crate_cargo_toml = read_text("core-native/crates/kineti-cli/Cargo.toml")
+    if not re.search(r'(?m)^license-file\s*=\s*"LICENSE"\s*$', crate_cargo_toml):
+        errors.append('core-native/crates/kineti-cli/Cargo.toml must set license-file = "LICENSE"')
+    if re.search(r"(?m)^license(?:\.workspace)?\s*=", crate_cargo_toml):
+        errors.append("core-native/crates/kineti-cli/Cargo.toml must not set license or license.workspace alongside license-file")
+
+    robots_path = website_dir / "robots.txt"
+    if not robots_path.is_file():
+        errors.append("website/robots.txt must exist")
+    else:
+        robots_text = robots_path.read_text(encoding="utf-8")
+        for agent in ("ClaudeBot", "Claude-Web", "Claude-User", "Claude-SearchBot", "anthropic-ai"):
+            if not re.search(
+                rf"(?m)^User-agent:\s*{re.escape(agent)}\s*$\n^Disallow:\s*/\s*$",
+                robots_text,
+            ):
+                errors.append(f"website/robots.txt missing 'Disallow: /' block for {agent}")
+
+    for html_path in html_files:
+        if "MIT license," in html_path.read_text(encoding="utf-8"):
+            errors.append(f"{html_path.relative_to(ROOT)} contains stale footer text 'MIT license,'")
+
     if errors:
         for err in errors:
             print(f"check-site-and-docs error: {err}", file=sys.stderr)
         return 1
 
     print(
-        f"check-site-and-docs OK (source_version={source_version}, published_version={published_version}, html_files={len(html_files)}, outreach=verified)"
+        f"check-site-and-docs OK (source_version={source_version}, published_version={published_version}, html_files={len(html_files)}, outreach=verified, license=MITNC-1.0)"
     )
     return 0
 
