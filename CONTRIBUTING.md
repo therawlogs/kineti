@@ -1,7 +1,7 @@
 # Contributing to Kineti
 
 Use plain words, keep changes focused, and run checks before asking for review.
-The active product is the open-core (MIT) native gate in the single `kineti-cli` crate. Its
+The active product is the source-available (MIT + NO CLAUDE / MITNC-1.0) native gate in the single `kineti-cli` crate. Its
 executable is `kineti`; the npm package is `kineti`. Bun, the dashboard and the
 old multi-crate harness are historical, not contributor prerequisites.
 The current source candidate is 1.3.0. Its exact binaries and installed packages
@@ -132,7 +132,7 @@ it does not intercept unrelated commands or provide protected writes.
 
 We follow the Developer Certificate of Origin (DCO) version 1.1. By contributing,
 you certify that you wrote the changes or have the legal right to submit them
-under the project's MIT License.
+under the project's MIT + NO CLAUDE License (MITNC-1.0).
 
 1. Sign off every commit: `git commit -s -m "fix: describe the concrete change"`.
    The message must include `Signed-off-by: Full Name <email@example.com>`.
@@ -161,7 +161,7 @@ installed Cargo or npm package on any other target.
 
 The [0.6.0 contract](docs/GATE-0.6.0-CONTRACT.md), its approved accounting
 amendment, and the separately approved local repair contract
-retain the behavior/accounting baseline. The owner's 1.3.0 open-core preparation
+retain the behavior/accounting baseline. The owner's 1.3.0 source-available preparation
 instruction selects the current candidate version; its artifact acceptance and
 publication/accounting approval remain separate. Preserve older
 published crates and dated release records. No automatic version bump, tag,

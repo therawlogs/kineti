@@ -2,9 +2,9 @@
 
 **Fixed rules decide pass or fail. AI investigates and explains what's blocking a safe merge.**
 
-`kineti-cli` ships the standalone, offline, MIT-licensed `kineti` executable for Linux and macOS (`x64` and `arm64`). It locks test policy to your protected base branch, scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for skipped/disabled (`@Disabled`, `@Ignore`, `#[ignore]`, `it.skip`, `@pytest.mark.skip`, `t.Skip`) or deleted tests and build/workflow edits, blocks executed test-count drops versus `main`, enforces fail-closed PR-scoped maintainer overrides (`overrides.maintainers`), supervises allowlisted test runs with credential scrubbing or a digest-pinned `--network=none` Docker sandbox, and emits post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` bundles (with read-only legacy Ed25519 verification), redacted `kineti-investigation-packet-v1` packets, and optional offline Linear Reviews `riskScore` blocks.
+`kineti-cli` ships the standalone, offline, source-available (MITNC-1.0) `kineti` executable for Linux and macOS (`x64` and `arm64`). It locks test policy to your protected base branch, scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for skipped/disabled (`@Disabled`, `@Ignore`, `#[ignore]`, `it.skip`, `@pytest.mark.skip`, `t.Skip`) or deleted tests and build/workflow edits, blocks executed test-count drops versus `main`, enforces fail-closed PR-scoped maintainer overrides (`overrides.maintainers`), supervises allowlisted test runs with credential scrubbing or a digest-pinned `--network=none` Docker sandbox, and emits post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` bundles (with read-only legacy Ed25519 verification), redacted `kineti-investigation-packet-v1` packets, and optional offline Linear Reviews `riskScore` blocks.
 
-> **Release status (`1.3.0` candidate; `1.2.0` live):** Source metadata is prepared for the `1.3.0` open-core release candidate; separate reviewed 4-platform artifact digests and accounting approval gate registry publication. `1.2.0` remains the latest published release on `crates.io`, `npm`, and GitHub Release `v1.2.0` (4-platform acceptance run `47795958380`). Historical `0.6.1` packages remain retired (yanked on crates.io, deprecated on npm). Older pre-0.6.0 assistant releases remain in Git history; harness execution, model routing, delegation, swarm, dashboard, memory, evaluator services, and protected writes are removed from the active product.
+> **Release status (`1.3.0` candidate; `1.2.0` live):** Source metadata is prepared for the `1.3.0` source-available (`MITNC-1.0`) release candidate; separate reviewed 4-platform artifact digests and accounting approval gate registry publication. `1.2.0` remains the latest published release on `crates.io`, `npm`, and GitHub Release `v1.2.0` (4-platform acceptance run `47795958380`). Historical `0.6.1` packages remain retired (yanked on crates.io, deprecated on npm). Older pre-0.6.0 assistant releases remain in Git history; harness execution, model routing, delegation, swarm, dashboard, memory, evaluator services, and protected writes are removed from the active product.
 
 ## Install & Run
 
@@ -72,6 +72,6 @@ kineti self-test
 
 ## Links
 
-- Documentation & Open-Core Pilot: [https://getkineti.com](https://getkineti.com)
+- Documentation & Founding Team Pilot: [https://getkineti.com](https://getkineti.com)
 - Repository: [https://github.com/therawlogs/kineti](https://github.com/therawlogs/kineti)
-- License: MIT
+- License: MIT + NO CLAUDE License (MITNC-1.0 / LicenseRef-MITNC-1.0) — see LICENSE

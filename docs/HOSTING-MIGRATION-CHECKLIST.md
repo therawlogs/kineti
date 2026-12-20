@@ -34,7 +34,7 @@
    - **Build output directory:** `website`
 4. Click **Save and Deploy**.
 5. Verify the preview deployment (`https://getkineti.pages.dev`):
-   - `/` loads the Crisp Light Editorial homepage, interactive 4-scene PR simulator, tabbed install switcher, and Open-Core MIT + Founding Team Pilot pricing (`$1,500` / `$299/mo`).
+   - `/` loads the Crisp Light Editorial homepage, interactive 4-scene PR simulator, tabbed install switcher, and Source-Available (MITNC-1.0) + Founding Team Pilot pricing (`$1,500` / `$299/mo`).
    - `/docs.html`, `/terms.html`, `/privacy.html`, `/styles.css`, and `/favicon.svg` all return HTTP `200`.
    - Browser DevTools Network tab shows zero third-party requests, zero `404`s, and zero console errors.
 

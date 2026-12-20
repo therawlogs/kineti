@@ -2,7 +2,7 @@
 
 Kineti records checks, detects changed inputs and PR-diff policy/test tampering,
 and blocks participating CI commands when evidence or reported spending fails
-policy. The active open-core (MIT) release line is **Kineti `1.x`** (`1.2.0` live; `1.3.0` candidate), built
+policy. The active source-available (MITNC-1.0) release line is **Kineti `1.x`** (`1.2.0` live; `1.3.0` candidate), built
 from the single `kineti-cli` crate providing `kineti` and the composite GitHub
 Action (`action.yml`). Local candidate builds require fresh verification and do
 not authorize publication or deployment without separate owner approval. This
@@ -18,7 +18,7 @@ in Git history.
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `1.x` | Yes (best-effort) | Active open-core (MIT) native gate & Linux GitHub Actions PR anti-tampering line (`kineti-cli`). |
+| `1.x` | Yes (best-effort) | Active source-available (MITNC-1.0) native gate & Linux GitHub Actions PR anti-tampering line (`kineti-cli`). |
 | `0.6.x` | No | Historical registry packages are retired (deprecated on npm, yanked on crates.io). |
 | `0.5.x` and earlier | No | Legacy release line preserved in Git history only; no longer supported. |
 
