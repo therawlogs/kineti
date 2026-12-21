@@ -1,11 +1,11 @@
-# Kineti 1.3.0 (candidate) — Offline AI-PR Gate Demo
+# Kineti 1.4.0 (candidate) — Offline AI-PR Gate Demo
 
 A self-contained, zero-network demonstration of Kineti’s **AI-PR Verification & Anti-Tampering Gate** (Source-Available MITNC-1.0). It initializes a disposable temporary Git repository (automatically deleted on exit), commits a protected base-branch `.kineti/gate.json` alongside Python, JS, and Rust test fixtures, and executes four live scenarios in under 15 seconds.
 
 ## Prerequisites
 
 - `git` and `python3` on `PATH`
-- A compiled native `kineti` executable (`1.3.0` candidate from source, or published `1.2.0`)
+- A compiled native `kineti` executable (`1.4.0` candidate from source, or published `1.3.0`)
 
 Build from source if you have not already:
 
@@ -46,6 +46,6 @@ No files inside this repository or your host `$HOME/.codex` directory are modifi
 ## Honest Scope & Limits
 
 - **CI runner trust boundary:** This script runs locally to demonstrate CLI behavior offline. In production, real anti-tampering enforcement requires running `kineti pr-check` and `action.yml` on a protected Linux CI runner reading `.kineti/gate.json` from the protected base branch.
-- **Parser transparency:** Scenes 3 and 4 run Python’s stdlib `unittest` fixture using `--parser exit-code`, which explicitly records `"count_observed": false` (distinct from count-aware parsing for `cargo test`, multi-suite `bun test`, Maven, and JUnit XML in published `1.2.0`, plus native `pytest`/`jest`/`vitest`/`go-test` parsers on `main`).
+- **Parser transparency:** Scenes 3 and 4 run Python’s stdlib `unittest` fixture using `--parser exit-code`, which explicitly records `"count_observed": false` (distinct from count-aware parsing for `cargo test`, multi-suite `bun test`, Maven, JUnit XML, and native `pytest`/`jest`/`vitest`/`go-test` parsers in published `1.3.0`).
 - **Signatures vs. assertion quality:** Post-quantum `ML-DSA-87` signatures on `kineti-pr-audit-v1` establish record integrity relative to the signing key—not assertion quality (`"independent_assertion_quality_proven": false`).
 - **No hidden hooks or sandboxing:** Kineti does not provide automatic command interception, protected writes, or kernel sandboxing. Cursor and Antigravity remain unverified hosts.

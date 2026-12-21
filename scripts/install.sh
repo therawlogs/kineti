@@ -2,7 +2,7 @@
 set -eu
 
 REPO="therawlogs/kineti"
-VERSION="${KINETI_VERSION:-1.2.0}"
+VERSION="${KINETI_VERSION:-1.3.0}"
 INSTALL_DIR="${KINETI_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"

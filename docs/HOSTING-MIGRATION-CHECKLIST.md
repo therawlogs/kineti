@@ -127,7 +127,7 @@ After publishing a release on GitHub/crates.io/npm (and updating `package.json`,
 
 1. Run `python3 scripts/check-site-and-docs.py` locally (also enforced on every PR/push in `.github/workflows/kineti-gate.yml`).
 2. Manually dispatch `.github/workflows/deploy-website.yml` (`environment: website-production`, requires `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` environment secrets + separate maintainer approval).
-3. Confirm the workflow's post-deploy smoke check verifies `https://getkineti.com/` and `https://getkineti.com/docs.html` serve the exact `package.json` version (without leaking `1.3.0` upcoming-only flags on `website/index.html` while `1.2.0` is live).
+3. Confirm the workflow's post-deploy smoke check verifies `https://getkineti.com/` and `https://getkineti.com/docs.html` serve the exact `package.json` version (without leaking `1.4.0` upcoming-only claims on `website/index.html` while `1.3.0` is live).
 
 ### Baseline snapshot recorded December 6, 2026
 

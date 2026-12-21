@@ -1,3 +1,3 @@
 #!/bin/sh
-printf "%s\n" "Build Kineti 1.3.0 candidate from source with 'cargo build --release --locked --manifest-path core-native/Cargo.toml', or install live 1.2.0 via 'cargo install kineti-cli --version =1.2.0 --locked', 'npm install -g kineti@1.2.0', or './scripts/install.sh'. Then preview: kineti setup --goal <explicit-goal>."
+printf "%s\n" "Build Kineti 1.4.0 candidate from source with 'cargo build --release --locked --manifest-path core-native/Cargo.toml', or install live 1.3.0 via 'cargo install kineti-cli --version =1.3.0 --locked', 'npm install -g kineti@1.3.0', or './scripts/install.sh'. Then preview: kineti setup --goal <explicit-goal>."
 exit 2

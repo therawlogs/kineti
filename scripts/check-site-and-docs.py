@@ -112,7 +112,7 @@ def main() -> int:
 
     allowlist_words = ("upcoming", "upgrade", "legacy", "prior", "histor", "dated", "approvals")
 
-    # Source / candidate docs must reference source_version and avoid stale 1.0.0 / 1.1.0 leakage.
+    # Source / candidate docs must reference source_version and avoid stale 1.0.0 / 1.1.0 / 1.2.0 leakage.
     if source_version:
         source_docs = [
             "SECURITY.md",
@@ -128,7 +128,7 @@ def main() -> int:
                 errors.append(f"{rel} does not reference source version {source_version}")
             if rel == "SECURITY.md":
                 continue
-            for bad_ver in ("1.0.0", "1.1.0"):
+            for bad_ver in ("1.0.0", "1.1.0", "1.2.0"):
                 if bad_ver == source_version:
                     continue
                 for line_no, line in enumerate(text.splitlines(), 1):
@@ -155,8 +155,16 @@ def main() -> int:
             text = read_text(rel)
             if published_version not in text:
                 errors.append(f"{rel} does not reference live published version {published_version}")
-            if "kineti-1.1.0" in text or "v1.1.0/" in text or "kineti@1.1.0" in text:
-                errors.append(f"{rel} contains stale 1.1.0 release artifact/tag reference")
+            for stale_art in (
+                "kineti-1.1.0",
+                "v1.1.0/",
+                "kineti@1.1.0",
+                "kineti-1.2.0",
+                "v1.2.0/",
+                "kineti@1.2.0",
+            ):
+                if stale_art in text:
+                    errors.append(f"{rel} contains stale release artifact/tag reference: {stale_art}")
             strict_legal = rel in ("website/terms.html", "website/security.html", "website/privacy.html")
             for line_no, line in enumerate(text.splitlines(), 1):
                 for match in SEMVER_RE.finditer(line):

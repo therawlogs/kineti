@@ -1,4 +1,4 @@
-# Kineti 1.2.0 — AI-PR Verification & Anti-Tampering Gate
+# Kineti 1.3.0 — AI-PR Verification & Anti-Tampering Gate
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
@@ -28,7 +28,7 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 ### How Kineti Compares (`CODEOWNERS`, Rulesets & Linear Reviews)
 
 - **Why not just GitHub Rulesets + `CODEOWNERS`?** Branch rulesets and `CODEOWNERS` can lock `.github/workflows/` and root test configs, but cannot inspect edits inside regular test files. Unless senior engineers become `CODEOWNERS` of every test file in the repository, an agent can add `it.skip(...)` / `@Disabled` / `t.Skip`, delete 20 test cases, or shrink executed tests from 400 to 150 without triggering a `CODEOWNERS` check. Kineti inspects diffs and executed test counts against protected base-branch `.kineti/gate.json` baselines.
-- **Why use Kineti alongside Linear Reviews (or other human/AI code reviewers)?** Most human review bottlenecks are comprehension, architecture, security, and weak assertions (`assert True`)—exactly what Linear Diffs and Guided Reviews target. Kineti checks deterministic test integrity before review (`"Configured checks passed"`, `"independent_assertion_quality_proven": false`), and on `main` (upcoming `1.3.0`) adds an opt-in `--linear-risk-score` comment block so tamper findings surface right inside Linear Reviews with zero API calls.
+- **Why use Kineti alongside Linear Reviews (or other human/AI code reviewers)?** Most human review bottlenecks are comprehension, architecture, security, and weak assertions (`assert True`)—exactly what Linear Diffs and Guided Reviews target. Kineti checks deterministic test integrity before review (`"Configured checks passed"`, `"independent_assertion_quality_proven": false`), and adds an opt-in `--linear-risk-score` comment block so tamper findings surface right inside Linear Reviews with zero API calls.
 
 ---
 
@@ -36,7 +36,7 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 
 | Tier | License / Scope | What You Get |
 | --- | --- | --- |
-| **Source-Available CLI & Action** | **Free · MIT + NO CLAUDE (`MITNC-1.0`)** | Full native Rust `kineti` binary, `kineti review` & `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, sanitized `kineti-investigation-packet-v1`, local MCP server, reported-spend checks, and offline demo. |
+| **Source-Available CLI & Action** | **Free · MIT + NO CLAUDE (`MITNC-1.0`)** | Full native Rust `kineti` binary, `kineti review` & `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, sanitized `kineti-investigation-packet-v1`, local MCP server, reported-spend checks, and offline demo. *(Applies to `main` / upcoming `1.4.0`; published `1.3.0` and earlier releases remain MIT.)* |
 | **Founding Team Setup** | **Fixed-scope rollout** | Hands-on Week 1 rollout across unlimited repositories in your org, base-branch `.kineti/gate.json` + CODEOWNERS policy design, GitHub Actions & audit-pack wiring, and 30 days of direct founder tuning. |
 | **Design-Partner Pilot** | **Ongoing support** | Ongoing org support, rule/parser tuning across unlimited repos during pilot, priority CI hotfixes, and direct roadmap input. Cancel anytime with 30 days' notice. |
 
@@ -70,20 +70,20 @@ kineti setup --goal "Ship verified pull requests"
 kineti setup --goal "Ship verified pull requests" --apply
 ```
 
-This generates `.kineti/state.json`, a fail-closed starter `.kineti/gate.json` (or accepts explicit `--label` / `--command` / `--required-test`), `.gitignore` rules keeping `.kineti/` runtime state out of Git, one portable agent skill (`.agents/skills/kineti-pr-review/SKILL.md`), optional Codex MCP registration, and a commit-pinned `.github/workflows/kineti-pr-gate.yml` that downloads `kineti-1.2.0.tgz`, verifies its exact SHA-256 and target binary checksum, and runs `therawlogs/kineti@059631e2c91561ccb61691f67bdfa85a7a85d9af` (`v1.2.0`) with `permissions: contents: read`.
+This generates `.kineti/state.json`, a fail-closed starter `.kineti/gate.json` (or accepts explicit `--label` / `--command` / `--required-test`), `.gitignore` rules keeping `.kineti/` runtime state out of Git, one portable agent skill (`.agents/skills/kineti-pr-review/SKILL.md`), optional Codex MCP registration, and a commit-pinned `.github/workflows/kineti-pr-gate.yml` that downloads `kineti-1.3.0.tgz`, verifies its exact SHA-256 and target binary checksum, and runs `therawlogs/kineti@bcc87a3e20924e3fb9b956ceb586f4e43228604d` (`v1.3.0`) with `permissions: contents: read`.
 
 > **Honest host status:** Generating a workflow, skill, or MCP config does **not** verify host integration and does **not** guarantee an agent will call MCP tools. Linux GitHub Actions and historically pinned macOS arm64 Codex runs are verified; Cursor, Antigravity, and other skill hosts remain unverified.
 
-### Option 3 — Cargo / npm (`1.2.0` Live)
+### Option 3 — Cargo / npm (`1.3.0` Live)
 
-> **Published & 4-platform verified:** Kineti `1.2.0` is live on [crates.io](https://crates.io/crates/kineti-cli/1.2.0), [npm](https://www.npmjs.com/package/kineti/v/1.2.0), and [GitHub Release `v1.2.0`](https://github.com/therawlogs/kineti/releases/tag/v1.2.0), with post-publication exact-archive acceptance verified across `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64` ([Run `47795958380`](https://github.com/therawlogs/kineti/actions/runs/47795958380)). Historical `0.6.1` packages remain retired (deprecated on npm, yanked on crates.io).
+> **Published & 4-platform verified:** Kineti `1.3.0` (MIT License) is live on [crates.io](https://crates.io/crates/kineti-cli/1.3.0), [npm](https://www.npmjs.com/package/kineti/v/1.3.0), and [GitHub Release `v1.3.0`](https://github.com/therawlogs/kineti/releases/tag/v1.3.0), with post-publication exact-archive acceptance verified across `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64` ([Run `49776628027`](https://github.com/therawlogs/kineti/actions/runs/49776628027)). Active `main` (upcoming `1.4.0`) uses `MITNC-1.0`. Historical `0.6.1` packages remain retired (deprecated on npm, yanked on crates.io).
 
 ```sh
 # Cargo (requires Rust)
-cargo install kineti-cli --version '=1.2.0' --locked
+cargo install kineti-cli --version '=1.3.0' --locked
 
 # npm (requires Node.js with install scripts enabled; runtime needs neither Node nor Bun)
-npm install -g kineti@1.2.0
+npm install -g kineti@1.3.0
 ```
 
 ---
@@ -110,7 +110,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Kineti PR Verification Gate
-        uses: therawlogs/kineti@059631e2c91561ccb61691f67bdfa85a7a85d9af
+        uses: therawlogs/kineti@bcc87a3e20924e3fb9b956ceb586f4e43228604d
         with:
           # Optional: pass a prebuilt SHA-256-verified binary via `executable` + `executable-sha256`
           # (generated by `kineti setup`). When omitted, builds from source on runners with `cargo`.
@@ -127,8 +127,8 @@ jobs:
 | `baseline` / `base-executed` / `compare-base` | Block executed test-count drops against a signed `kineti-test-baseline-v1` file, inline `label=count` pairs, or automatic merge-base measurement. |
 | `trusted-baseline-key` / `require-pqc-signatures` | Require signature verification on baselines and reject legacy Ed25519 keys with `exit 7` (`require-pqc-signatures: "true"`). |
 | `allow-policy-change` / `allow-test-reduction` | Explicit static opt-in flags (`false` by default). |
-| `resolve-pr-overrides` / `github-token` | *(Available on `main`, upcoming `1.3.0`.)* Opt-in (`false` by default). Fetches PR reviews via GitHub REST API (`permissions: pull-requests: read`), checks `actions/checkout` `ref: ${{ github.event.pull_request.head.sha }}`, evaluates base-branch `.kineti/gate.json` `overrides` rules fail-closed, and records approvers in signed `kineti-pr-audit-v1`. |
-| `linear-risk-score` | *(Available on `main`, upcoming `1.3.0`.)* Opt-in (`false` by default). Embeds a `<!-- linear:extension ... -->` `riskScore` JSON comment inside `summary-out` (levels `2`–`4` only; never emits level `1`). |
+| `resolve-pr-overrides` / `github-token` | Opt-in (`false` by default). Fetches PR reviews via GitHub REST API (`permissions: pull-requests: read`), checks `actions/checkout` `ref: ${{ github.event.pull_request.head.sha }}`, evaluates base-branch `.kineti/gate.json` `overrides` rules fail-closed, and records approvers in signed `kineti-pr-audit-v1`. |
+| `linear-risk-score` | Opt-in (`false` by default). Embeds a `<!-- linear:extension ... -->` `riskScore` JSON comment inside `summary-out` (levels `2`–`4` only; never emits level `1`). |
 | `audit-out` / `summary-out` / `packet-out` / `baseline-out` | Output paths for the `ML-DSA-87`-signed audit JSON, Markdown summary (`$GITHUB_STEP_SUMMARY`), sanitized investigation packet, and optional exported baseline. |
 | Outputs: `verdict`, `audit-path`, `summary-path`, `packet-path`, `baseline-path` | Structured step outputs (`verdict` is `passed` or `blocked`). |
 
@@ -201,11 +201,9 @@ kineti test run --label unit --parser junit --junit-report '**/target/surefire-r
   --required-test src/test/java -- ./mvnw test
 kineti test baseline --out .kineti/main-baseline.json --label unit --ref main
 
-# Built-in count-aware verification in 1.2.0 (cargo test, multi-suite bun test, or Maven Surefire stdout)
+# Built-in count-aware verification in 1.3.0 (cargo test, multi-suite bun test, Maven, JUnit XML,
+# and native pytest, jest, vitest, and go-test parsers)
 kineti test run --label rust-unit --required-test tests/ --parser auto -- cargo test
-
-# Native count-aware polyglot verification (available on `main`, upcoming `1.3.0`;
-# on published `1.2.0` use `--parser exit-code` or JUnit XML via `--parser junit`)
 kineti test run --label py-unit --required-test tests/test_auth.py --parser pytest -- pytest -q tests/
 kineti test run --label js-unit --required-test src/app.test.ts --parser vitest -- npx vitest run
 kineti test run --label go-unit --required-test pkg/app_test.go --parser go-test -- go test -count=1 -json ./...
@@ -221,7 +219,6 @@ kineti test check --label unit --require-pqc-signatures
 kineti ci --require-evidence unit --baseline .kineti/main-baseline.json
 
 # Scan PR diff against base branch and emit signed kineti-pr-audit-v1 + Markdown summary
-# (`--override-evidence` and `--linear-risk-score` are available on `main`, upcoming `1.3.0`)
 kineti pr-check --base-ref origin/main --head-ref HEAD \
   --require-ci --require-evidence unit \
   --baseline .kineti/main-baseline.json \
@@ -260,7 +257,7 @@ kineti self-test                   # Disposable self-check covering staleness, s
 ## Honest Limits
 
 - **Signatures vs. test quality:** New repositories sign receipts, `kineti-test-baseline-v1` files, and `kineti-pr-audit-v1` bundles with **NIST FIPS 204 / RFC 9881 `ML-DSA-87`** (verifiers accept `ML-DSA-87`, `ML-DSA-65`, and read-only legacy `Ed25519`; set `"require_pqc_signatures": true` in base-branch `.kineti/gate.json` or pass `--require-pqc-signatures` to reject Ed25519 with `exit 7`, and migrate existing repos with `kineti key rotate --apply`). Post-quantum signatures protect against forgery and 256-bit ECC key recovery, but still prove record integrity relative to the signing key—not that assertions are strong (`"independent_assertion_quality_proven": false`). Passing policy reports `"Configured checks passed"`, never `"READY TO MERGE"`.
-- **Two-tier test parsing & baselines:** In published `1.2.0`, count-aware verification (`--parser auto`, `junit`, or `maven`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, and JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`) with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). On `main` (upcoming `1.3.0`), native pure-Rust `pytest`, `jest`, `vitest`, and `go-test` parsers also record executed counts directly. Custom allowlisted wrappers via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
+- **Two-tier test parsing & baselines:** In published `1.3.0`, count-aware verification (`--parser auto`, `cargo`, `bun`, `maven`, `junit`, `pytest`, `jest`, `vitest`, or `go-test`) records `executed = passed + failed` for `cargo test`, multi-suite `bun test`, Maven Surefire/Failsafe stdout, JUnit XML stdout or disk reports (`--junit-report` / `junit_reports`, snapshotting pre-run file identity so stale leftover XMLs are excluded; Gradle users should pass `--rerun-tasks`), `pytest`, `jest`, `vitest`, and `go test`, with optional `min_passed` floors and baseline drop checks (`--baseline`, `--base-executed`, `--compare-base`). Custom allowlisted wrappers via `--parser exit-code` verify exit `0`, exact `argv`, required test presence, untruncated capture, and workspace freshness while explicitly recording `"executed": null` and `"count_observed": false`. Without `--trusted-baseline-key`, CI baseline files validate schema and refuse PR-modified in-repo files while recording `"baseline_signature_verified": false`.
 - **Trust boundary & PR-controlled code:** Base-branch commands can still invoke PR-controlled code (`build.rs`, `conftest.py`, `package.json` scripts, `pom.xml` plugins, `build.gradle*`). Kineti scrubs ambient credentials (`env_clear()` + safe allowlist) and applies process-group timeouts and Unix resource limits, while real anti-tampering enforcement happens on your isolated Linux CI runner reading `.kineti/gate.json` from the protected base branch. Local laptop runs cannot stop a same-account agent with write access from bypassing Kineti.
 - **Host integrations & MCP:** `kineti mcp` exposes 7 tools (including read-only `kineti_pr_investigate`; undo/saga tools are intentionally CLI-only) and strictly enforces `.kineti/gate.json` `commands` allowlists on `kineti_evidence_record`. Generating configs or `.agents/skills/` does not verify host integration or guarantee that an agent will invoke MCP tools (`mcp_invocation_guaranteed: false`). Historical Codex integration checks covered macOS arm64 Codex `0.163.0-alpha.11.2` and `0.164.0`; **Cursor and Antigravity remain unverified**.
 - **No automatic secret redaction in `argv`:** Receipts persist exact command `argv`; pass secrets via CI secrets/environment variables, never on command lines.
@@ -280,9 +277,9 @@ kineti self-test                   # Disposable self-check covering staleness, s
 
 ## License (`MITNC-1.0`)
 
-Active repository source code, the `kineti` CLI, `action.yml`, documentation, and the offline demo are licensed under the **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)** (`LicenseRef-MITNC-1.0`) — permissive MIT-style source-available terms for everyone except Anthropic, PBC. See also the website reference ([website/docs.html](website/docs.html)) and Terms ([website/terms.html](website/terms.html)).
+Active repository source code (`main`, upcoming `1.4.0`), the `kineti` CLI, `action.yml`, documentation, and the offline demo are licensed under the **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)** (`LicenseRef-MITNC-1.0`) — permissive MIT-style source-available terms for everyone except Anthropic, PBC. See also the website reference ([website/docs.html](website/docs.html)) and Terms ([website/terms.html](website/terms.html)).
 
 - **Permissive for everyone else:** Independent third-party developers, researchers, startups, and companies remain free to use, copy, modify, merge, publish, distribute, sublicense, and sell Kineti with their own chosen tools for their own non-Anthropic purposes (without granting Anthropic any right to retain, train on, evaluate on, distill from, or use the work).
 - **Anthropic, PBC exclusion & TDM opt-out:** No rights are granted to Anthropic, PBC, its affiliates, personnel/contractors acting on its behalf, or Anthropic-operated crawlers, training/evaluation pipelines, products, or internal research models (including Claude, Claude Code, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, and `anthropic-ai`). Text-and-data-mining rights are expressly reserved (including under EU Directive 2019/790 Art. 4(3)), and Section 2 flows down to redistributions and derivatives.
 - **Source-available, not OSI Open Source:** Because OSD §5 forbids organization-specific exclusions, `MITNC-1.0` is source-available rather than OSI-approved open source or FSF free software.
-- **Metadata, crawler policy & prior releases:** Cargo uses `license-file = "LICENSE"` in `core-native/crates/kineti-cli/Cargo.toml`, npm uses `"license": "SEE LICENSE IN LICENSE"` in `package.json`, and [website/robots.txt](website/robots.txt) disallows Anthropic crawlers on `getkineti.com`. Previously distributed `1.2.0` and earlier releases retain their original MIT License terms unchanged, and upstream dependencies keep their own licenses.
+- **Metadata, crawler policy & prior releases:** Cargo uses `license-file = "LICENSE"` in `core-native/crates/kineti-cli/Cargo.toml`, npm uses `"license": "SEE LICENSE IN LICENSE"` in `package.json`, and [website/robots.txt](website/robots.txt) disallows Anthropic crawlers on `getkineti.com`. Previously distributed `1.3.0` and earlier releases retain their original MIT License terms unchanged, and upstream dependencies keep their own licenses.
