@@ -39,5 +39,5 @@ four-platform acceptance.
 - [ ] No real editor configuration or argv trust was changed without its separate approval.
 - [ ] Outbound destinations were checked and local request audit records preserved; no secrets, private paths or unrelated personal data are included.
 - [ ] User-facing text uses plain words; tests cover real behavior and denial paths.
-- [ ] Every commit has a DCO sign-off certifying the right to submit under the MIT License.
+- [ ] Every commit has a DCO sign-off certifying the right to submit under the MIT + NO CLAUDE License (MITNC-1.0).
 - [ ] Required human review and separate merge approval remain explicit; this PR does not authorize publication, deployment, recovery, paid services or a version bump.

@@ -1,6 +1,6 @@
 # Kineti 1.3.0 (candidate) — Offline AI-PR Gate Demo
 
-A self-contained, zero-network demonstration of Kineti’s **AI-PR Verification & Anti-Tampering Gate** (Open-Core MIT). It initializes a disposable temporary Git repository (automatically deleted on exit), commits a protected base-branch `.kineti/gate.json` alongside Python, JS, and Rust test fixtures, and executes four live scenarios in under 15 seconds.
+A self-contained, zero-network demonstration of Kineti’s **AI-PR Verification & Anti-Tampering Gate** (Source-Available MITNC-1.0). It initializes a disposable temporary Git repository (automatically deleted on exit), commits a protected base-branch `.kineti/gate.json` alongside Python, JS, and Rust test fixtures, and executes four live scenarios in under 15 seconds.
 
 ## Prerequisites
 

@@ -1,8 +1,8 @@
 {
   "name": "kineti",
   "version": "1.3.0",
-  "description": "Open-core AI-PR verification & anti-tampering gate: base-branch policy lock, polyglot test-tamper scanner, signed audit bundles, and reported-spending CI gate",
-  "license": "MIT",
+  "description": "Source-available AI-PR verification & anti-tampering gate: base-branch policy lock, polyglot test-tamper scanner, signed audit bundles, and reported-spending CI gate",
+  "license": "SEE LICENSE IN LICENSE",
   "mcpName": "io.github.therawlogs/kineti",
   "repository": { "type": "git", "url": "https://github.com/therawlogs/kineti.git" },
   "homepage": "https://getkineti.com",

@@ -1,8 +1,10 @@
 # Kineti 1.2.0 — AI-PR Verification & Anti-Tampering Gate
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **Fixed rules decide pass or fail. AI investigates and explains what's blocking a safe merge.**
 
-AI coding agents (Claude Code, Codex CLI, Cursor, Copilot, Antigravity) made opening pull requests cheap—shifting the bottleneck to **trusting and reviewing PRs**. Kineti is an open-core (MIT) offline Rust CLI and Linux GitHub Actions merge gate that locks test rules to your protected base branch, catches skipped or deleted tests and workflow edits in PR diffs, proves tests ran on the exact final code, and outputs tamper-evident signed audit bundles and redacted investigation packets.
+AI coding agents (Claude Code, Codex CLI, Cursor, Copilot, Antigravity) made opening pull requests cheap—shifting the bottleneck to **trusting and reviewing PRs**. Kineti is a source-available (MIT + NO CLAUDE / MITNC-1.0) offline Rust CLI and Linux GitHub Actions merge gate that locks test rules to your protected base branch, catches skipped or deleted tests and workflow edits in PR diffs, proves tests ran on the exact final code, and outputs tamper-evident signed audit bundles and redacted investigation packets.
 
 > **Honest scope:** Kineti checks participating workflows, detects changed inputs and PR-diff tampering, and blocks participating CI commands when evidence or reported spending fails policy. Passing reports **`Configured checks passed`** (never *"READY TO MERGE"*). Kineti does **not** prove test assertion quality, provide automatic local interception or protected writes, verify provider invoices, or guarantee that an AI agent will call MCP tools.
 
@@ -21,7 +23,7 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 
 - **Individual developers:** Catches silent agent test skips (`@Disabled`, `@Ignore`, `@pytest.mark.skip`, `it.skip`, `#[ignore]`, `t.Skip`), executed test-count drops vs. `main`, deletions, and 1-byte post-test drift (`exit 4`) before you push; generates a commit-pinned, SHA-256-verified GitHub Actions workflow in one previewable `kineti setup` command; turns noisy failures into a plain-English **`What's Blocking a Safe Merge`** summary plus a redacted `kineti-investigation-packet-v1` for fast fixes.
 - **PR reviewers & tech leads:** Eliminates manual hunting through large AI PRs for subtle `@Disabled`/`@Ignore`, `it.skip`, `#[ignore]`, deleted tests, shrinking test counts, or Maven/Gradle/workflow edits; puts exact `base_sha` / `head_sha`, `file:line` tamper findings, and `Executed vs Baseline` status in GitHub Step Summary; never issues rubber-stamp *"READY TO MERGE"* badges.
-- **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.8 MB offline MIT Rust binary, zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` change-control archives.
+- **Companies & security / compliance teams:** Enables safer org-wide AI agent adoption with base-branch-locked rules on your own Linux CI runner (single ~2.8 MB offline Rust binary (MITNC-1.0), zero hosted SaaS lock-in or data exfiltration), credential-scrubbed execution (`env_clear()` + safe allowlist), optional digest-pinned `--network=none` Docker sandbox (`--sandbox docker`), prompt-injection-labeled `untrusted_pr_input` packets, and post-quantum `ML-DSA-87` (FIPS 204 / RFC 9881) signed `kineti-pr-audit-v1` change-control archives.
 
 ### How Kineti Compares (`CODEOWNERS`, Rulesets & Linear Reviews)
 
@@ -30,11 +32,11 @@ Kineti separates deterministic gating from AI explanation—in two 1-step comman
 
 ---
 
-## Open-Core (MIT) & Founding Team Pilot
+## Source-Available (MITNC-1.0) & Founding Team Pilot
 
 | Tier | License / Scope | What You Get |
 | --- | --- | --- |
-| **Open-Core CLI & Action** | **Free · MIT License** | Full native Rust `kineti` binary, `kineti review` & `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, sanitized `kineti-investigation-packet-v1`, local MCP server, reported-spend checks, and offline demo. |
+| **Source-Available CLI & Action** | **Free · MIT + NO CLAUDE (`MITNC-1.0`)** | Full native Rust `kineti` binary, `kineti review` & `kineti pr-check`, `action.yml`, polyglot diff scanner, supervised test receipts, `kineti-pr-audit-v1` signing, sanitized `kineti-investigation-packet-v1`, local MCP server, reported-spend checks, and offline demo. |
 | **Founding Team Setup** | **Fixed-scope rollout** | Hands-on Week 1 rollout across unlimited repositories in your org, base-branch `.kineti/gate.json` + CODEOWNERS policy design, GitHub Actions & audit-pack wiring, and 30 days of direct founder tuning. |
 | **Design-Partner Pilot** | **Ongoing support** | Ongoing org support, rule/parser tuning across unlimited repos during pilot, priority CI hotfixes, and direct roadmap input. Cancel anytime with 30 days' notice. |
 
@@ -276,4 +278,11 @@ kineti self-test                   # Disposable self-check covering staleness, s
 - Contributing & DCO guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Release history: [CHANGELOG.md](CHANGELOG.md) · [0.6.0 contract](docs/GATE-0.6.0-CONTRACT.md) · [0.6.0 closeout](docs/GATE-0.6.0-CLOSEOUT.md) · [historical pre-0.6.0 docs](docs/history/pre-0.6.0/README.md)
 
-Licensed under the [MIT License](LICENSE).
+## License (`MITNC-1.0`)
+
+Active repository source code, the `kineti` CLI, `action.yml`, documentation, and the offline demo are licensed under the **[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)** (`LicenseRef-MITNC-1.0`) — permissive MIT-style source-available terms for everyone except Anthropic, PBC. See also the website reference ([website/docs.html](website/docs.html)) and Terms ([website/terms.html](website/terms.html)).
+
+- **Permissive for everyone else:** Independent third-party developers, researchers, startups, and companies remain free to use, copy, modify, merge, publish, distribute, sublicense, and sell Kineti with their own chosen tools for their own non-Anthropic purposes (without granting Anthropic any right to retain, train on, evaluate on, distill from, or use the work).
+- **Anthropic, PBC exclusion & TDM opt-out:** No rights are granted to Anthropic, PBC, its affiliates, personnel/contractors acting on its behalf, or Anthropic-operated crawlers, training/evaluation pipelines, products, or internal research models (including Claude, Claude Code, `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, and `anthropic-ai`). Text-and-data-mining rights are expressly reserved (including under EU Directive 2019/790 Art. 4(3)), and Section 2 flows down to redistributions and derivatives.
+- **Source-available, not OSI Open Source:** Because OSD §5 forbids organization-specific exclusions, `MITNC-1.0` is source-available rather than OSI-approved open source or FSF free software.
+- **Metadata, crawler policy & prior releases:** Cargo uses `license-file = "LICENSE"` in `core-native/crates/kineti-cli/Cargo.toml`, npm uses `"license": "SEE LICENSE IN LICENSE"` in `package.json`, and [website/robots.txt](website/robots.txt) disallows Anthropic crawlers on `getkineti.com`. Previously distributed `1.2.0` and earlier releases retain their original MIT License terms unchanged, and upstream dependencies keep their own licenses.

@@ -10,15 +10,19 @@
 
 - **Commercial-safe at `$0`:** Cloudflare Pages Free permits commercial product websites with unlimited static requests and automatic TLS certificates.
 - **Direct GitHub integration on private repos:** Connect `therawlogs/kineti` directly to Cloudflare Pages while keeping the repository **private** at `$0/month`—every merge to `main` auto-deploys `getkineti.com` in ~20 seconds.
-- **Zero build step & native security headers:** The static site under `website/` contains 7 self-contained files with zero frameworks, zero external CDN scripts, and zero trackers:
+- **Zero build step & native security headers:** The static site under `website/` is self-contained with zero frameworks, zero external CDN scripts, and zero trackers:
   - `website/index.html`
   - `website/docs.html`
   - `website/terms.html`
   - `website/privacy.html`
+  - `website/security.html`
+  - `website/404.html`
   - `website/styles.css`
-  - `website/favicon.svg`
+  - `website/favicon.svg`, `website/favicon.ico`, `website/apple-touch-icon.png`
+  - `website/sitemap.xml`
+  - `website/robots.txt` (disallows Anthropic crawlers per `MITNC-1.0`)
   - `website/_headers` (enforces `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and zero-egress CSP)
-- **Automatic clean URLs:** Cloudflare Pages automatically serves `/docs` → `/docs.html`, `/terms` → `/terms.html`, and `/privacy` → `/privacy.html`.
+- **Automatic clean URLs:** Cloudflare Pages automatically serves `/docs` → `/docs.html`, `/terms` → `/terms.html`, `/privacy` → `/privacy.html`, and `/security` → `/security.html`.
 
 ---
 
@@ -34,7 +38,7 @@
    - **Build output directory:** `website`
 4. Click **Save and Deploy**.
 5. Verify the preview deployment (`https://getkineti.pages.dev`):
-   - `/` loads the Crisp Light Editorial homepage, interactive 4-scene PR simulator, tabbed install switcher, and Open-Core MIT + Founding Team Pilot pricing (`$1,500` / `$299/mo`).
+   - `/` loads the Crisp Light Editorial homepage, interactive 4-scene PR simulator, tabbed install switcher, and Source-Available (MITNC-1.0) + Founding Team Pilot pricing (`$1,500` / `$299/mo`).
    - `/docs.html`, `/terms.html`, `/privacy.html`, `/styles.css`, and `/favicon.svg` all return HTTP `200`.
    - Browser DevTools Network tab shows zero third-party requests, zero `404`s, and zero console errors.
 
@@ -55,8 +59,11 @@
    curl -sSI https://getkineti.com/docs.html
    curl -sSI https://getkineti.com/terms.html
    curl -sSI https://getkineti.com/privacy.html
+   curl -sSI https://getkineti.com/security.html
    curl -sSI https://getkineti.com/styles.css
    curl -sSI https://getkineti.com/favicon.svg
+   curl -sSI https://getkineti.com/robots.txt
+   curl -sSI https://getkineti.com/sitemap.xml
    curl -sSI https://getkineti.com/kineti-cosmic-loop.mp4  # expect 404
    ```
 6. Send a test email to `hello@getkineti.com` to confirm mail routing still works cleanly.

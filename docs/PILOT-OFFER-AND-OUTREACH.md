@@ -1,8 +1,8 @@
-# Kineti 1.2.0 — Open-Core & Founding Team Pilot Playbook
+# Kineti 1.2.0 — Source-Available (MITNC-1.0) & Founding Team Pilot Playbook
 
 **Date:** December 10, 2026  
 **Product:** Kineti `1.2.0` — AI-PR Verification & Anti-Tampering Gate  
-**License / Delivery Posture:** **Open-Core (MIT CLI & GitHub Action) + Paid B2B Founding Team Pilot** (CLI, `action.yml`, and offline demo are MIT-licensed; paid pilot covers hands-on Week 1 org rollout, policy design, custom rule/parser tuning, and direct founder support)  
+**License / Delivery Posture:** **Source-Available (`MITNC-1.0` CLI & GitHub Action) + Paid B2B Founding Team Pilot** (CLI, `action.yml`, and offline demo are `MITNC-1.0`-licensed — permissive MIT-style terms for everyone except Anthropic, PBC; paid pilot covers hands-on Week 1 org rollout, policy design, custom rule/parser tuning, and direct founder support)  
 **Contact:** `hello@getkineti.com`
 
 ---
@@ -20,15 +20,15 @@ Standard CI trusts the pull request branch’s own test files and runner scripts
 
 Kineti runs offline on your Linux GitHub Actions runner (`permissions: contents: read`), loads `.kineti/gate.json` strictly from the **protected base branch**, scans the PR diff across Rust, Python, JS/TS, Go, and Java/Kotlin, runs exact base-branch allowlisted test commands under POSIX process-group supervision, compares executed test counts against protected base-branch baselines (`--compare-base` or `kineti test baseline`), and emits an ML-DSA-87 (FIPS 204) signed `kineti-pr-audit-v1` JSON compliance bundle (with read-only verification for legacy Ed25519 keys) plus a formatted GitHub Step Summary table.
 
-### Open-Core & Founding Team Pilot Pricing
+### Source-Available & Founding Team Pilot Pricing
 
 | Option | Price / License | Scope | Best For |
 | --- | --- | --- | --- |
-| **Open-Core CLI & Action** | **Free (MIT License)** | Full native Rust `kineti` binary, `kineti pr-check`, `action.yml`, polyglot diff scanner (Rust/Python/JS/TS/Go/Java/Kotlin), ML-DSA-87 audit packs, executed-count baselines, offline 4-scene demo | Individual engineers and self-serve teams evaluating or rolling out on their own |
+| **Source-Available CLI & Action** | **Free (MIT + NO CLAUDE / `MITNC-1.0`)** | Full native Rust `kineti` binary, `kineti pr-check`, `action.yml`, polyglot diff scanner (Rust/Python/JS/TS/Go/Java/Kotlin), ML-DSA-87 audit packs, executed-count baselines, offline 4-scene demo | Individual engineers and self-serve teams evaluating or rolling out on their own |
 | **Founding Team Setup** | **$1,500 one-time** | Fixed-scope Week 1 hands-on rollout across your GitHub org (unlimited repos during pilot), base-branch `.kineti/gate.json` + CODEOWNERS policy design, audit-pack wiring, + 30 days of direct founder tuning | Teams wanting a fast, zero-disruption org rollout without burning internal staff-engineer cycles |
 | **Design-Partner Pilot** | **$299 / month per org** | Ongoing org support across unlimited repos during pilot, prebuilt Linux `x86_64` / `aarch64` binaries, rule/parser tuning, priority CI hotfixes, cancel anytime with 30 days’ notice | Teams wanting continuous pilot tuning and direct founder engineering access |
 
-**Zero-Risk Execution Guarantee:** The MIT binary runs 100% offline inside your own Linux GitHub Actions runners. Zero source code leaves your CI environment, zero SaaS dependencies, and removing the composite action step immediately restores pre-Kineti CI behavior.
+**Zero-Risk Execution Guarantee:** The `MITNC-1.0` binary runs 100% offline inside your own Linux GitHub Actions runners. Zero source code leaves your CI environment, zero SaaS dependencies, and removing the composite action step immediately restores pre-Kineti CI behavior.
 
 ---
 
@@ -96,12 +96,12 @@ Quick engineering question: as your team ships more PRs with Claude Code, Codex,
 
 Standard CI turns green on all of those because it trusts the PR branch.
 
-I built **Kineti** (open-core MIT), a single offline Rust binary + Linux GitHub Action (`permissions: contents: read`) that:
+I built **Kineti** (source-available, `MITNC-1.0`), a single offline Rust binary + Linux GitHub Action (`permissions: contents: read`) that:
 - Loads `.kineti/gate.json` strictly from your protected base branch (blocks PR edits to gate rules or `.github/workflows/**`).
 - Scans PR diffs across Rust, Python, JS/TS, Go, and Java/Kotlin for added skip/ignore markers, deleted tests, and weakening runner flags, and checks executed counts against base-branch baselines.
 - Runs your exact allowlisted test commands and outputs an ML-DSA-87-signed `kineti-pr-audit-v1` JSON bundle + GitHub Step Summary.
 
-Nothing leaves your CI runner, the core CLI/Action is MIT-licensed, and we’re explicit about limits (signatures prove record integrity, not assertion quality).
+Nothing leaves your CI runner, the core CLI/Action is `MITNC-1.0`-licensed, and we’re explicit about limits (signatures prove record integrity, not assertion quality).
 
 I’m opening 3 **Founding Team Pilots** this month (**$1,500 one-time Week 1 hands-on org rollout** or **$299/mo per org** ongoing pilot support, unlimited repos during pilot). Happy to send a 15-second offline terminal demo or walk through it on one of your repos—worth a look?
 
@@ -115,7 +115,7 @@ Best,
 
 Hey [Name] — saw you’re scaling AI-assisted PRs at [Company]. Curious if you’ve run into agents slipping `it.skip` / `@pytest.mark.skip` / deleted tests or workflow tweaks past standard CI yet?
 
-I built **Kineti**, an open-core (MIT) offline Linux GitHub Action in Rust that enforces base-branch test policy, catches polyglot skip/deletion tampering in PR diffs, and emits signed `kineti-pr-audit-v1` bundles with zero code egress. The CLI is MIT-licensed, and I’m offering Founding Team Pilots (`$1,500` hands-on Week 1 rollout or `$299/mo` org support). Happy to share a quick 15-second CLI demo if useful—no deck.
+I built **Kineti**, a source-available (`MITNC-1.0`) offline Linux GitHub Action in Rust that enforces base-branch test policy, catches polyglot skip/deletion tampering in PR diffs, and emits signed `kineti-pr-audit-v1` bundles with zero code egress. The CLI is `MITNC-1.0`-licensed, and I’m offering Founding Team Pilots (`$1,500` hands-on Week 1 rollout or `$299/mo` org support). Happy to share a quick 15-second CLI demo if useful—no deck.
 
 ---
 
@@ -125,6 +125,6 @@ I built **Kineti**, an open-core (MIT) offline Linux GitHub Action in Rust that 
 
 Hey [Mutual Contact], thanks for offering to connect me with [Target Name]! Here’s a quick forwardable blurb:
 
-> [Target Name] — [Your Name] built **Kineti**, an open-core (MIT) offline Rust CLI + Linux GitHub Action for engineering teams using Claude Code / Codex / Cursor. It fixes a blind spot in standard CI: locking test policy to the protected base branch, blocking AI PRs that add `@pytest.mark.skip` / `it.skip` / `#[ignore]`, delete tests, or weaken `.github/workflows/**`, and outputting signed `kineti-pr-audit-v1` audit summaries inside your own runner with zero SaaS telemetry.
+> [Target Name] — [Your Name] built **Kineti**, a source-available (`MITNC-1.0`) offline Rust CLI + Linux GitHub Action for engineering teams using Claude Code / Codex / Cursor. It fixes a blind spot in standard CI: locking test policy to the protected base branch, blocking AI PRs that add `@pytest.mark.skip` / `it.skip` / `#[ignore]`, delete tests, or weaken `.github/workflows/**`, and outputting signed `kineti-pr-audit-v1` audit summaries inside your own runner with zero SaaS telemetry.
 >
-> The core CLI/Action is MIT-licensed, and they’re onboarding Founding Team Pilots for hands-on Week 1 org rollout (`$1,500` fixed setup or `$299/mo` per org, unlimited repos during pilot) with a 15-second offline demo. Worth a quick intro?
+> The core CLI/Action is `MITNC-1.0`-licensed, and they’re onboarding Founding Team Pilots for hands-on Week 1 org rollout (`$1,500` fixed setup or `$299/mo` per org, unlimited repos during pilot) with a 15-second offline demo. Worth a quick intro?

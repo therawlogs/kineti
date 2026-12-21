@@ -1,7 +1,7 @@
 {
   "version": "1.3.0",
   "name": "Kineti native gate",
-  "description": "Open-core AI-PR verification, changed-input detection, and reported-spending CI gate",
+  "description": "Source-available AI-PR verification, changed-input detection, and reported-spending CI gate",
   "root_goal": "Build universal agent harness with cryptographic verification",
   "pipeline": [
     {
