@@ -1,6 +1,6 @@
 {
   "name": "kineti",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Source-available AI-PR verification & anti-tampering gate: base-branch policy lock, polyglot test-tamper scanner, signed audit bundles, and reported-spending CI gate",
   "license": "SEE LICENSE IN LICENSE",
   "mcpName": "io.github.therawlogs/kineti",

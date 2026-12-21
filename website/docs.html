@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="Complete technical documentation for Kineti 1.2 (Source-Available MITNC-1.0): kineti setup, base-branch .kineti/gate.json policy, kineti review, --sandbox docker, action.yml, exit codes, and signed kineti-pr-audit-v1 schema.">
+<meta name="description" content="Complete technical documentation for Kineti 1.3 (Source-Available MITNC-1.0 on main): kineti setup, base-branch .kineti/gate.json policy, kineti review, --sandbox docker, action.yml, exit codes, and signed kineti-pr-audit-v1 schema.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <link rel="stylesheet" href="/styles.css">
-<title>Kineti 1.2 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
+<title>Kineti 1.3 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -49,13 +49,13 @@
   </aside>
 
   <main id="main" class="docs-main">
-    <p class="section-label">Technical reference, Kineti 1.2.0 (MITNC-1.0)</p>
+    <p class="section-label">Technical reference, Kineti 1.3.0 (MITNC-1.0 on main)</p>
     <h1>AI-PR verification &amp; anti-tampering gate.</h1>
     <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code class="nowrap">--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive signed <code>kineti-pr-audit-v1</code> audit bundles.</p>
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
-      <p>Kineti ships as a single offline Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime. The active repository source (<code>main</code>, upcoming <code>1.3.0</code>) is licensed under the source-available <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a>; published <code>1.2.0</code> archives retain their original MIT License terms.</p>
+      <p>Kineti ships as a single offline Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime. The active repository source (<code>main</code>, upcoming <code>1.4.0</code>) is licensed under the source-available <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a>; published <code>1.3.0</code> and earlier archives retain their original MIT License terms.</p>
 
       <div class="code-wrap">
         <div class="code-head">
@@ -70,7 +70,7 @@
       </div>
 
       <div class="callout">
-        <strong>Cargo &amp; npm <code>1.2.0</code> are live:</strong> Install directly via <code>cargo install kineti-cli --version '=1.2.0' --locked</code> (<a href="https://crates.io/crates/kineti-cli/1.2.0" rel="noopener noreferrer">crates.io</a>) or <code>npm install -g kineti@1.2.0</code> (<a href="https://www.npmjs.com/package/kineti/v/1.2.0" rel="noopener noreferrer">npm</a>), or download verified archives from <a href="https://github.com/therawlogs/kineti/releases/tag/v1.2.0" rel="noopener noreferrer">GitHub Release v1.2.0</a>. Published installs are verified across <code>linux-x64</code>, <code>linux-arm64</code>, <code>darwin-x64</code>, and <code>darwin-arm64</code>. Historical <code>0.6.1</code> packages remain retired (yanked on crates.io, deprecated on npm).
+        <strong>Cargo &amp; npm <code>1.3.0</code> are live (MIT License):</strong> Install directly via <code>cargo install kineti-cli --version '=1.3.0' --locked</code> (<a href="https://crates.io/crates/kineti-cli/1.3.0" rel="noopener noreferrer">crates.io</a>) or <code>npm install -g kineti@1.3.0</code> (<a href="https://www.npmjs.com/package/kineti/v/1.3.0" rel="noopener noreferrer">npm</a>), or download verified archives from <a href="https://github.com/therawlogs/kineti/releases/tag/v1.3.0" rel="noopener noreferrer">GitHub Release v1.3.0</a>. Published installs are verified across <code>linux-x64</code>, <code>linux-arm64</code>, <code>darwin-x64</code>, and <code>darwin-arm64</code>. Historical <code>0.6.1</code> packages remain retired (yanked on crates.io, deprecated on npm).
       </div>
 
       <p>Set up a repository in one preview-first command (Kineti never invents a goal, never silently guesses required policy, and runs zero tests during setup):</p>
@@ -134,7 +134,7 @@ kineti setup --goal "Enforce verified AI pull requests" \
       <ul>
         <li><code>required_checks</code>: Labels that <code>kineti ci</code> and <code>action.yml</code> must verify before passing.</li>
         <li><code>commands</code>: Exact shell-free <code>argv</code> arrays keyed by label. <code>kineti ci</code> fails closed (exit <code>1</code>) whenever a required label lacks a declared command mapping (unless explicitly passed via <code>--evidence-commands</code>).</li>
-        <li><code>parsers</code>: Optional per-label parser mode. Published <code>1.2.0</code> supports <code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"junit"</code>, <code>"maven"</code>, and <code>"exit-code"</code>; <code>main</code> (upcoming <code>1.3.0</code>) also adds native <code>"pytest"</code>, <code>"jest"</code>, <code>"vitest"</code>, and <code>"go-test"</code> parsers.</li>
+        <li><code>parsers</code>: Optional per-label parser mode. Published <code>1.3.0</code> supports <code>"auto"</code>, <code>"cargo"</code>, <code>"bun"</code>, <code>"pytest"</code>, <code>"jest"</code>, <code>"vitest"</code>, <code>"go-test"</code>, <code>"junit"</code>, <code>"maven"</code>, and <code>"exit-code"</code>.</li>
         <li><code>junit_reports</code>: Optional relative JUnit XML report file/directory/glob path(s) on disk (string, string array, or per-label map, such as <code>"**/target/surefire-reports/TEST-*.xml"</code> or <code>"**/build/test-results/test/TEST-*.xml"</code>). Pre-run stale XML files are automatically excluded; zero fresh reports fail closed.</li>
         <li><code>min_passed</code>: Optional minimum observed passing count (either a positive integer or per-label map) for count-aware runners.</li>
         <li><code>require_baseline</code> &amp; <code>max_test_count_drop</code>: Optional executed test-count baseline rules (defaults: <code>false</code> and <code>0</code>). When <code>require_baseline</code> is <code>true</code>, PRs fail closed (exit <code>1</code>) unless an executed-count baseline is supplied (or <code>--compare-base</code> is used) and every required check reports observed counts (cannot use <code>exit-code</code>).</li>
@@ -187,12 +187,12 @@ kineti key rotate --algorithm ml-dsa-87 --apply</code></pre>
           <tbody>
             <tr>
               <td><code>--parser auto</code> / <code>junit</code> / <code>maven</code></td>
-              <td>Published <code>1.2.0</code>: <code>cargo test</code>, <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>maven</code>), and JUnit XML stdout or disk files (<code>--junit-report</code> / <code>junit_reports</code>).<br><em>Available on <code>main</code> (upcoming <code>1.3.0</code>):</em> <code>pytest</code>, <code>jest</code> (text or <code>--json</code>), <code>vitest</code> (text or <code>--reporter=json</code>), and <code>go-test</code> (<code>go test -count=1 -json ./...</code> or <code>-v</code> fallback).</td>
+              <td>Published <code>1.3.0</code>: <code>cargo test</code>, <code>bun test</code>, <code>pytest</code>, <code>jest</code> (text or <code>--json</code>), <code>vitest</code> (text or <code>--reporter=json</code>), <code>go-test</code> (<code>go test -count=1 -json ./...</code> or <code>-v</code> fallback), Maven Surefire/Failsafe stdout (<code>maven</code>), and JUnit XML stdout or disk files (<code>--junit-report</code> / <code>junit_reports</code>).</td>
               <td>Count-aware parsing. Records <code>executed = passed + failed</code> across all suites, requires <code>passed &gt; 0</code>, <code>failed == 0</code>, and <code>skipped == 0</code> unless <code>--allow-ignored</code> is explicitly passed. Disk JUnit XML reports snapshot pre-run identity so stale files in <code>target/surefire-reports</code> or <code>build/test-results</code> are excluded (Gradle users should pass <code>--rerun-tasks</code> so Gradle emits fresh XMLs). Supports <code>min_passed</code> floors and baseline count comparisons.</td>
             </tr>
             <tr>
               <td><code>--parser exit-code</code></td>
-              <td>Any allowlisted command (e.g., <code>node --test</code>, <code>make test</code>, custom test wrappers, or <code>pytest</code>/<code>jest</code>/<code>vitest</code>/<code>go test</code> on published <code>1.2.0</code> without JUnit XML)</td>
+              <td>Any allowlisted command (e.g., <code>node --test</code>, <code>make test</code>, or custom test wrappers without JUnit XML)</td>
               <td>Enforces exit status <code>0</code>, exact <code>argv</code>, required test path presence, untruncated capture, non-mutated workspace tree, and POSIX timeout cleanup. Explicitly records <code>"parser": "kineti-exit-code-v1"</code>, <code>"executed": null</code>, and <code>"count_observed": false</code>.</td>
             </tr>
           </tbody>
@@ -232,7 +232,7 @@ kineti pr-check \
   --summary-out .kineti/pr-summary.md</code></pre>
       </div>
       <ul>
-        <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> or <em>(on <code>main</code>, upcoming <code>1.3.0</code>)</em> base-branch <code>.kineti/gate.json</code> <code>overrides</code> rules verify a PR-scoped maintainer <code>APPROVED</code> review via <code>--override-evidence</code> (PR edits to <code>overrides.maintainers</code> are ignored, and skip/weakening markers are never overridable).</li>
+        <li><strong>Base-branch policy integrity:</strong> Fails closed (exit <code>1</code>, <code>policy_tamper_detected</code>) if the PR modifies or deletes <code>.kineti/gate.json</code>, <code>.github/workflows/**</code>, or configured <code>protected_paths</code>—unless CI explicitly passes <code>--allow-policy-change</code> or base-branch <code>.kineti/gate.json</code> <code>overrides</code> rules verify a PR-scoped maintainer <code>APPROVED</code> review via <code>--override-evidence</code> (PR edits to <code>overrides.maintainers</code> are ignored, and skip/weakening markers are never overridable).</li>
         <li><strong>Executed test count baseline vs. <code>main</code>:</strong> Compare PR executed counts against a <code>kineti-test-baseline-v1</code> JSON artifact from <code>main</code> (<code>--baseline &lt;path&gt;</code>, optionally signature-pinned via <code>--trusted-baseline-key &lt;pem&gt;</code>; PR-modified in-repo baseline files are refused), inline <code>--base-executed &lt;label=count&gt;</code> pairs, or local self-contained <code>--compare-base</code> (materializes <code>diff_base_sha</code>, runs base checks, and caches a locally signed baseline in <code>.kineti/baselines/</code>). Any drop beyond <code>max_test_count_drop</code> (default <code>0</code>) blocks the PR (exit <code>1</code>, <code>executed_test_count_drop</code>) unless <code>--allow-test-reduction</code> is explicitly passed.</li>
         <li><strong>Strict local checkout guard &amp; isolated <code>--sandbox docker</code>:</strong> Without <code>--sandbox docker</code>, <code>kineti review</code> refuses to execute checks locally (exit <code>2</code>) unless <code>HEAD</code> matches the resolved <code>head_sha</code> and the working tree is clean. With <code>--sandbox docker</code>, Kineti materializes and verifies the exact <code>head_sha</code> Git tree via <code>git ls-tree -r -z</code> + <code>git cat-file --batch</code> (immune to PR <code>.gitattributes</code> <code>export-ignore</code>/<code>export-subst</code>, excluding <code>.git/</code> and rejecting escaping symlinks), requires an immutable digest-pinned image (<code>&lt;name&gt;@sha256:&lt;64-hex&gt;</code> in base-branch <code>sandbox.image</code> or <code>--sandbox-image</code>), runs with <code>--network=none</code>, <code>--read-only</code>, <code>--cap-drop=ALL</code>, bounded writable <code>/tmp</code> tmpfs build outputs, and zero host credentials (dependencies come from the pinned image or vendored in-repo), and logs explicit cleanup intent/outcomes in <code>.kineti/sandbox-cleanup.jsonl</code> (surfacing exit <code>3</code> with manual cleanup commands on cleanup failure).</li>
         <li><strong>5-part receipt reuse &amp; scrubbed execution:</strong> Reusing an existing receipt requires matching exact code (<code>inventory_sha256</code> + <code>head_sha</code>), base policy (<code>base_policy_sha256</code> + parser + <code>junit_reports</code>), command <code>argv</code>, environment + <code>execution_profile</code>, and a trusted producer key. Otherwise Kineti re-runs the command with <code>env_clear()</code> + safe allowlist (including non-secret JVM vars like <code>JAVA_HOME</code>, <code>MAVEN_HOME</code>, <code>GRADLE_HOME</code>) and Unix resource limits.</li>
@@ -250,7 +250,7 @@ kineti pr-check \
 
     <section class="docs-section" id="ci">
       <h2>5. One-Command Setup, Participating CI &amp; GitHub Action (<code>kineti setup</code> &amp; <code>action.yml</code>)</h2>
-      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.2.0 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter (with Maven/Gradle JUnit XML suggestions), optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
+      <p>Generate a commit-pinned GitHub Actions workflow (with SHA-256 verified <code>kineti</code> 1.3.0 binary installation), <code>.gitignore</code> block, fail-closed <code>.kineti/gate.json</code> starter (with Maven/Gradle JUnit XML suggestions), optional Codex MCP config, and one portable agent skill (<code>.agents/skills/kineti-pr-review/SKILL.md</code>) using <code>kineti setup --goal "..."</code> (preview) followed by <code>--apply</code>. Preview is strictly read-only, runs zero tests, and never guesses required policy.</p>
       <div class="code-wrap">
         <div class="code-head">
           <span>.github/workflows/kineti-pr-gate.yml (zero-double-build main baseline + PR check)</span>
@@ -302,7 +302,7 @@ jobs:
           key: kineti-baseline-main-${{ github.event.pull_request.base.sha }}
           restore-keys: kineti-baseline-main-
       - name: Run Kineti PR Verification Gate
-        uses: therawlogs/kineti@059631e2c91561ccb61691f67bdfa85a7a85d9af
+        uses: therawlogs/kineti@bcc87a3e20924e3fb9b956ceb586f4e43228604d
         with:
           executable: /path/to/verified/kineti
           base-ref: ${{ github.event.pull_request.base.sha }}
@@ -315,7 +315,7 @@ jobs:
       </div>
       <p>In order, <code>action.yml</code> runs a preflight <code>kineti pr-check</code> against the protected base-branch <code>.kineti/gate.json</code> to fail fast before executing untrusted PR test code (catching <code>@Disabled</code>/<code>@Ignore</code>, skip markers, and policy edits immediately); extracts base-branch <code>required_checks</code>, <code>commands</code>, <code>parsers</code>, <code>junit_reports</code>, <code>min_passed</code>, and <code>required_tests</code>; runs supervised <code>kineti test run</code> for each required label; enforces <code>kineti ci</code> and executed-count baselines (<code>baseline</code>, <code>base-executed</code>, or <code>compare-base</code>); writes the final signed <code>kineti-pr-audit-v1</code> bundle plus Markdown summary to <code>$GITHUB_STEP_SUMMARY</code>; and optionally exports <code>baseline-out</code> when all checks pass (pass <code>require-pqc-signatures: "true"</code> to reject legacy Ed25519 keys).</p>
 
-      <h3 id="pr-overrides">Opt-in PR-scoped maintainer overrides <em>(Available on <code>main</code>, upcoming <code>1.3.0</code>)</em></h3>
+      <h3 id="pr-overrides">Opt-in PR-scoped maintainer overrides</h3>
       <p>Instead of editing static workflow inputs to pass legitimate refactors, repositories can declare a protected base-branch <code>overrides</code> policy in <code>.kineti/gate.json</code> and opt into <code>resolve-pr-overrides: "true"</code>. Kineti stays fail-closed by default and enforces strict commit binding:</p>
       <ul>
         <li><strong>Maintainer list is locked to the base branch:</strong> Any PR edit to <code>overrides.maintainers</code> or <code>.kineti/gate.json</code> is ignored when evaluating approvals.</li>
@@ -326,7 +326,7 @@ jobs:
       </ul>
       <div class="code-wrap">
         <div class="code-head">
-          <span>Base-branch .kineti/gate.json overrides block (main / upcoming 1.3.0)</span>
+          <span>Base-branch .kineti/gate.json overrides block</span>
           <button class="copy-btn" type="button" data-copy-target="doc-overrides-policy">Copy</button>
         </div>
         <pre id="doc-overrides-policy"><code>{
@@ -345,7 +345,7 @@ jobs:
       </div>
       <div class="code-wrap">
         <div class="code-head">
-          <span>Workflow snippet for pull_request + pull_request_review overrides (main / upcoming 1.3.0)</span>
+          <span>Workflow snippet for pull_request + pull_request_review overrides</span>
           <button class="copy-btn" type="button" data-copy-target="doc-overrides-workflow">Copy</button>
         </div>
         <pre id="doc-overrides-workflow"><code>on:
@@ -374,12 +374,12 @@ jobs:
           github-token: ${{ github.token }}</code></pre>
       </div>
 
-      <h3 id="linear-risk-score">Opt-in Linear Reviews <code>riskScore</code> <em>(Available on <code>main</code>, upcoming <code>1.3.0</code>)</em></h3>
+      <h3 id="linear-risk-score">Opt-in Linear Reviews <code>riskScore</code></h3>
       <p>Pass <code>--linear-risk-score</code> to <code>kineti pr-check</code> (or <code>linear-risk-score: "true"</code> in <code>action.yml</code>) to append an offline-generated <code>&lt;!-- linear:extension {"version":1,"plugins":[{"plugin":"riskScore",...}]} --&gt;</code> HTML comment to <code>summary-out</code>. Kineti makes zero API calls to Linear, emits risk levels <code>2</code>–<code>4</code> only (never level <code>1</code> so Linear Auto-Approval is not nudged without human review), sets <code>"override": false</code>, and binds the 40-hex commit SHA when present.</p>
       <p>To keep untrusted PR test execution isolated from write tokens, use a two-job workflow so only same-repository PRs post the generated summary comment:</p>
       <div class="code-wrap">
         <div class="code-head">
-          <span>Safe two-job workflow posting Linear riskScore PR comments (main / upcoming 1.3.0)</span>
+          <span>Safe two-job workflow posting Linear riskScore PR comments</span>
           <button class="copy-btn" type="button" data-copy-target="doc-linear-workflow">Copy</button>
         </div>
         <pre id="doc-linear-workflow"><code>jobs:
@@ -541,12 +541,12 @@ jobs:
       <ul>
         <li><strong>CI vs. local boundary:</strong> A protected CI runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti.</li>
         <li><strong>Signatures are not assertion quality:</strong> Artifact signatures (<code>ML-DSA-87</code> by default, with read-only legacy <code>Ed25519</code> verification) prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
-        <li><strong>Baseline trust &amp; parser transparency:</strong> In published <code>1.2.0</code>, count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). On <code>main</code> (upcoming <code>1.3.0</code>), native pure-Rust <code>pytest</code>, <code>jest</code>, <code>vitest</code>, and <code>go-test</code> parsers also record executed counts directly. <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
+        <li><strong>Baseline trust &amp; parser transparency:</strong> In published <code>1.3.0</code>, count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, <code>pytest</code>, <code>jest</code>, <code>vitest</code>, <code>go-test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
         <li><strong>No hidden interception or guaranteed MCP invocation:</strong> No automatic command interception, no protected writes, no atomic authorization of later writes, and no automatic redaction of credentials placed inside command arguments. Generating host configs or <code>.agents/skills/</code> does not verify host integration or guarantee that an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>).</li>
         <li><strong>Confirmation flags:</strong> Interactive confirmation flags record acknowledgment; they do not establish human identity.</li>
       </ul>
       <div class="callout">
-        <strong>Source-Available (<code>MITNC-1.0</code>) + Paid Founding Team Pilot:</strong> The Kineti CLI, <code>action.yml</code>, and offline demo are free under the <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a> (permissive MIT-style terms for everyone except Anthropic, PBC; previously published <code>1.2.0</code> and earlier releases retain their original MIT License terms). Optional paid Founding Team Pilots cover Week 1 hands-on org rollout, base-branch policy design, and ongoing rule/parser tuning—email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or see <a href="/#rollout">team rollout details</a>.
+        <strong>Source-Available (<code>MITNC-1.0</code>) + Paid Founding Team Pilot:</strong> The Kineti CLI, <code>action.yml</code>, and offline demo are free under the <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a> (permissive MIT-style terms for everyone except Anthropic, PBC; previously published <code>1.3.0</code> and earlier releases retain their original MIT License terms). Optional paid Founding Team Pilots cover Week 1 hands-on org rollout, base-branch policy design, and ongoing rule/parser tuning—email <a href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">hello@getkineti.com</a> or see <a href="/#rollout">team rollout details</a>.
       </div>
     </section>
 
@@ -558,7 +558,7 @@ jobs:
         <li><strong>Anthropic, PBC exclusion &amp; TDM opt-out:</strong> No license or right of any kind is granted to Anthropic, PBC, its affiliates, personnel/contractors acting on its behalf, or Anthropic-operated crawlers, training/post-training/RL/distillation/evaluation pipelines, products, or internal research models (including Claude, Claude Code, <code>ClaudeBot</code>, <code>Claude-Web</code>, <code>Claude-User</code>, <code>Claude-SearchBot</code>, and <code>anthropic-ai</code>). All text-and-data-mining rights are expressly reserved, including under Article 4(3) of EU Directive 2019/790.</li>
         <li><strong>Notice &amp; flow-down:</strong> Copies, redistributions, and derivative works (including trained weights, datasets, or benchmarks derived from the work) must preserve the copyright notice, permission notice, and Section 2 exclusion.</li>
         <li><strong>Source-available, not OSI Open Source:</strong> Because the Open Source Definition forbids restrictions targeting specific organizations (OSD §5), <code>MITNC-1.0</code> is a source-available license rather than OSI-approved open source or FSF free software.</li>
-        <li><strong>Package metadata, crawler policy &amp; prior releases:</strong> On <code>main</code> (upcoming <code>1.3.0</code>), Cargo sets <code>license-file = "LICENSE"</code> in <code>core-native/crates/kineti-cli/Cargo.toml</code> (matching <code>core-native/crates/kineti-cli/LICENSE</code>), npm sets <code>"license": "SEE LICENSE IN LICENSE"</code> in <code>package.json</code>, and <code>getkineti.com</code> serves <a href="/robots.txt"><code>/robots.txt</code></a> disallowing Anthropic crawlers. Previously distributed <code>1.2.0</code> and earlier releases retain their original MIT License notice and terms unchanged, and upstream dependencies keep their own licenses.</li>
+        <li><strong>Package metadata, crawler policy &amp; prior releases:</strong> On <code>main</code> (upcoming <code>1.4.0</code>), Cargo sets <code>license-file = "LICENSE"</code> in <code>core-native/crates/kineti-cli/Cargo.toml</code> (matching <code>core-native/crates/kineti-cli/LICENSE</code>), npm sets <code>"license": "SEE LICENSE IN LICENSE"</code> in <code>package.json</code>, and <code>getkineti.com</code> serves <a href="/robots.txt"><code>/robots.txt</code></a> disallowing Anthropic crawlers. Previously distributed <code>1.3.0</code> and earlier releases retain their original MIT License notice and terms unchanged, and upstream dependencies keep their own licenses.</li>
       </ul>
     </section>
   </main>
@@ -566,7 +566,7 @@ jobs:
 
 <footer class="site-footer">
   <div class="shell-docs footer-inner">
-    <span>© 2026 Kineti, MITNC-1.0 license, v1.2.0</span>
+    <span>© 2026 Kineti, MITNC-1.0 license, v1.3.0</span>
     <div class="footer-links">
       <a href="/">Home</a>
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>

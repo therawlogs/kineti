@@ -1,8 +1,8 @@
-# Kineti 1.2.0 — Source-Available (MITNC-1.0) & Founding Team Pilot Playbook
+# Kineti 1.3.0 — Source-Available (MITNC-1.0) & Founding Team Pilot Playbook
 
-**Date:** December 10, 2026  
-**Product:** Kineti `1.2.0` — AI-PR Verification & Anti-Tampering Gate  
-**License / Delivery Posture:** **Source-Available (`MITNC-1.0` CLI & GitHub Action) + Paid B2B Founding Team Pilot** (CLI, `action.yml`, and offline demo are `MITNC-1.0`-licensed — permissive MIT-style terms for everyone except Anthropic, PBC; paid pilot covers hands-on Week 1 org rollout, policy design, custom rule/parser tuning, and direct founder support)  
+**Date:** December 21, 2026  
+**Product:** Kineti `1.3.0` — AI-PR Verification & Anti-Tampering Gate  
+**License / Delivery Posture:** **Source-Available (`MITNC-1.0` on `main`, upcoming `1.4.0`) + Paid B2B Founding Team Pilot** (CLI, `action.yml`, and offline demo on `main` are `MITNC-1.0`-licensed — permissive MIT-style terms for everyone except Anthropic, PBC; published `1.3.0` and earlier releases retain MIT License terms; paid pilot covers hands-on Week 1 org rollout, policy design, custom rule/parser tuning, and direct founder support)  
 **Contact:** `hello@getkineti.com`
 
 ---
@@ -71,7 +71,7 @@ No. Kineti is not a VM, container, or kernel sandbox, and it provides no protect
 ### Q4: "Does the signed `kineti-pr-audit-v1` bundle prove our tests are high quality or grant SOC 2 compliance?"
 No—and we explicitly encode those limits in the JSON schema itself:
 - Every audit bundle carries `"independent_assertion_quality_proven": false`. An ML-DSA-87 (FIPS 204) or legacy Ed25519 signature proves **record integrity relative to the signing key**, not that test assertions are meaningful or cannot fabricate passing output.
-- In published `1.2.0`, count-aware verification covers `cargo test`, multi-suite `bun test`, Maven (`--parser maven`), and JUnit XML stdout/disk reports (`--parser junit` / `junit_reports`). Other allowlisted runners (`pytest`, `jest`, `vitest`, `go test`, `node --test`, `make test`) can use JUnit XML (`junit`) today or `--parser exit-code` (which explicitly records `"count_observed": false`), while native pure-Rust `pytest`, `jest`, `vitest`, and `go-test` parsers are landed on `main` for upcoming `1.3.0`.
+- In published `1.3.0`, count-aware verification covers `cargo test`, multi-suite `bun test`, Maven (`--parser maven`), JUnit XML stdout/disk reports (`--parser junit` / `junit_reports`), and native pure-Rust `pytest`, `jest`, `vitest`, and `go-test` parsers. Other allowlisted runners (`node --test`, `make test`, custom wrappers) can use JUnit XML (`junit`) or `--parser exit-code` (which explicitly records `"count_observed": false`).
 - What `kineti-pr-audit-v1` *does* provide for SOC 2 / change-control reviews is a tamper-evident, machine-verifiable record binding base/head SHAs, base-branch policy SHA-256, PR-diff anti-tampering findings, and supervised test receipts.
 
 ### Q5: "Does our source code or test output leave our GitHub Actions runner?"
