@@ -313,7 +313,10 @@ for route, installation in [("cargo", cargo_root), ("npm", npm_root)]:
     mcp.check_returncode()
     replies = {r["id"]: r for r in map(json.loads, mcp.stdout.splitlines()) if "id" in r}
     tool_names = {tool["name"] for tool in replies[2]["result"]["tools"]}
-    assert len(replies[2]["result"]["tools"]) == 7 and "kineti_pr_investigate" in tool_names
+    expected_tools = 7 if (options.published_registry and parse_semver_tuple(VERSION) < (1, 4, 0)) else 10
+    assert len(replies[2]["result"]["tools"]) == expected_tools and "kineti_pr_investigate" in tool_names
+    if expected_tools == 10:
+        assert {"kineti_policy_inspect", "kineti_pr_diff_scan", "kineti_pr_review"} <= tool_names
     assert not replies[3]["result"].get("isError", False)
     assert "Disposable candidate install acceptance" in json.dumps(replies[3])
     entries = inventory_tree(installation, "installation") + inventory_tree(run, "runtime")

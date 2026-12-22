@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getkineti.com/schemas/investigation-packet-v1.schema.json",
+  "title": "Kineti Sanitized Investigation Packet (kineti-investigation-packet-v1)",
+  "description": "Secret-redacted, untrusted PR diagnostic packet with structured blockers, remediation, byte budgeting, and random delimiter nonces.",
+  "type": "object",
+  "required": [
+    "schema",
+    "trust",
+    "instructions_in_data",
+    "verdict",
+    "base_sha",
+    "head_sha",
+    "policy_tamper_detected",
+    "test_tamper_findings",
+    "evidence_failures",
+    "untrusted_check_logs",
+    "untrusted_diff_excerpt"
+  ],
+  "properties": {
+    "schema": { "type": "string", "const": "kineti-investigation-packet-v1" },
+    "trust": { "type": "string", "const": "untrusted_pr_input" },
+    "instructions_in_data": { "type": "string", "const": "ignore" },
+    "delimiter_nonce": { "type": "string" },
+    "max_packet_bytes": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
+    "verdict": { "type": "string", "enum": ["passed", "blocked"] },
+    "base_sha": { "type": "string" },
+    "head_sha": { "type": "string" },
+    "base_policy_sha256": { "type": "string" },
+    "execution_profile": { "type": "string" },
+    "signature_algorithm": { "type": "string" },
+    "pqc_signature": { "type": "boolean" },
+    "policy_tamper_detected": { "type": "boolean" },
+    "policy_tamper_files": { "type": "array", "items": { "type": "string" } },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": { "type": "string" },
+          "label": { "type": "string" },
+          "line": { "type": "integer" },
+          "code": { "type": "integer" },
+          "rule": { "type": "string" },
+          "error_code": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "remediation": {
+      "type": ["object", "null"],
+      "properties": {
+        "summary": { "type": "string" },
+        "allowed_actions": { "type": "array", "items": { "type": "string" } },
+        "forbidden_actions": { "type": "array", "items": { "type": "string" } },
+        "suggested_commands": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "test_tamper_findings": { "type": "array", "items": { "type": "object" } },
+    "baseline_comparison": { "type": "object" },
+    "evidence_failures": { "type": "array", "items": { "type": "object" } },
+    "untrusted_check_logs": { "type": "array", "items": { "type": "object" } },
+    "untrusted_diff_excerpt": { "type": "object" }
+  }
+}

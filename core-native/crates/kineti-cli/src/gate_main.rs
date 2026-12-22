@@ -1,6 +1,7 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    baseline, crypto, gate, init, mcp, pr_guard, receipt, self_test, setup, spend,
+    baseline, crypto, diagnostics, gate, init, mcp, pr_guard, receipt, sanitize, self_test, setup,
+    spend,
     store::{self, Error, Result},
     undo,
 };
@@ -14,6 +15,7 @@ use std::{
 enum CliOutput {
     Json(Value),
     AlreadyPrinted(i32),
+    BlockedJson { code: i32, payload: Value },
 }
 
 struct Args {
@@ -111,17 +113,19 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
         "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "doctor" => "kineti doctor",
+        "schema" => "kineti schema [<command>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "key" => "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -152,6 +156,20 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
         }
     }
     match cmd {
+        "schema" => {
+            let a = Args::parse(rest, &[], &[])?;
+            if a.separator || a.position.len() > 1 {
+                return store::fail(2, "usage: kineti schema [<command>]");
+            }
+            Ok(CliOutput::Json(diagnostics::cli_schema(
+                a.position.first().map(String::as_str),
+            )?))
+        }
+        "doctor" => {
+            let a = Args::parse(rest, &[], &[])?;
+            a.clean()?;
+            Ok(CliOutput::Json(diagnostics::doctor(root)?))
+        }
         "self-test" => {
             let a = Args::parse(rest, &[], &[])?;
             a.clean()?;
@@ -306,6 +324,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--bootstrap-ci-state-goal",
                     "--baseline-out",
                     "--baseline-ref",
+                    "--max-packet-bytes",
                 ],
                 &[
                     "--run",
@@ -396,6 +415,12 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             if sandbox.is_some() {
                 kineti_cli::sandbox::install_signal_handlers();
             }
+            let max_packet_bytes = a.opt_number("--max-packet-bytes")?.map(|n| n as usize);
+            if let Some(n) = max_packet_bytes {
+                if !(1024..=1_048_576).contains(&n) {
+                    return store::fail(2, "--max-packet-bytes must be between 1024 and 1048576");
+                }
+            }
             let outcome = pr_guard::run_detailed(
                 root,
                 pr_guard::PrCheckOpts {
@@ -432,6 +457,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     bootstrap_ci_state_goal,
                     baseline_out,
                     baseline_ref,
+                    max_packet_bytes,
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
@@ -447,12 +473,31 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 }
                 Ok(CliOutput::AlreadyPrinted(i32::from(outcome.blocked)))
             } else if outcome.blocked {
-                store::fail(
-                    1,
-                    outcome
-                        .error_message
-                        .unwrap_or_else(|| "PR check blocked".to_owned()),
-                )
+                let msg = outcome
+                    .error_message
+                    .unwrap_or_else(|| "PR check blocked".to_owned());
+                let (blockers, remediation) = diagnostics::build_blockers_and_remediation(
+                    &outcome.audit,
+                    &sanitize::sensitive_host_env_values(),
+                );
+                let error_code = blockers
+                    .first()
+                    .and_then(|b| b["error_code"].as_str())
+                    .unwrap_or_else(|| diagnostics::classify_error(1, &msg).0);
+                let rem = remediation.unwrap_or_else(|| diagnostics::classify_error(1, &msg).2);
+                Ok(CliOutput::BlockedJson {
+                    code: 1,
+                    payload: json!({
+                        "schema": "kineti-cli-v1",
+                        "ok": false,
+                        "code": 1,
+                        "error_code": error_code,
+                        "retryable": false,
+                        "error": msg,
+                        "blockers": blockers,
+                        "remediation": rem,
+                    }),
+                })
             } else {
                 Ok(CliOutput::Json(outcome.audit))
             }
@@ -817,6 +862,10 @@ fn main() {
             }
             println!("{}", json!({"schema":"kineti-cli-v1","ok":true,"result":v}));
         }
+        Ok(CliOutput::BlockedJson { code, payload }) => {
+            println!("{payload}");
+            std::process::exit(code);
+        }
         Err(e) => {
             let tty_human = !force_json
                 && std::io::stdout().is_terminal()
@@ -824,9 +873,18 @@ fn main() {
             if tty_human {
                 eprintln!("Error (exit {}): {}", e.0, e.1);
             } else {
+                let (error_code, retryable, remediation) = diagnostics::classify_error(e.0, &e.1);
                 println!(
                     "{}",
-                    json!({"schema":"kineti-cli-v1","ok":false,"code":e.0,"error":e.1})
+                    json!({
+                        "schema": "kineti-cli-v1",
+                        "ok": false,
+                        "code": e.0,
+                        "error_code": error_code,
+                        "retryable": retryable,
+                        "error": e.1,
+                        "remediation": remediation,
+                    })
                 );
             }
             std::process::exit(e.0);

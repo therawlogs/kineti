@@ -1,0 +1,108 @@
+# Kineti Documentation (Markdown)
+
+Live published release: **`1.3.0`** | License: **MIT + NO CLAUDE (`LicenseRef-MITNC-1.0`)**  
+Upcoming source candidate (not yet published): **`1.4.0`**
+
+> Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.
+
+## 1. Local Checks vs. Protected CI Checks
+
+| Surface | Who It Helps | Commands | Trust Boundary |
+| --- | --- | --- | --- |
+| **Local developer checks** | Developers & coding agents on macOS / Linux (`x64` / `arm64`) | `kineti review`, `kineti test run/check`, `kineti spend`, `kineti undo`, `--sandbox docker` | Fast pre-push feedback (`automatic_interception: false`) |
+| **Protected CI checks** | Team leads & engineering managers on GitHub Actions | `uses: therawlogs/kineti@main` (loads `.kineti/gate.json` from protected base branch) | Real enforcement boundary (`ci_runner_trust_boundary: true`) |
+
+## 2. Install (`1.3.0`)
+
+```sh
+# npm (prebuilt native binary; zero Node.js runtime needed after install)
+npm install -g kineti@1.3.0
+
+# Cargo (builds from crates.io)
+cargo install kineti-cli@1.3.0
+
+# Shell installer (Linux / macOS x64 & arm64)
+curl -fsSL https://getkineti.com/install.sh | sh
+```
+
+## 3. Setup & Local Workflow
+
+```sh
+# Preview files first (read-only)
+kineti setup --goal "Your repo goal"
+
+# Apply .kineti/gate.json, workflow template, and portable skill
+kineti setup --goal "Your repo goal" --apply
+
+# Local PR review against main
+kineti review --base-ref main --compare-base
+
+# Verify a check receipt and spend ceiling
+kineti test check --label unit
+kineti spend check
+```
+
+## 4. `.kineti/gate.json` Policy Schema
+
+Machine-readable schema: [`/schemas/gate-v1.schema.json`](https://getkineti.com/schemas/gate-v1.schema.json)
+
+Key fields:
+- `version`: integer (`1`).
+- `required_checks`: non-empty array of check labels enforced in CI.
+- `commands`: map of label -> exact allowlisted `argv` string array.
+- `parsers`: map of label -> `auto | cargo | bun | junit | maven | pytest | jest | vitest | go-test | exit-code`.
+- `required_tests`: array or per-label map of test files/directories hashed into receipts.
+- `protected_paths`: paths that trigger `policy_tamper_detected` unless approved by maintainer override.
+- `max_deleted_tests`, `max_test_count_drop`, `require_baseline`, `max_age_minutes`.
+- `require_pqc_signatures`: require `ML-DSA-87` / `ML-DSA-65` signatures (reject legacy `Ed25519` with exit `7`).
+- `overrides`: `{ maintainers, allow_self_approval, min_approvals }`.
+
+## 5. GitHub Action (Protected CI)
+
+Loads `.kineti/gate.json` strictly from the protected base commit, scans PR diffs for deleted tests, skip/ignore markers (`#[ignore]`, `@pytest.mark.skip`, `it.skip`, `t.Skip`, `@Disabled`, `@Ignore`), and weakening flags, verifies signed evidence, and emits a signed `kineti-pr-audit-v1` JSON bundle and Markdown summary.
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+  with:
+    ref: ${{ github.event.pull_request.head.sha }}
+    fetch-depth: 0
+    persist-credentials: false
+- uses: therawlogs/kineti@main
+  with:
+    base-ref: ${{ github.event.pull_request.base.sha }}
+    head-ref: ${{ github.event.pull_request.head.sha }}
+    resolve-pr-overrides: "true"
+    github-token: ${{ github.token }}
+    require-pqc-signatures: "true"
+```
+
+## 6. MCP Server (`kineti mcp`, stdio JSON-RPC)
+
+No HTTP listener, no model turns inside `kineti`, and `undo`/`saga` remain strictly CLI-only.
+
+- **Published `1.3.0`:** 7 tools (`kineti_status`, `kineti_evidence_record`, `kineti_evidence_check`, `kineti_spend_record`, `kineti_spend_status`, `kineti_verify_gate_status`, `kineti_pr_investigate`).
+- **Upcoming `1.4.0`:** adds `outputSchema`, `structuredContent`, property descriptions/enums, 3 tools (`kineti_policy_inspect`, `kineti_pr_diff_scan`, `kineti_pr_review`), 4 resources (`kineti://policy/base`, `kineti://status`, `kineti://audit/latest`, `kineti://investigation/latest`), and 3 prompts (`pre-push-verify`, `explain-merge-blockers`, `repo-policy-audit`).
+- Server card: [`/.well-known/mcp/server-card.json`](https://getkineti.com/.well-known/mcp/server-card.json).
+
+## 7. Security & Limitations
+
+- Signatures (`ML-DSA-87`, FIPS 204 / RFC 9881) prove integrity of recorded bytes, **not** independent test execution or assertion quality (`independent_assertion_quality_proven: false`).
+- Investigation packets (`/schemas/investigation-packet-v1.schema.json`) redact secrets and mark PR diffs/logs `"trust": "untrusted_pr_input"` with `"instructions_in_data": "ignore"`. Upcoming `1.4.0` adds per-packet random delimiter nonces, `blockers[]`, `remediation`, and `--max-packet-bytes`.
+- Reported spending enforces integer USD ceilings with a 95% stop, without verifying live provider bills (`provider_billing: "unknown"`).
+- Platform status: Linux and macOS (`x64` / `arm64`) are supported; native Windows is not yet shipped. Cursor and Antigravity host integrations remain unverified.
+- Licensed under `LicenseRef-MITNC-1.0` (MIT + NO CLAUDE). No Anthropic/Claude integrations are supported.
+
+## 8. Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Passed / success |
+| `1` | Blocked by policy, tamper finding, count drop, or failing check |
+| `2` | Invalid arguments or dirty checkout refusal |
+| `3` | Runtime, I/O, integrity, or missing-state error |
+| `4` | Stale evidence (inputs, policy, command, or runtime changed) |
+| `5` | Missing required evidence or artifact |
+| `6` | Reported spending limit reached |
+| `7` | Signature verification or PQC policy failure |
+| `8` | Interrupted or uncertain undo state |
+| `9` | Missing or untrusted verify declaration |

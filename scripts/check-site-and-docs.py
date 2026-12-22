@@ -348,6 +348,84 @@ def main() -> int:
         if "MIT license," in html_path.read_text(encoding="utf-8"):
             errors.append(f"{html_path.relative_to(ROOT)} contains stale footer text 'MIT license,'")
 
+    # Validate agent-native website assets (D5 - A1).
+    for agent_doc in ("website/llms.txt", "website/docs.md"):
+        doc_path = ROOT / agent_doc
+        if not doc_path.is_file():
+            errors.append(f"missing agent-native doc: {agent_doc}")
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        if published_version and published_version not in doc_text:
+            errors.append(f"{agent_doc} does not reference live published version {published_version}")
+        if "MITNC-1.0" not in doc_text:
+            errors.append(f"{agent_doc} missing 'MITNC-1.0' license reference")
+        for stale_art in ("kineti-1.1.0", "v1.1.0/", "kineti@1.1.0", "kineti-1.2.0", "v1.2.0/", "kineti@1.2.0"):
+            if stale_art in doc_text:
+                errors.append(f"{agent_doc} contains stale release artifact reference: {stale_art}")
+        if published_version:
+            for line_no, line in enumerate(doc_text.splitlines(), 1):
+                for match in SEMVER_RE.finditer(line):
+                    found = match.group(1)
+                    if found.startswith("1.") and found != published_version:
+                        if any(word in line.lower() for word in allowlist_words):
+                            continue
+                        errors.append(
+                            f"{agent_doc}:{line_no} contains version {found} != live {published_version}: {line.strip()}"
+                        )
+
+    for schema_rel in (
+        "website/schemas/gate-v1.schema.json",
+        "website/schemas/pr-audit-v1.schema.json",
+        "website/schemas/investigation-packet-v1.schema.json",
+    ):
+        schema_path = ROOT / schema_rel
+        if not schema_path.is_file():
+            errors.append(f"missing JSON schema: {schema_rel}")
+            continue
+        try:
+            schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{schema_rel} is invalid JSON: {exc}")
+            continue
+        if not isinstance(schema_obj, dict) or "$schema" not in schema_obj or "title" not in schema_obj:
+            errors.append(f"{schema_rel} must be a JSON object with '$schema' and 'title'")
+
+    card_rel = "website/.well-known/mcp/server-card.json"
+    card_path = ROOT / card_rel
+    if not card_path.is_file():
+        errors.append(f"missing MCP server card: {card_rel}")
+    else:
+        try:
+            card_obj = json.loads(card_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{card_rel} is invalid JSON: {exc}")
+        else:
+            if card_obj.get("name") != server_json.get("name"):
+                errors.append(f"{card_rel} name != server.json name")
+            if source_version and card_obj.get("version") != source_version:
+                errors.append(f"{card_rel} version ({card_obj.get('version')}) != {source_version}")
+            if card_obj.get("license") != "LicenseRef-MITNC-1.0":
+                errors.append(f"{card_rel} license must be 'LicenseRef-MITNC-1.0'")
+            expected_tools = {
+                "kineti_status",
+                "kineti_evidence_record",
+                "kineti_evidence_check",
+                "kineti_spend_record",
+                "kineti_spend_status",
+                "kineti_verify_gate_status",
+                "kineti_pr_investigate",
+                "kineti_policy_inspect",
+                "kineti_pr_diff_scan",
+                "kineti_pr_review",
+            }
+            caps = card_obj.get("capabilities") or {}
+            if set(caps.get("tools", [])) != expected_tools:
+                errors.append(f"{card_rel} capabilities.tools mismatch")
+            if len(caps.get("resources", [])) != 4:
+                errors.append(f"{card_rel} capabilities.resources must contain 4 URIs")
+            if len(caps.get("prompts", [])) != 3:
+                errors.append(f"{card_rel} capabilities.prompts must contain 3 prompts")
+
     if errors:
         for err in errors:
             print(f"check-site-and-docs error: {err}", file=sys.stderr)

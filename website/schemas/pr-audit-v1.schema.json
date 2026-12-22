@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getkineti.com/schemas/pr-audit-v1.schema.json",
+  "title": "Kineti Signed PR Audit Bundle (kineti-pr-audit-v1)",
+  "description": "Canonical JSON v2 signed audit output produced by `kineti pr-check` and `kineti review`.",
+  "type": "object",
+  "required": [
+    "schema",
+    "encoding",
+    "base_sha",
+    "head_sha",
+    "base_policy_sha256",
+    "policy_tamper_detected",
+    "test_tamper_findings",
+    "evidence_checks",
+    "evidence_failures",
+    "verdict",
+    "signature_algorithm",
+    "signature"
+  ],
+  "properties": {
+    "schema": { "type": "string", "const": "kineti-pr-audit-v1" },
+    "encoding": { "type": "string", "const": "kineti-canonical-v2" },
+    "at": { "type": "string" },
+    "base_ref": { "type": "string" },
+    "head_ref": { "type": "string" },
+    "base_sha": { "type": "string" },
+    "head_sha": { "type": "string" },
+    "diff_base_sha": { "type": "string" },
+    "base_policy_sha256": { "type": "string" },
+    "execution_profile": { "type": "string", "enum": ["ci", "sandbox", "local"] },
+    "pqc_signature": { "type": "boolean" },
+    "require_pqc_signatures": { "type": "boolean" },
+    "policy_tamper_detected": { "type": "boolean" },
+    "policy_change_allowed": { "type": "boolean" },
+    "policy_tamper_files": { "type": "array", "items": { "type": "string" } },
+    "test_tamper_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "rule": { "type": "string" },
+          "snippet": { "type": "string" }
+        }
+      }
+    },
+    "test_counts": { "type": "object" },
+    "overrides": { "type": "object" },
+    "baseline_comparison": { "type": "object" },
+    "evidence_checks": { "type": "array", "items": { "type": "object" } },
+    "evidence_failures": { "type": "array", "items": { "type": "object" } },
+    "verdict": { "type": "string", "enum": ["passed", "blocked"] },
+    "ci_runner_trust_boundary": { "type": "boolean" },
+    "independent_assertion_quality_proven": { "type": "boolean", "const": false },
+    "automatic_interception": { "type": "boolean", "const": false },
+    "provider_billing": { "type": "string", "const": "unknown" },
+    "signature_algorithm": { "type": "string" },
+    "issuer_key": { "type": "string" },
+    "signature": { "type": "string" }
+  }
+}
