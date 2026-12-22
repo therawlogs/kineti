@@ -10,6 +10,15 @@ AI coding agents (Claude Code, Codex CLI, Cursor, Copilot, Antigravity) made ope
 
 ---
 
+## Two Ways to Run Kineti
+
+| Mode | Audience & Platforms | Commands / Entry Points | Trust Boundary & Honest Limits |
+| --- | --- | --- | --- |
+| **1. Local checks on your device** | **Developers** — macOS & Linux (`x86_64`, `arm64`; no native Windows binary yet, use WSL2/Docker) | `kineti review --compare-base`, `--sandbox docker`, `kineti test run/check/baseline`, `kineti spend`, `kineti undo`, `kineti mcp` | Fast pre-push safety net for skips, deleted/shrinking tests, and 1-byte stale edits (`exit 4`). Does **not** block local editor edits (`automatic_interception: false`); MCP tested only on specific macOS arm64 Codex versions (Cursor/Antigravity unverified). |
+| **2. Protected CI checks on every PR** | **Team leads & engineering managers** — Linux GitHub Actions (`ubuntu-24.04`, `permissions: contents: read`) | Commit-pinned `action.yml`, `kineti pr-check`, `kineti ci`, `main:.kineti/gate.json` | Protected enforcement boundary with commit-bound maintainer overrides, `main` test-count baselines, Step Summaries, opt-in Linear `riskScore` (levels `2`–`4`), and `ML-DSA-87` signed `kineti-pr-audit-v1` bundles. Self-hosted artifacts only — **no** hosted SaaS dashboard, and passing never proves assertion quality (`independent_assertion_quality_proven: false`). |
+
+---
+
 ## Why Teams Use Kineti
 
 Two failure modes hit teams adopting AI coding agents:

@@ -506,10 +506,77 @@ button:focus-visible {
   padding: 64px 0;
 }
 
+.inspector-note {
+  margin: 32px 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.inspector-note + .inspector {
+  margin-top: 0;
+}
+
+#modes h2 {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  margin: 0 0 24px;
+  color: var(--ink);
+}
+
 .two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 40px 56px;
+}
+
+.modes-grid {
+  gap: 24px;
+}
+
+.mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.mode-tag {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.mode-card h3 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.mode-card p {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.58;
+  color: var(--ink-soft);
+  max-width: none;
+}
+
+.mode-card .plain-list {
+  max-width: none;
+}
+
+.mode-card .mode-limit {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--muted);
 }
 
 .step-num {
