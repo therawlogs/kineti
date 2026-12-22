@@ -36,8 +36,7 @@ cleanup() { rm -rf "$TMPDIR"; }
 trap cleanup EXIT
 
 echo "Downloading Kineti ${TAG} (${TARGET})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+curl --proto '=https' --tlsv1.2 --fail-early -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}" "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
 
 EXPECTED_SHA="$(awk -v file="$ARCHIVE" '$2 == file || $2 == ("./" file) { print $1 }' "${TMPDIR}/SHA256SUMS.txt" | head -n 1)"
 if [ -z "$EXPECTED_SHA" ]; then

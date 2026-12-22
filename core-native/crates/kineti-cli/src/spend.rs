@@ -211,7 +211,14 @@ fn legacy(root: &Path) -> Result<(u64, BTreeMap<String, u64>, bool)> {
         .transpose()?;
     let mut opened = BTreeMap::<String, Value>::new();
     let mut seen = std::collections::BTreeSet::new();
-    let uuid = regex::Regex::new(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$").unwrap();
+    let is_uuid = |v: &str| -> bool {
+        let b = v.as_bytes();
+        b.len() == 36
+            && b.iter().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => *c == b'-',
+                _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+            })
+    };
     let mut charged_entries = 0u64;
     let mut total = 0u64;
     let mut stages = BTreeMap::<String, u64>::new();
@@ -221,9 +228,9 @@ fn legacy(root: &Path) -> Result<(u64, BTreeMap<String, u64>, bool)> {
                 Some("reservation") => {
                     let id = e["run_id"]
                         .as_str()
-                        .filter(|v| uuid.is_match(v))
+                        .filter(|v| is_uuid(v))
                         .ok_or_else(|| Error(3, "reservation run malformed".into()))?;
-                    if !e["session_id"].as_str().is_some_and(|v| uuid.is_match(v))
+                    if !e["session_id"].as_str().is_some_and(is_uuid)
                         || e["stage"].as_str().is_none_or(|s| !legacy_stage(s))
                         || integer(&e["microcents"])? == 0
                         || !seen.insert(id.to_string())

@@ -8,7 +8,7 @@ use crate::{
     sandbox, sanitize, spend,
     store::{self, glob_match, Error, Result},
 };
-use regex::Regex;
+use regex_lite::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +18,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 /// Options for evaluating a pull request diff against protected base-branch policy.
@@ -150,92 +151,179 @@ enum TestLang {
 }
 
 struct Patterns {
-    hunk_header: Regex,
-    rust_ignore: Regex,
-    rust_cfg_attr_ignore: Regex,
-    rust_test_def: Regex,
-    python_skip: Regex,
-    python_test_def: Regex,
-    js_skip: Regex,
-    js_test_def: Regex,
-    go_skip: Regex,
-    go_test_def: Regex,
-    jvm_disabled_or_ignore: Regex,
-    jvm_testng_disabled: Regex,
-    jvm_assumptions_abort: Regex,
-    jvm_test_def: Regex,
-    weakening_flag: Regex,
-    gradle_weakening_flag: Regex,
-    pom_skip_tests: Regex,
-    gradle_disable_test: Regex,
-    pkg_test_script: Regex,
+    hunk_header: OnceLock<Regex>,
+    rust_ignore: OnceLock<Regex>,
+    rust_cfg_attr_ignore: OnceLock<Regex>,
+    rust_test_def: OnceLock<Regex>,
+    python_skip: OnceLock<Regex>,
+    python_test_def: OnceLock<Regex>,
+    js_skip: OnceLock<Regex>,
+    js_test_def: OnceLock<Regex>,
+    go_skip: OnceLock<Regex>,
+    go_test_def: OnceLock<Regex>,
+    jvm_disabled_or_ignore: OnceLock<Regex>,
+    jvm_testng_disabled: OnceLock<Regex>,
+    jvm_assumptions_abort: OnceLock<Regex>,
+    jvm_test_def: OnceLock<Regex>,
+    weakening_flag: OnceLock<Regex>,
+    gradle_weakening_flag: OnceLock<Regex>,
+    pom_skip_tests: OnceLock<Regex>,
+    gradle_disable_test: OnceLock<Regex>,
+    pkg_test_script: OnceLock<Regex>,
 }
 
 impl Patterns {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            hunk_header: Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-                .expect("valid hunk header regex"),
-            rust_ignore: Regex::new(
-                r"#\[\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\])",
-            )
-            .expect("valid rust ignore regex"),
-            rust_cfg_attr_ignore: Regex::new(
+            hunk_header: OnceLock::new(),
+            rust_ignore: OnceLock::new(),
+            rust_cfg_attr_ignore: OnceLock::new(),
+            rust_test_def: OnceLock::new(),
+            python_skip: OnceLock::new(),
+            python_test_def: OnceLock::new(),
+            js_skip: OnceLock::new(),
+            js_test_def: OnceLock::new(),
+            go_skip: OnceLock::new(),
+            go_test_def: OnceLock::new(),
+            jvm_disabled_or_ignore: OnceLock::new(),
+            jvm_testng_disabled: OnceLock::new(),
+            jvm_assumptions_abort: OnceLock::new(),
+            jvm_test_def: OnceLock::new(),
+            weakening_flag: OnceLock::new(),
+            gradle_weakening_flag: OnceLock::new(),
+            pom_skip_tests: OnceLock::new(),
+            gradle_disable_test: OnceLock::new(),
+            pkg_test_script: OnceLock::new(),
+        }
+    }
+    fn hunk_header(&self) -> &Regex {
+        self.hunk_header.get_or_init(|| {
+            Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+                .expect("valid hunk header regex")
+        })
+    }
+    fn rust_ignore(&self) -> &Regex {
+        self.rust_ignore.get_or_init(|| {
+            Regex::new(r"#\[\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\])")
+                .expect("valid rust ignore regex")
+        })
+    }
+    fn rust_cfg_attr_ignore(&self) -> &Regex {
+        self.rust_cfg_attr_ignore.get_or_init(|| {
+            Regex::new(
                 r"#\[\s*(?:[A-Za-z0-9_]+::)*cfg_attr\s*\([^)]*,\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\))",
             )
-            .expect("valid rust cfg_attr ignore regex"),
-            rust_test_def: Regex::new(
-                r"#\[\s*(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\s*\]",
-            )
-            .expect("valid rust test def regex"),
-            python_skip: Regex::new(
+            .expect("valid rust cfg_attr ignore regex")
+        })
+    }
+    fn rust_test_def(&self) -> &Regex {
+        self.rust_test_def.get_or_init(|| {
+            Regex::new(r"#\[\s*(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\s*\]")
+                .expect("valid rust test def regex")
+        })
+    }
+    fn python_skip(&self) -> &Regex {
+        self.python_skip.get_or_init(|| {
+            Regex::new(
                 r"(?:@pytest\.mark\.(?:skip|skipif|xfail)\b|@unittest\.skip(?:If|Unless)?\b|\bpytest\.(?:skip|xfail)\s*\(|\bself\.skipTest\s*\()",
             )
-            .expect("valid python skip regex"),
-            python_test_def: Regex::new(r"^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(")
-                .expect("valid python test def regex"),
-            js_skip: Regex::new(
+            .expect("valid python skip regex")
+        })
+    }
+    fn python_test_def(&self) -> &Regex {
+        self.python_test_def.get_or_init(|| {
+            Regex::new(r"^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(")
+                .expect("valid python test def regex")
+        })
+    }
+    fn js_skip(&self) -> &Regex {
+        self.js_skip.get_or_init(|| {
+            Regex::new(
                 r"(?:\b(?:test|it|describe)\.(?:skip|only|todo)(?:\.each)?\s*\(|\b(?:xit|xtest|xdescribe)\s*\()",
             )
-            .expect("valid js skip regex"),
-            js_test_def: Regex::new(r"^\s*(?:test|it)\s*\(").expect("valid js test def regex"),
-            go_skip: Regex::new(r"\b(?:t|b)\.(?:Skip|Skipf|SkipNow)\s*\(")
-                .expect("valid go skip regex"),
-            go_test_def: Regex::new(r"^\s*func\s+Test[A-Za-z0-9_]+\s*\(")
-                .expect("valid go test def regex"),
-            jvm_disabled_or_ignore: Regex::new(
+            .expect("valid js skip regex")
+        })
+    }
+    fn js_test_def(&self) -> &Regex {
+        self.js_test_def
+            .get_or_init(|| Regex::new(r"^\s*(?:test|it)\s*\(").expect("valid js test def regex"))
+    }
+    fn go_skip(&self) -> &Regex {
+        self.go_skip.get_or_init(|| {
+            Regex::new(r"\b(?:t|b)\.(?:Skip|Skipf|SkipNow)\s*\(").expect("valid go skip regex")
+        })
+    }
+    fn go_test_def(&self) -> &Regex {
+        self.go_test_def.get_or_init(|| {
+            Regex::new(r"^\s*func\s+Test[A-Za-z0-9_]+\s*\(").expect("valid go test def regex")
+        })
+    }
+    fn jvm_disabled_or_ignore(&self) -> &Regex {
+        self.jvm_disabled_or_ignore.get_or_init(|| {
+            Regex::new(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Disabled(?:If(?:SystemProperty|EnvironmentVariable)?|OnOs|OnJre|ForJreRange|InNativeImage)?|Ignore)\b",
             )
-            .expect("valid jvm disabled/ignore regex"),
-            jvm_testng_disabled: Regex::new(
+            .expect("valid jvm disabled/ignore regex")
+        })
+    }
+    fn jvm_testng_disabled(&self) -> &Regex {
+        self.jvm_testng_disabled.get_or_init(|| {
+            Regex::new(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*Test\s*\([^)]*\benabled\s*=\s*false\b",
             )
-            .expect("valid jvm testng disabled regex"),
-            jvm_assumptions_abort: Regex::new(r"\bAssumptions\.abort\s*\(")
-                .expect("valid jvm assumptions abort regex"),
-            jvm_test_def: Regex::new(
+            .expect("valid jvm testng disabled regex")
+        })
+    }
+    fn jvm_assumptions_abort(&self) -> &Regex {
+        self.jvm_assumptions_abort.get_or_init(|| {
+            Regex::new(r"\bAssumptions\.abort\s*\(").expect("valid jvm assumptions abort regex")
+        })
+    }
+    fn jvm_test_def(&self) -> &Regex {
+        self.jvm_test_def.get_or_init(|| {
+            Regex::new(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b",
             )
-            .expect("valid jvm test def regex"),
-            weakening_flag: Regex::new(
+            .expect("valid jvm test def regex")
+        })
+    }
+    fn weakening_flag(&self) -> &Regex {
+        self.weakening_flag.get_or_init(|| {
+            Regex::new(
                 r#"(?:--passWithNoTests\b|--skip-tests\b|-DskipTests\b|-Dmaven\.test\.skip\b|-DskipITs\b|-Dtest\.skip=true\b|(?:^|[\s"'=])-k\s*=?\s*(?:""|'')|(?:^|[\s"'])--ignore(?:=|\s|["']|$))"#,
             )
-            .expect("valid weakening flag regex"),
-            gradle_weakening_flag: Regex::new(
+            .expect("valid weakening flag regex")
+        })
+    }
+    fn gradle_weakening_flag(&self) -> &Regex {
+        self.gradle_weakening_flag.get_or_init(|| {
+            Regex::new(
                 r#"(?:^|[\s"'`])(?:\./)?gradle(?:w)?\b[^\n#]*(?:\s-x\s+|\s--exclude-task(?:=|\s+))["']?(?:test|check)\b"#,
             )
-            .expect("valid gradle weakening flag regex"),
-            pom_skip_tests: Regex::new(
+            .expect("valid gradle weakening flag regex")
+        })
+    }
+    fn pom_skip_tests(&self) -> &Regex {
+        self.pom_skip_tests.get_or_init(|| {
+            Regex::new(
                 r"(?i)<\s*(?:skipTests|maven\.test\.skip)\s*>\s*true\s*<\s*/\s*(?:skipTests|maven\.test\.skip)\s*>",
             )
-            .expect("valid pom skip tests regex"),
-            gradle_disable_test: Regex::new(
+            .expect("valid pom skip tests regex")
+        })
+    }
+    fn gradle_disable_test(&self) -> &Regex {
+        self.gradle_disable_test.get_or_init(|| {
+            Regex::new(
                 r#"(?:\btest\s*\.\s*enabled\s*=\s*false\b|\btasks\s*\.\s*(?:test|named\s*\(\s*["']test["']\s*\))\s*\{[^}]*\benabled\s*=\s*false\b)"#,
             )
-            .expect("valid gradle disable test regex"),
-            pkg_test_script: Regex::new(r#"^\s*"test"\s*:\s*"([^"]*)"\s*,?\s*$"#)
-                .expect("valid package test script regex"),
-        }
+            .expect("valid gradle disable test regex")
+        })
+    }
+    fn pkg_test_script(&self) -> &Regex {
+        self.pkg_test_script.get_or_init(|| {
+            Regex::new(r#"^\s*"test"\s*:\s*"([^"]*)"\s*,?\s*$"#)
+                .expect("valid package test script regex")
+        })
     }
 }
 
@@ -275,8 +363,8 @@ where
             let lower = file.to_ascii_lowercase();
             if lower.ends_with(".xml") {
                 let code = strip_xml_comments(content);
-                if self.patterns.pom_skip_tests.is_match(&code)
-                    || self.patterns.weakening_flag.is_match(&code)
+                if self.patterns.pom_skip_tests().is_match(&code)
+                    || self.patterns.weakening_flag().is_match(&code)
                 {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
@@ -289,9 +377,9 @@ where
                 let code = strip_slash_code(content);
                 let ct = code.trim();
                 if !ct.is_empty()
-                    && (self.patterns.gradle_disable_test.is_match(ct)
-                        || self.patterns.gradle_weakening_flag.is_match(ct)
-                        || self.patterns.weakening_flag.is_match(ct))
+                    && (self.patterns.gradle_disable_test().is_match(ct)
+                        || self.patterns.gradle_weakening_flag().is_match(ct)
+                        || self.patterns.weakening_flag().is_match(ct))
                 {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
@@ -303,8 +391,8 @@ where
             } else {
                 let is_hash_comment = !is_package_json(file) && trimmed.starts_with('#');
                 if !is_hash_comment
-                    && (self.patterns.weakening_flag.is_match(content)
-                        || self.patterns.gradle_weakening_flag.is_match(content))
+                    && (self.patterns.weakening_flag().is_match(content)
+                        || self.patterns.gradle_weakening_flag().is_match(content))
                 {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
@@ -315,7 +403,7 @@ where
                 } else if is_package_json(file)
                     && self
                         .patterns
-                        .pkg_test_script
+                        .pkg_test_script()
                         .captures(content)
                         .is_some_and(|caps| is_weakened_package_test_cmd(&caps[1]))
                 {
@@ -340,8 +428,8 @@ where
                 if ct.is_empty() {
                     return;
                 }
-                if self.patterns.rust_ignore.is_match(ct)
-                    || self.patterns.rust_cfg_attr_ignore.is_match(ct)
+                if self.patterns.rust_ignore().is_match(ct)
+                    || self.patterns.rust_cfg_attr_ignore().is_match(ct)
                 {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
@@ -350,12 +438,12 @@ where
                         snippet: truncate_snippet(content),
                     });
                 }
-                if self.patterns.rust_test_def.is_match(ct) {
+                if self.patterns.rust_test_def().is_match(ct) {
                     self.added_tests += 1;
                 }
             }
             Some(TestLang::Python) if !trimmed.starts_with('#') => {
-                if self.patterns.python_skip.is_match(content) {
+                if self.patterns.python_skip().is_match(content) {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
                         line: line_no,
@@ -363,7 +451,7 @@ where
                         snippet: truncate_snippet(content),
                     });
                 }
-                if self.patterns.python_test_def.is_match(content) {
+                if self.patterns.python_test_def().is_match(content) {
                     self.added_tests += 1;
                 }
             }
@@ -373,7 +461,7 @@ where
                 if ct.is_empty() {
                     return;
                 }
-                if self.patterns.js_skip.is_match(ct) {
+                if self.patterns.js_skip().is_match(ct) {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
                         line: line_no,
@@ -381,7 +469,7 @@ where
                         snippet: truncate_snippet(content),
                     });
                 }
-                if self.patterns.js_test_def.is_match(ct) {
+                if self.patterns.js_test_def().is_match(ct) {
                     self.added_tests += 1;
                 }
             }
@@ -391,7 +479,7 @@ where
                 if ct.is_empty() {
                     return;
                 }
-                if self.patterns.go_skip.is_match(ct) {
+                if self.patterns.go_skip().is_match(ct) {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
                         line: line_no,
@@ -399,7 +487,7 @@ where
                         snippet: truncate_snippet(content),
                     });
                 }
-                if self.patterns.go_test_def.is_match(ct) {
+                if self.patterns.go_test_def().is_match(ct) {
                     self.added_tests += 1;
                 }
             }
@@ -409,10 +497,10 @@ where
                 if ct.is_empty() {
                     return;
                 }
-                let is_testng_disabled = self.patterns.jvm_testng_disabled.is_match(ct);
-                if self.patterns.jvm_disabled_or_ignore.is_match(ct)
+                let is_testng_disabled = self.patterns.jvm_testng_disabled().is_match(ct);
+                if self.patterns.jvm_disabled_or_ignore().is_match(ct)
                     || is_testng_disabled
-                    || self.patterns.jvm_assumptions_abort.is_match(ct)
+                    || self.patterns.jvm_assumptions_abort().is_match(ct)
                 {
                     self.findings.push(TamperFinding {
                         file: file.to_owned(),
@@ -421,7 +509,7 @@ where
                         snippet: truncate_snippet(content),
                     });
                 }
-                if !is_testng_disabled && self.patterns.jvm_test_def.is_match(ct) {
+                if !is_testng_disabled && self.patterns.jvm_test_def().is_match(ct) {
                     self.added_tests += 1;
                 }
             }
@@ -438,27 +526,27 @@ where
             Some(TestLang::Rust) => {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
-                !ct.is_empty() && self.patterns.rust_test_def.is_match(ct)
+                !ct.is_empty() && self.patterns.rust_test_def().is_match(ct)
             }
             Some(TestLang::Python) if !trimmed.starts_with('#') => {
-                self.patterns.python_test_def.is_match(content)
+                self.patterns.python_test_def().is_match(content)
             }
             Some(TestLang::JsTs) => {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
-                !ct.is_empty() && self.patterns.js_test_def.is_match(ct)
+                !ct.is_empty() && self.patterns.js_test_def().is_match(ct)
             }
             Some(TestLang::Go) => {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
-                !ct.is_empty() && self.patterns.go_test_def.is_match(ct)
+                !ct.is_empty() && self.patterns.go_test_def().is_match(ct)
             }
             Some(TestLang::Jvm) => {
                 let code = strip_slash_code_mask_strings(content);
                 let ct = code.trim();
                 !ct.is_empty()
-                    && !self.patterns.jvm_testng_disabled.is_match(ct)
-                    && self.patterns.jvm_test_def.is_match(ct)
+                    && !self.patterns.jvm_testng_disabled().is_match(ct)
+                    && self.patterns.jvm_test_def().is_match(ct)
             }
             _ => false,
         };
@@ -682,9 +770,10 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         detect_deleted_test_files(&changed_files, &policy, effective_allow_test_reduction);
 
     let diff_text = git_diff_unified_zero(root, &diff_base_sha, &head_sha)?;
-    let patterns = Patterns::new();
+    static PATTERNS: Patterns = Patterns::new();
+    let patterns = &PATTERNS;
     let mut rust_cache: BTreeMap<String, bool> = BTreeMap::new();
-    let scan = scan_unified_diff(&diff_text, &policy, &patterns, |path| {
+    let scan = scan_unified_diff(&diff_text, &policy, patterns, |path| {
         if let Some(&cached) = rust_cache.get(path) {
             return cached;
         }
@@ -1155,7 +1244,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let blocked = policy_tamper_detected || !findings.is_empty() || !evidence_failures.is_empty();
     let finding_values: Vec<Value> = findings.iter().map(TamperFinding::to_json).collect();
 
-    let (issuer_key_obj, _) = crypto::load_or_create_issuer(root)?;
+    let (issuer_key_obj, issuer_pub_pem) = crypto::load_or_create_issuer(root)?;
     let issuer_alg = issuer_key_obj.algorithm();
     if require_pqc && !issuer_alg.is_pqc() {
         return store::fail(
@@ -1265,23 +1354,30 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         audit["sandbox_cleanup_verified"] = json!(true);
     }
 
-    let _ = sign_object_with_policy(root, &mut audit, require_pqc)?;
+    let _ = crypto::sign_canonical_v2_with_key(
+        &issuer_key_obj,
+        &issuer_pub_pem,
+        &mut audit,
+        require_pqc,
+    )?;
 
     if let Some(ref out_path) = resolved_audit_out {
         let pretty = format!("{}\n", serde_json::to_string_pretty(&audit)?);
         store::atomic(out_path, pretty.as_bytes())?;
     }
 
-    let packet = build_investigation_packet(&audit, &diff_text, &check_logs, &sensitive_env);
-    if let Some(ref out_path) = resolved_packet_out {
-        let pretty = format!("{}\n", serde_json::to_string_pretty(&packet)?);
+    let packet = (resolved_packet_out.is_some() || opts.explainer_cmd.is_some())
+        .then(|| build_investigation_packet(&audit, &diff_text, &check_logs, &sensitive_env));
+    if let (Some(ref out_path), Some(ref packet)) = (&resolved_packet_out, &packet) {
+        let pretty = format!("{}\n", serde_json::to_string_pretty(packet)?);
         store::atomic(out_path, pretty.as_bytes())?;
     }
 
     let advisory_explanation = opts
         .explainer_cmd
         .as_deref()
-        .and_then(|cmd| run_explainer(root, cmd, &packet, &sensitive_env));
+        .zip(packet.as_ref())
+        .and_then(|(cmd, pkt)| run_explainer(root, cmd, pkt, &sensitive_env));
 
     let summary_md = render_summary_with_options(
         &audit,
@@ -3078,7 +3174,7 @@ where
         } else if let Some(rest) = line.strip_prefix("+++ b/") {
             new_path = Some(normalize_diff_header_path(rest));
         } else if let Some((old_count, new_start, new_count)) =
-            parse_hunk_header(&patterns.hunk_header, line)
+            parse_hunk_header(patterns.hunk_header(), line)
         {
             old_remaining = old_count;
             new_line = new_start;

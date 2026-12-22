@@ -101,8 +101,7 @@ pub fn read(root: &Path) -> Result<Vec<Value>> {
         if row["project"].as_str().is_none()
             || !(row["data"].is_object() || row["data"].is_array())
             || row["prev_hash"] != previous
-            || time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
-                .is_err()
+            || crate::store::parse_rfc3339_unix_nanos(at).is_none()
         {
             return Err(fail());
         }
@@ -111,8 +110,11 @@ pub fn read(root: &Path) -> Result<Vec<Value>> {
         let mut valid = false;
         for stable in [true, false] {
             let data = legacy_json(&normalized(&row["data"], stable));
-            valid |= delimited(&[previous, at, id, &data]) == hash
+            valid = delimited(&[previous, at, id, &data]) == hash
                 || digest(format!("{previous}{at}{id}{data}")) == hash;
+            if valid {
+                break;
+            }
         }
         if !valid {
             return Err(fail());

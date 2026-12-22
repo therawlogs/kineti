@@ -152,7 +152,15 @@ fn env_digest(name: &str) -> Result<String> {
 }
 fn files(root: &Path, declared: &[String]) -> Result<Value> {
     let mut out = vec![];
-    fn walk(root: &Path, p: &Path, out: &mut Vec<Value>) -> Result<()> {
+    let mut buf = vec![0u8; 65536];
+    let root_canon = root.canonicalize()?;
+    fn walk(
+        root: &Path,
+        root_canon: &Path,
+        p: &Path,
+        buf: &mut [u8],
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
         if fs::symlink_metadata(p)?.file_type().is_symlink() {
             return store::fail(2, "declare a resolved project file instead of a symlink");
         }
@@ -164,26 +172,26 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
                 if name == ".git" || name == ".kineti" {
                     continue;
                 }
-                walk(root, &e.path(), out)?;
+                walk(root, root_canon, &e.path(), buf, out)?;
             }
         } else {
             if !p.is_file() {
                 return store::fail(2, "declared input must be a regular file or directory");
             }
             let resolved = p.canonicalize()?;
-            if !resolved.starts_with(root.canonicalize()?) {
+            if !resolved.starts_with(root_canon) {
                 return store::fail(2, "declared file escapes project");
             }
             out.push(json!({
                 "path": p.strip_prefix(root).map_err(|e| Error(2, e.to_string()))?,
-                "sha256": store::hash_file_nofollow(&resolved)?,
+                "sha256": store::hash_file_nofollow_with_buf(&resolved, buf)?,
             }));
         }
         Ok(())
     }
     for rel in declared {
         store::input(root, rel)?;
-        walk(root, &root.join(rel), &mut out)?;
+        walk(root, &root_canon, &root.join(rel), &mut buf, &mut out)?;
     }
     out.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_owned());
     out.dedup_by(|a, b| a["path"] == b["path"]);
@@ -192,11 +200,19 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
+fn tok_count_re() -> &'static regex_lite::Regex {
+    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex_lite::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap())
+}
+
 fn summary_cargo(output: &str) -> Option<(u64, u64, u64)> {
-    let rust = regex::Regex::new(
-        r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",
-    )
-    .unwrap();
+    static RUST: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let rust = RUST.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",
+        )
+        .unwrap()
+    });
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in rust.captures_iter(output) {
@@ -211,9 +227,12 @@ fn summary_cargo(output: &str) -> Option<(u64, u64, u64)> {
     matched.then_some(sum)
 }
 fn summary_bun(output: &str) -> Option<(u64, u64, u64)> {
-    let pass = regex::Regex::new(r"(?m)^\s*(\d+) pass\s*$").unwrap();
-    let fail = regex::Regex::new(r"(?m)^\s*(\d+) fail\s*$").unwrap();
-    let skip = regex::Regex::new(r"(?m)^\s*(\d+) skip\s*$").unwrap();
+    static PASS: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static FAIL: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static SKIP: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let pass = PASS.get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*(\d+) pass\s*$").unwrap());
+    let fail = FAIL.get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*(\d+) fail\s*$").unwrap());
+    let skip = SKIP.get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*(\d+) skip\s*$").unwrap());
     let mut pass_matches = 0usize;
     let mut fail_matches = 0usize;
     let mut passed = 0u64;
@@ -239,9 +258,46 @@ fn summary_bun(output: &str) -> Option<(u64, u64, u64)> {
     Some((passed, failed, skipped))
 }
 fn xml_attr_u64(attrs: &str, name: &str) -> Option<u64> {
-    let pattern = format!(r#"(?i)(?:^|\s){name}\s*=\s*["'](\d+)["']"#);
-    let re = regex::Regex::new(&pattern).ok()?;
-    re.captures(attrs)?.get(1)?.as_str().parse::<u64>().ok()
+    let bytes = attrs.as_bytes();
+    let target = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let is_match = bytes[start..i].eq_ignore_ascii_case(target);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&quote @ (b'"' | b'\'')) = bytes.get(i) else {
+            continue;
+        };
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = &bytes[val_start..i];
+        i += 1;
+        if is_match && !val.is_empty() && val.iter().all(u8::is_ascii_digit) {
+            return std::str::from_utf8(val).ok()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 fn parse_junit_attrs(attrs: &str) -> Option<(u64, u64, u64)> {
     let tests = xml_attr_u64(attrs, "tests")?;
@@ -256,8 +312,12 @@ fn parse_junit_attrs(attrs: &str) -> Option<(u64, u64, u64)> {
     Some((passed, failed, skipped))
 }
 fn summary_junit(output: &str) -> Option<(u64, u64, u64)> {
-    let suite_re = regex::Regex::new(r"(?is)<testsuite\b([^>]*)>").unwrap();
-    let suites_re = regex::Regex::new(r"(?is)<testsuites\b([^>]*)>").unwrap();
+    static SUITE_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static SUITES_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let suite_re =
+        SUITE_RE.get_or_init(|| regex_lite::Regex::new(r"(?is)<testsuite\b([^>]*)>").unwrap());
+    let suites_re =
+        SUITES_RE.get_or_init(|| regex_lite::Regex::new(r"(?is)<testsuites\b([^>]*)>").unwrap());
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in suite_re.captures_iter(output) {
@@ -291,10 +351,13 @@ fn summary_junit(output: &str) -> Option<(u64, u64, u64)> {
 fn summary_maven(output: &str) -> Option<(u64, u64, u64)> {
     // Match Maven Surefire/Failsafe module summary lines (without per-class `, Time elapsed:` suffix)
     // so multi-module reactors sum accurately without double-counting per-class lines.
-    let re = regex::Regex::new(
-        r"(?m)^(?:\[(?:INFO|ERROR|WARNING)\]\s+)?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)\s*$",
-    )
-    .unwrap();
+    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?m)^(?:\[(?:INFO|ERROR|WARNING)\]\s+)?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)\s*$",
+        )
+        .unwrap()
+    });
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in re.captures_iter(output) {
@@ -319,16 +382,22 @@ fn strip_ansi(output: &str) -> std::borrow::Cow<'_, str> {
     if !output.contains('\x1b') {
         return std::borrow::Cow::Borrowed(output);
     }
-    let ansi = regex::Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\([A-Z0-9])").unwrap();
+    static ANSI: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let ansi = ANSI.get_or_init(|| {
+        regex_lite::Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\([A-Z0-9])").unwrap()
+    });
     ansi.replace_all(output, "")
 }
 fn summary_pytest(output: &str) -> Option<(u64, u64, u64)> {
     let clean = strip_ansi(output);
-    let line_re = regex::Regex::new(
-        r"(?m)^\s*(?:=+\s+)?([^=\r\n]+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?(?:\s+=+)?\s*$",
-    )
-    .unwrap();
-    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    static LINE_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let line_re = LINE_RE.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?m)^\s*(?:=+\s+)?([^=\r\n]+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?(?:\s+=+)?\s*$",
+        )
+        .unwrap()
+    });
+    let tok_re = tok_count_re();
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in line_re.captures_iter(clean.as_ref()) {
@@ -444,12 +513,14 @@ fn summary_jest_or_vitest_json(output: &str) -> Option<(u64, u64, u64)> {
     matched.then_some(sum)
 }
 fn summary_jest(output: &str) -> Option<(u64, u64, u64)> {
-    if let Some(counts) = summary_jest_or_vitest_json(output) {
+    let clean = strip_ansi(output);
+    if let Some(counts) = summary_jest_or_vitest_json(clean.as_ref()) {
         return Some(counts);
     }
-    let clean = strip_ansi(output);
-    let line_re = regex::Regex::new(r"(?m)^\s*Tests:\s+(.+?)\s*$").unwrap();
-    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    static LINE_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let line_re =
+        LINE_RE.get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*Tests:\s+(.+?)\s*$").unwrap());
+    let tok_re = tok_count_re();
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in line_re.captures_iter(clean.as_ref()) {
@@ -504,12 +575,14 @@ fn summary_jest(output: &str) -> Option<(u64, u64, u64)> {
     matched.then_some(sum)
 }
 fn summary_vitest(output: &str) -> Option<(u64, u64, u64)> {
-    if let Some(counts) = summary_jest_or_vitest_json(output) {
+    let clean = strip_ansi(output);
+    if let Some(counts) = summary_jest_or_vitest_json(clean.as_ref()) {
         return Some(counts);
     }
-    let clean = strip_ansi(output);
-    let line_re = regex::Regex::new(r"(?m)^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$").unwrap();
-    let tok_re = regex::Regex::new(r"^(\d+)\s+([a-z]+)$").unwrap();
+    static LINE_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let line_re = LINE_RE
+        .get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$").unwrap());
+    let tok_re = tok_count_re();
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in line_re.captures_iter(clean.as_ref()) {
@@ -661,11 +734,16 @@ fn summary_go_test(output: &str) -> Option<(u64, u64, u64)> {
         return (passed > 0 || failed > 0 || skipped > 0).then_some((passed, failed, skipped));
     }
 
-    let pkg_re = regex::Regex::new(
-        r"(?m)^(ok|FAIL|\?)\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|\[no test files\]|\[build failed\]|\[setup failed\])",
-    )
-    .unwrap();
-    let test_re = regex::Regex::new(r"(?m)^\s*---\s+(PASS|FAIL|SKIP):\s+\S+").unwrap();
+    static PKG_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static TEST_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let pkg_re = PKG_RE.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?m)^(ok|FAIL|\?)\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|\[no test files\]|\[build failed\]|\[setup failed\])",
+        )
+        .unwrap()
+    });
+    let test_re = TEST_RE
+        .get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*---\s+(PASS|FAIL|SKIP):\s+\S+").unwrap());
     let mut saw_pkg = false;
     let mut pkg_failed = false;
     for c in pkg_re.captures_iter(clean.as_ref()) {
@@ -708,14 +786,21 @@ fn summary(output: &str, parser: &str) -> Option<(u64, u64, u64)> {
         "jest" => summary_jest(output),
         "vitest" => summary_vitest(output),
         "go-test" => summary_go_test(output),
-        "auto" => summary_cargo(output)
-            .or_else(|| summary_bun(output))
-            .or_else(|| summary_junit(output))
-            .or_else(|| summary_maven(output))
-            .or_else(|| summary_go_test(output))
-            .or_else(|| summary_pytest(output))
-            .or_else(|| summary_jest(output))
-            .or_else(|| summary_vitest(output)),
+        "auto" => {
+            if let Some(c) = summary_cargo(output)
+                .or_else(|| summary_bun(output))
+                .or_else(|| summary_junit(output))
+                .or_else(|| summary_maven(output))
+            {
+                return Some(c);
+            }
+            let clean = strip_ansi(output);
+            let s = clean.as_ref();
+            summary_go_test(s)
+                .or_else(|| summary_pytest(s))
+                .or_else(|| summary_jest(s))
+                .or_else(|| summary_vitest(s))
+        }
         _ => None,
     }
 }
@@ -1612,9 +1697,13 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         let before_count = before.as_array().map_or(0, Vec::len);
         let runtime_before = runtime(root, &opts.argv)?;
         let mut environment = json!({});
-        let env_pattern = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
         for name in opts.env.iter().chain(["PATH".to_string()].iter()) {
-            if !env_pattern.is_match(name)
+            let valid_env_name = name
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid_env_name
                 || ["TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"]
                     .iter()
                     .any(|s| name.to_uppercase().contains(s))
@@ -2089,14 +2178,13 @@ fn check_internal(
             Err(_) => return store::fail(7, "altered or untrusted receipt"),
         }
     };
-    let at = time::OffsetDateTime::parse(
+    let at_ns = store::parse_rfc3339_unix_nanos(
         r["at"]
             .as_str()
             .ok_or_else(|| Error(7, "missing timestamp".into()))?,
-        &time::format_description::well_known::Rfc3339,
     )
-    .map_err(|_| Error(7, "invalid timestamp".into()))?;
-    let age = (time::OffsetDateTime::now_utc() - at).whole_seconds();
+    .ok_or_else(|| Error(7, "invalid timestamp".into()))?;
+    let age = ((store::now_unix_nanos() - at_ns) / 1_000_000_000) as i64;
     if age < -60 || age > max_age as i64 * 60 {
         return store::fail(4, "receipt expired or future-dated");
     }
@@ -3746,5 +3834,34 @@ FAIL\texample.com/pkg\t0.02s\n";
         assert_eq!(rec["verification"]["passed"], 3);
         assert_eq!(rec["verification"]["executed"], 3);
         check(&f.0, "py-unit", 60, None).unwrap();
+    }
+
+    #[test]
+    fn xml_attr_u64_scanner_matches_case_insensitively_without_regex() {
+        assert_eq!(
+            xml_attr_u64(
+                r#"name="suite" tests="12" failures='1' ERRORS = "2" disabled="0""#,
+                "tests"
+            ),
+            Some(12)
+        );
+        assert_eq!(
+            xml_attr_u64(
+                r#"name="suite" tests="12" failures='1' ERRORS = "2" disabled="0""#,
+                "failures"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            xml_attr_u64(
+                r#"name="suite" tests="12" failures='1' ERRORS = "2" disabled="0""#,
+                "errors"
+            ),
+            Some(2)
+        );
+        assert_eq!(xml_attr_u64(r#"mytests="99" tests="4""#, "tests"), Some(4));
+        assert_eq!(xml_attr_u64(r#"tests="abc""#, "tests"), None);
+        assert_eq!(xml_attr_u64(r#"tests="12"#, "tests"), None);
+        assert_eq!(xml_attr_u64(r#"name="x""#, "tests"), None);
     }
 }
