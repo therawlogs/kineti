@@ -196,22 +196,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             let home = if a.yes("--no-codex") {
                 None
             } else {
-                let detected = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .any(|p| p.join("codex").is_file());
-                a.one("--codex-home")?
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        if detected {
-                            std::env::var_os("CODEX_HOME")
-                                .map(std::path::PathBuf::from)
-                                .or_else(|| {
-                                    std::env::var_os("HOME")
-                                        .map(|p| std::path::PathBuf::from(p).join(".codex"))
-                                })
-                        } else {
-                            None
-                        }
-                    })
+                resolve_codex_home(a.one("--codex-home")?)
             };
             let opts = setup::SetupOpts {
                 goal: a.one("--goal")?,
@@ -248,23 +233,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 &["--apply", "--uninstall"],
             )?;
             a.clean()?;
-            let detected = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .any(|p| p.join("codex").is_file());
-            let home = a
-                .one("--codex-home")?
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    if detected {
-                        std::env::var_os("CODEX_HOME")
-                            .map(std::path::PathBuf::from)
-                            .or_else(|| {
-                                std::env::var_os("HOME")
-                                    .map(|p| std::path::PathBuf::from(p).join(".codex"))
-                            })
-                    } else {
-                        None
-                    }
-                });
+            let home = resolve_codex_home(a.one("--codex-home")?);
             Ok(CliOutput::Json(init::run(
                 root,
                 a.one("--goal")?,
@@ -334,6 +303,9 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--base-executed",
                     "--trusted-baseline-key",
                     "--override-evidence",
+                    "--bootstrap-ci-state-goal",
+                    "--baseline-out",
+                    "--baseline-ref",
                 ],
                 &[
                     "--run",
@@ -345,6 +317,9 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--allow-local-reuse",
                     "--compare-base",
                     "--linear-risk-score",
+                    "--fail-fast",
+                    "--require-explicit-tests",
+                    "--allow-ci-merge-checkout",
                 ],
             )?;
             if a.separator {
@@ -361,6 +336,18 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             }
             if a.one("--head-ref")?.is_some() && a.one("--head-sha")?.is_some() {
                 return store::fail(2, "provide --head-ref or --head-sha, not both");
+            }
+            let bootstrap_ci_state_goal = a.one("--bootstrap-ci-state-goal")?.map(str::to_owned);
+            if bootstrap_ci_state_goal
+                .as_deref()
+                .is_some_and(|g| g.trim().is_empty())
+            {
+                return store::fail(2, "--bootstrap-ci-state-goal must be nonempty");
+            }
+            let baseline_out = a.one("--baseline-out")?.map(PathBuf::from);
+            let baseline_ref = a.one("--baseline-ref")?.map(str::to_owned);
+            if baseline_ref.is_some() && baseline_out.is_none() {
+                return store::fail(2, "--baseline-ref requires --baseline-out");
             }
             let base_ref = a
                 .one("--base-ref")?
@@ -439,6 +426,12 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     require_pqc_signatures: a.yes("--require-pqc-signatures"),
                     override_evidence_path: a.one("--override-evidence")?.map(PathBuf::from),
                     linear_risk_score: a.yes("--linear-risk-score"),
+                    fail_fast: a.yes("--fail-fast"),
+                    require_explicit_tests: a.yes("--require-explicit-tests"),
+                    allow_ci_merge_checkout: a.yes("--allow-ci-merge-checkout"),
+                    bootstrap_ci_state_goal,
+                    baseline_out,
+                    baseline_ref,
                 },
             )?;
             if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
@@ -783,6 +776,19 @@ fn dispatch_json(root: &Path, cmd: &str, rest: &[String]) -> Result<Value> {
             format!("command '{cmd}' is removed from the native gate; see native gate contract"),
         ),
     }
+}
+fn resolve_codex_home(explicit: Option<&str>) -> Option<PathBuf> {
+    let detected = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|p| p.join("codex").is_file());
+    explicit.map(PathBuf::from).or_else(|| {
+        if detected {
+            std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
+        } else {
+            None
+        }
+    })
 }
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

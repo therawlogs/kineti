@@ -4,7 +4,11 @@
 
 use crate::{
     compat::digest,
-    store::{self, Error, Lock, Result},
+    init::{
+        apply_planned_operations, build_operation_changes, owned_block_range,
+        plan_codex_operations, plan_state_operation, read_if_exists, PlannedOp,
+    },
+    store::{self, Error, Result},
 };
 use serde_json::{json, Value};
 use std::{
@@ -12,10 +16,6 @@ use std::{
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
 };
-
-const CODEX_BEGIN: &str = "# kineti gate owned begin\n";
-const CODEX_END: &str = "# kineti gate owned end\n";
-const CODEX_SKILL: &str = "---\nname: kineti-gate\ndescription: Record checks and check reported spending before participating release commands.\n---\n\nUse native kineti test run with exact argv and declared tests, then kineti ci.\nReport missing, stale, invalid evidence or spending-policy failures.\nUse registered undo only after inspection and explicit confirmation.\nA signature does not prove honest tests. This is not automatic interception.\n";
 
 const GITIGNORE_BEGIN: &str = "# kineti setup owned begin\n";
 const GITIGNORE_END: &str = "# kineti setup owned end\n";
@@ -182,15 +182,6 @@ pub struct SetupOpts<'a> {
     pub uninstall: bool,
 }
 
-fn read_if_exists(p: &Path) -> Result<Option<String>> {
-    store::safe_destination(p)?;
-    if fs::symlink_metadata(p).is_ok() {
-        Ok(Some(store::read_text_nofollow(p)?))
-    } else {
-        Ok(None)
-    }
-}
-
 /// Verify every component of `rel` under `root` is non-escaping and not a symlink.
 fn safe_repo_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let rel_path = Path::new(rel);
@@ -213,23 +204,6 @@ fn safe_repo_path(root: &Path, rel: &str) -> Result<PathBuf> {
     }
     store::safe_destination(&cur)?;
     Ok(cur)
-}
-
-fn owned_block_range(
-    text: &str,
-    begin: &str,
-    end: &str,
-    err_msg: &str,
-) -> Result<Option<std::ops::Range<usize>>> {
-    let begins = text.match_indices(begin).collect::<Vec<_>>();
-    let ends = text.match_indices(end).collect::<Vec<_>>();
-    if begins.is_empty() && ends.is_empty() {
-        return Ok(None);
-    }
-    if begins.len() != 1 || ends.len() != 1 || ends[0].0 < begins[0].0 {
-        return store::fail(3, err_msg);
-    }
-    Ok(Some(begins[0].0..ends[0].0 + end.len()))
 }
 
 fn is_regular_non_symlink(root: &Path, rel: &str) -> bool {
@@ -397,15 +371,11 @@ fn parse_explicit_check(opts: &SetupOpts<'_>) -> Result<Option<ExplicitCheck>> {
         })?
         .to_owned();
     let argv: Vec<String> = if let Some(ref raw_argv) = opts.command_argv {
-        if raw_argv.is_empty()
-            || raw_argv[0].is_empty()
-            || raw_argv.iter().any(|s| s.contains('\0'))
-        {
-            return store::fail(
-                2,
-                "command after -- must be a nonempty argv without NUL bytes and nonempty executable",
-            );
-        }
+        store::validate_argv_slice(
+            raw_argv,
+            2,
+            "command after -- must be a nonempty argv without NUL bytes and nonempty executable",
+        )?;
         raw_argv.clone()
     } else {
         let raw_cmd = opts.command_json.ok_or_else(|| {
@@ -506,11 +476,10 @@ fn gitignore_already_covers_kineti(text: &str) -> bool {
 pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
     let explicit_check = parse_explicit_check(&opts)?;
 
-    let statepath = root.join(".kineti/state.json");
     let gatepath = root.join(".kineti/gate.json");
-    let codex_manifest_path = root.join(".kineti/install.json");
     let setup_manifest_path = root.join(".kineti/setup-manifest.json");
 
+    let codex_manifest_path = root.join(".kineti/install.json");
     let codex_manifest = if codex_manifest_path.exists() {
         store::read(&codex_manifest_path)?
     } else {
@@ -523,64 +492,13 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
     };
 
     let suggestions = detect_stack_suggestions(root);
-    let mut operations: Vec<(PathBuf, Option<String>, Option<String>)> = vec![];
+    let mut operations: Vec<PlannedOp> = vec![];
     let mut next_setup_manifest = setup_manifest.clone();
-    let mut owned_codex_block: Option<String> = None;
 
     if !opts.uninstall {
-        // 1. `.kineti/state.json` (same locked-goal and damaged-record rules as `init`)
-        let state = if statepath.exists() {
-            let mut s = store::state(root)?;
-            if let Some(g) = opts.goal {
-                let existing = s["root_goal"]
-                    .as_str()
-                    .or_else(|| s["root_goal"]["description"].as_str())
-                    .unwrap();
-                if g != existing {
-                    return store::fail(2, "locked goal cannot be changed");
-                }
-            }
-            let m = s.as_object_mut().unwrap();
-            m.entry("version").or_insert(json!(1));
-            m.entry("stage").or_insert(json!(1));
-            m.entry("gates")
-                .or_insert(json!({"spec":"pending","security":"pending"}));
-            s
-        } else {
-            let g = opts.goal.filter(|g| !g.trim().is_empty()).ok_or_else(|| {
-                Error(2, "new project requires --goal; no goal is invented".into())
-            })?;
-            if root.join(".kineti/evidence.jsonl").exists()
-                || root.join(".kineti/spend.json").exists()
-            {
-                return store::fail(
-                    3,
-                    "missing state alongside historical records; reviewed recovery required",
-                );
-            }
-            json!({
-                "version": 1,
-                "project": root.file_name().and_then(|s| s.to_str()).unwrap_or("project"),
-                "root_goal": g,
-                "root_goal_locked_at": store::now(),
-                "stage": 1,
-                "gates": {"spec": "pending", "security": "pending"},
-                "history": [{"at": store::now(), "event": "native gate setup; explicit goal"}]
-            })
-        };
-        let state_before = read_if_exists(&statepath)?;
-        if state_before
-            .as_ref()
-            .map(|s| serde_json::from_str::<Value>(s))
-            .transpose()?
-            .as_ref()
-            != Some(&state)
+        if let Some(op) = plan_state_operation(root, opts.goal, "native gate setup; explicit goal")?
         {
-            operations.push((
-                statepath,
-                state_before,
-                Some(serde_json::to_string_pretty(&state)? + "\n"),
-            ));
+            operations.push(op);
         }
 
         // 2. `.kineti/gate.json` — never guessed; preserved if already present.
@@ -754,129 +672,14 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
     }
 
     // 6. Optional Codex host integration (ownership-aware, matches `init.rs` format)
-    if let Some(home) = opts.codex_home {
-        if home.exists() && !home.is_dir() {
-            return store::fail(3, "Codex home destination must be a directory");
+    let owned_codex_block = match opts.codex_home {
+        Some(home) => {
+            plan_codex_operations(home, &codex_manifest, opts.uninstall, &mut operations)?
         }
-        let cfg = home.join("config.toml");
-        let before = read_if_exists(&cfg)?.unwrap_or_default();
-        if !before.is_empty() {
-            toml::from_str::<toml::Value>(&before)
-                .map_err(|e| Error(3, format!("damaged Codex configuration: {e}")))?;
-        }
-        let block = format!(
-            "{CODEX_BEGIN}[mcp_servers.kineti]\ncommand = {}\nargs = [\"mcp\"]\n{CODEX_END}",
-            json!(std::env::current_exe()?)
-        );
-        let range = owned_block_range(
-            &before,
-            CODEX_BEGIN,
-            CODEX_END,
-            "damaged installation ownership markers; preserve and inspect",
-        )?;
-        if let Some(ref r) = range {
-            let existing = &before[r.clone()];
-            if codex_manifest["block"].as_str() != Some(existing) && existing != block {
-                return store::fail(
-                    3,
-                    "Codex registration is edited or owned by another installation; preserved",
-                );
-            }
-        } else if toml::from_str::<toml::Value>(&before)
-            .ok()
-            .and_then(|v| v.get("mcp_servers").and_then(|m| m.get("kineti")).cloned())
-            .is_some()
-        {
-            return store::fail(
-                3,
-                "existing unowned kineti registration preserved; review migration explicitly",
-            );
-        }
-        let after = if let Some(r) = range {
-            let mut s = before.clone();
-            s.replace_range(r, if opts.uninstall { "" } else { &block });
-            s
-        } else if opts.uninstall {
-            before.clone()
-        } else {
-            format!(
-                "{}{}{}",
-                before,
-                if before.ends_with('\n') || before.is_empty() {
-                    ""
-                } else {
-                    "\n"
-                },
-                block
-            )
-        };
-        if after != before {
-            operations.push((
-                cfg,
-                if before.is_empty() {
-                    None
-                } else {
-                    Some(before)
-                },
-                Some(after),
-            ));
-        }
-        let codex_skill_path = home.join("skills/kineti-gate/SKILL.md");
-        let before_skill = read_if_exists(&codex_skill_path)?;
-        if let Some(ref b) = before_skill {
-            if b != CODEX_SKILL && codex_manifest["skill_sha256"] != digest(b) {
-                return store::fail(3, "modified or unowned gate skill preserved");
-            }
-        }
-        let after_skill = if opts.uninstall {
-            None
-        } else {
-            Some(CODEX_SKILL.into())
-        };
-        if before_skill != after_skill {
-            operations.push((codex_skill_path, before_skill, after_skill));
-        }
-        if !opts.uninstall {
-            owned_codex_block = Some(block);
-        }
-    }
+        None => None,
+    };
 
-    let mut changes = Vec::with_capacity(operations.len());
-    let mut audit_changes = Vec::with_capacity(operations.len());
-    for (p, b, a) in &operations {
-        let in_home = opts.codex_home.is_some_and(|h| p.starts_with(h));
-        let backup_root = match opts.codex_home {
-            Some(h) if in_home => h.join(".kineti-backups"),
-            _ => root.join(".kineti/backups"),
-        };
-        let backup = backup_root.join(digest(format!(
-            "{}:{}",
-            p.display(),
-            b.as_deref().unwrap_or("missing")
-        )));
-        changes.push(json!({
-            "destination": p,
-            "before": b,
-            "after": a,
-            "backup": backup
-        }));
-        if in_home {
-            audit_changes.push(json!({
-                "destination": p,
-                "before_sha256": b.as_deref().map(digest),
-                "after_sha256": a.as_deref().map(digest),
-                "backup": backup,
-                "redacted": true
-            }));
-        } else {
-            audit_changes.push(json!({
-                "destination": p,
-                "before": b,
-                "after": a,
-                "backup": backup
-            }));
-        }
-    }
+    let (changes, audit_changes) = build_operation_changes(root, opts.codex_home, &operations);
 
     let preview = json!({
         "changes": changes,
@@ -910,22 +713,6 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
         return Ok(preview);
     }
 
-    let _lock = Lock::take(&root.join(".kineti/init.lock"))?;
-    for (p, b, _) in &operations {
-        if read_if_exists(p)? != *b {
-            return store::fail(3, "configuration changed since preview; retry inspection");
-        }
-    }
-    for ((_, b, _), change) in operations.iter().zip(&changes) {
-        if let Some(b) = b {
-            let backup = PathBuf::from(change["backup"].as_str().unwrap());
-            if !backup.exists() {
-                store::atomic(&backup, b.as_bytes())?;
-            } else if fs::read(&backup)? != b.as_bytes() {
-                return store::fail(3, "backup collision; original preserved");
-            }
-        }
-    }
     let audit_preview = json!({
         "changes": audit_changes,
         "applied": false,
@@ -938,42 +725,26 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
         "automatic_interception": false,
         "historical_records_rewritten": false
     });
-    store::append(
-        &root.join(".kineti/install-audit.jsonl"),
-        &json!({"at": store::now(), "kind": "intent", "command": "setup", "uninstall": opts.uninstall, "preview": audit_preview}),
-    )?;
-
-    for (p, _, after) in operations {
-        if let Some(s) = after {
-            store::atomic(&p, s.as_bytes())?;
-        } else if p.exists() {
-            fs::remove_file(p)?;
-        }
-    }
-
-    if let Some(block) = owned_codex_block {
-        store::write(
-            &codex_manifest_path,
-            &json!({"version": 1, "block": block, "skill_sha256": digest(CODEX_SKILL), "codex_home": opts.codex_home}),
-        )?;
-    } else if opts.uninstall && opts.codex_home.is_some() && codex_manifest_path.exists() {
-        fs::remove_file(codex_manifest_path)?;
-    }
-
-    if opts.uninstall {
-        if setup_manifest_path.exists() {
-            fs::remove_file(setup_manifest_path)?;
-        }
+    let extra_manifest = if opts.uninstall {
+        None
     } else {
         if let Some(obj) = next_setup_manifest.as_object_mut() {
             obj.insert("version".into(), json!(1));
         }
-        store::write(&setup_manifest_path, &next_setup_manifest)?;
-    }
-
-    store::append(
-        &root.join(".kineti/install-audit.jsonl"),
-        &json!({"at": store::now(), "kind": "completion", "command": "setup", "uninstall": opts.uninstall}),
+        Some(&next_setup_manifest)
+    };
+    let _ = codex_manifest_path;
+    apply_planned_operations(
+        root,
+        operations,
+        &changes,
+        &audit_preview,
+        Some("setup"),
+        opts.uninstall,
+        opts.codex_home,
+        owned_codex_block,
+        false,
+        Some((&setup_manifest_path, extra_manifest)),
     )?;
 
     let mut result = preview;
@@ -1249,20 +1020,17 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestFixture;
     use std::io::Cursor;
 
-    fn temp_dir() -> PathBuf {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.kineti/native-gate-tests")
-            .join(store::nonce().unwrap());
-        fs::create_dir_all(&p).unwrap();
-        p.canonicalize().unwrap()
+    fn temp_dir() -> TestFixture {
+        TestFixture::new()
     }
 
     #[test]
     fn interactive_setup_declining_confirmation_writes_zero_files() {
         let dir = temp_dir();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        dir.write("Cargo.toml", "[package]\nname = \"demo\"\n");
         // Goal -> choose skip (3) -> decline (n)
         let mut input = Cursor::new(b"Ship verified PRs\n3\nn\n".to_vec());
         let mut out = Vec::new();
@@ -1281,7 +1049,6 @@ mod tests {
         assert!(!dir.join(".kineti").exists());
         assert!(!dir.join(".github").exists());
         assert!(!dir.join(".agents").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1302,13 +1069,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, 2);
         assert!(!dir.join(".kineti").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn interactive_setup_accepting_detected_suggestion_writes_explicit_gate_and_files() {
         let dir = temp_dir();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        dir.write("Cargo.toml", "[package]\nname = \"demo\"\n");
         // Goal -> choose 1 (Rust detected) -> required test path `tests/` -> confirm `y`
         let mut input = Cursor::new(b"Ship verified PRs\n1\ntests/\ny\n".to_vec());
         let mut out = Vec::new();
@@ -1337,14 +1103,13 @@ mod tests {
         assert!(dir
             .join(".agents/skills/kineti-pr-review/SKILL.md")
             .is_file());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn detects_maven_and_gradle_suggestions_and_writes_junit_reports() {
         let dir = temp_dir();
-        fs::write(dir.join("pom.xml"), "<project/>").unwrap();
-        fs::write(dir.join("mvnw"), "#!/bin/sh\n").unwrap();
+        dir.write("pom.xml", "<project/>");
+        dir.write("mvnw", "#!/bin/sh\n");
         let mut input = Cursor::new(b"Ship Java PRs\n1\nsrc/test/java\ny\n".to_vec());
         let mut out = Vec::new();
         let res = run_interactive_with_io(
@@ -1369,10 +1134,9 @@ mod tests {
             json!(["**/target/surefire-reports/TEST-*.xml"])
         );
         assert_eq!(gate["required_tests"]["unit"], json!(["src/test/java"]));
-        let _ = fs::remove_dir_all(&dir);
 
         let gdir = temp_dir();
-        fs::write(gdir.join("build.gradle.kts"), "plugins {}\n").unwrap();
+        gdir.write("build.gradle.kts", "plugins {}\n");
         let suggestions = detect_stack_suggestions(&gdir);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0]["stack"], "java-gradle");
@@ -1384,7 +1148,6 @@ mod tests {
             suggestions[0]["suggested_junit_reports"],
             json!(["**/build/test-results/test/TEST-*.xml"])
         );
-        let _ = fs::remove_dir_all(&gdir);
     }
 
     #[test]
@@ -1396,8 +1159,7 @@ mod tests {
         );
         assert_eq!(digest(&v110_skill), PRIOR_PORTABLE_SKILL_SHA256S[0]);
         let skill_path = dir.join(".agents/skills/kineti-pr-review/SKILL.md");
-        fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
-        fs::write(&skill_path, &v110_skill).unwrap();
+        dir.write(".agents/skills/kineti-pr-review/SKILL.md", &v110_skill);
 
         // Fresh clone (no .kineti/setup-manifest.json) upgrades unmodified 1.1.0 skill cleanly with backup.
         let applied = run(
@@ -1431,26 +1193,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.0, 3);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stack_suggestions_detect_pytest_vitest_jest_fallback_and_go_test() {
         let py_dir = temp_dir();
-        fs::write(py_dir.join("pytest.ini"), "[pytest]\n").unwrap();
+        py_dir.write("pytest.ini", "[pytest]\n");
         let py = detect_stack_suggestions(&py_dir);
         assert_eq!(py.len(), 1);
         assert_eq!(py[0]["stack"], "python");
         assert_eq!(py[0]["suggested_parser"], "pytest");
         assert_eq!(py[0]["suggested_command"], json!(["pytest", "-q"]));
-        let _ = fs::remove_dir_all(&py_dir);
 
         let vitest_dir = temp_dir();
-        fs::write(
-            vitest_dir.join("package.json"),
+        vitest_dir.write(
+            "package.json",
             r#"{"name":"web","devDependencies":{"vitest":"^2.0.0"}}"#,
-        )
-        .unwrap();
+        );
         let vitest = detect_stack_suggestions(&vitest_dir);
         assert_eq!(vitest.len(), 1);
         assert_eq!(vitest[0]["stack"], "javascript");
@@ -1459,40 +1218,31 @@ mod tests {
             vitest[0]["suggested_command"],
             json!(["npx", "vitest", "run"])
         );
-        let _ = fs::remove_dir_all(&vitest_dir);
 
         let jest_dir = temp_dir();
-        fs::write(
-            jest_dir.join("package.json"),
+        jest_dir.write(
+            "package.json",
             r#"{"name":"api","scripts":{"test":"jest --ci"}}"#,
-        )
-        .unwrap();
+        );
         let jest = detect_stack_suggestions(&jest_dir);
         assert_eq!(jest.len(), 1);
         assert_eq!(jest[0]["stack"], "javascript");
         assert_eq!(jest[0]["suggested_parser"], "jest");
         assert_eq!(jest[0]["suggested_command"], json!(["npx", "jest"]));
-        let _ = fs::remove_dir_all(&jest_dir);
 
         let js_fallback_dir = temp_dir();
-        fs::write(
-            js_fallback_dir.join("package.json"),
+        js_fallback_dir.write(
+            "package.json",
             r#"{"name":"plain","scripts":{"test":"node --test"}}"#,
-        )
-        .unwrap();
+        );
         let fallback = detect_stack_suggestions(&js_fallback_dir);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0]["stack"], "javascript");
         assert_eq!(fallback[0]["suggested_parser"], "exit-code");
         assert_eq!(fallback[0]["suggested_command"], json!(["npm", "test"]));
-        let _ = fs::remove_dir_all(&js_fallback_dir);
 
         let go_dir = temp_dir();
-        fs::write(
-            go_dir.join("go.mod"),
-            "module example.com/demo\n\ngo 1.23\n",
-        )
-        .unwrap();
+        go_dir.write("go.mod", "module example.com/demo\n\ngo 1.23\n");
         let go = detect_stack_suggestions(&go_dir);
         assert_eq!(go.len(), 1);
         assert_eq!(go[0]["stack"], "go");
@@ -1501,6 +1251,5 @@ mod tests {
             go[0]["suggested_command"],
             json!(["go", "test", "-count=1", "-json", "./..."])
         );
-        let _ = fs::remove_dir_all(&go_dir);
     }
 }

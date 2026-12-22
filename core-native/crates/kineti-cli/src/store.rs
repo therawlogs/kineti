@@ -3,8 +3,10 @@ use crate::compat::{canonical, digest, hex_encode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -186,12 +188,51 @@ pub fn now() -> String {
         format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
     }
 }
+/// Fill `dst` from the OS CSPRNG without opening `/dev/urandom` on Linux/macOS.
+pub(crate) fn fill_os_random(dst: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let chunk = dst.len() - offset;
+            // Safety: `dst[offset..]` is valid, writable, and uniquely borrowed for `chunk` bytes.
+            let n = unsafe { libc::getrandom(dst[offset..].as_mut_ptr().cast(), chunk, 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ENOSYS) && offset == 0 {
+                    return fs::File::open("/dev/urandom")?.read_exact(dst);
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            offset += n as usize;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Safety: `dst` is valid, writable, and uniquely borrowed for `dst.len()` bytes.
+        unsafe { libc::arc4random_buf(dst.as_mut_ptr().cast(), dst.len()) };
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        fs::File::open("/dev/urandom")?.read_exact(dst)
+    }
+}
+
 /// Random identifier from the supported operating systems.
 pub fn nonce() -> Result<String> {
     let mut b = [0u8; 16];
-    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    fill_os_random(&mut b)?;
     Ok(hex_encode(&b))
 }
+
 /// Read raw bytes of a regular file without following leaf or Kineti-owned symlinks.
 pub fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
     safe_destination(path)?;
@@ -219,6 +260,12 @@ pub fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
     f.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+/// Read raw bytes and compute SHA-256 in a single pass.
+pub(crate) fn read_bytes_with_sha256(path: &Path) -> Result<(Vec<u8>, String)> {
+    let bytes = read_bytes_nofollow(path)?;
+    let sha = digest(&bytes);
+    Ok((bytes, sha))
+}
 /// Read UTF-8 text of a regular file without following leaf or Kineti-owned symlinks.
 pub fn read_text_nofollow(path: &Path) -> Result<String> {
     let bytes = read_bytes_nofollow(path)?;
@@ -228,13 +275,8 @@ pub fn read_text_nofollow(path: &Path) -> Result<String> {
 pub fn read(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&read_bytes_nofollow(path)?)?)
 }
-/// Strict JSONL reader; never skip malformed or incomplete lines.
-pub fn lines(path: &Path) -> Result<Vec<Value>> {
-    safe_destination(path)?;
-    if fs::symlink_metadata(path).is_err() {
-        return Ok(vec![]);
-    }
-    let bytes = read_bytes_nofollow(path)?;
+/// Parse strict JSONL rows from already-read bytes; never skips malformed or incomplete lines.
+pub(crate) fn parse_lines_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Value>> {
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         return fail(
             3,
@@ -244,17 +286,78 @@ pub fn lines(path: &Path) -> Result<Vec<Value>> {
             ),
         );
     }
-    let text = std::str::from_utf8(&bytes).map_err(|e| Error(3, e.to_string()))?;
+    let text = std::str::from_utf8(bytes).map_err(|e| Error(3, e.to_string()))?;
     text.lines()
         .map(|line| serde_json::from_str(line).map_err(Error::from))
         .collect()
 }
+/// Strict JSONL reader with single-pass SHA-256 digest and byte length.
+pub(crate) fn lines_with_sha256(path: &Path) -> Result<(Vec<Value>, String, usize)> {
+    safe_destination(path)?;
+    if fs::symlink_metadata(path).is_err() {
+        return Ok((vec![], digest([]), 0));
+    }
+    let (bytes, sha) = read_bytes_with_sha256(path)?;
+    let len = bytes.len();
+    let rows = parse_lines_bytes(path, &bytes)?;
+    Ok((rows, sha, len))
+}
+/// Strict JSONL reader; never skip malformed or incomplete lines.
+pub fn lines(path: &Path) -> Result<Vec<Value>> {
+    safe_destination(path)?;
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(vec![]);
+    }
+    let bytes = read_bytes_nofollow(path)?;
+    parse_lines_bytes(path, &bytes)
+}
+/// Atomic pretty-printed JSON replacement with trailing newline, synced before rename.
+pub(crate) fn write_pretty_atomic(path: &Path, value: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic(path, &bytes)
+}
 /// Atomic replacement, synced before rename, with private permissions.
 pub fn write(path: &Path, value: &Value) -> Result<()> {
-    atomic(
-        path,
-        &(serde_json::to_string_pretty(value)? + "\n").into_bytes(),
-    )
+    write_pretty_atomic(path, value)
+}
+/// Execute `git -C <root> <args...>` with `GIT_DIR` / `GIT_WORK_TREE` cleared.
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error(3, format!("failed to invoke git: {e}")))
+}
+/// Return `true` for lowercase hexadecimal Git SHA-256 (or SHA-1 when `allow_sha1`).
+pub(crate) fn is_hex_sha(text: &str, allow_sha1: bool) -> bool {
+    (text.len() == 64 || (allow_sha1 && text.len() == 40))
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// Validate a non-empty command argv slice without empty executable or NUL bytes.
+pub(crate) fn validate_argv_slice(argv: &[String], code: i32, msg: &str) -> Result<()> {
+    if argv.is_empty() || argv[0].is_empty() || argv.iter().any(|s| s.contains('\0')) {
+        return fail(code, msg);
+    }
+    Ok(())
+}
+/// Validate a JSON value is a non-empty array of strings without empty executable or NUL bytes.
+pub(crate) fn validate_argv_value(value: &Value, code: i32, msg: &str) -> Result<()> {
+    if value.as_array().is_none_or(|a| {
+        a.is_empty()
+            || a[0].as_str().is_none_or(str::is_empty)
+            || a.iter()
+                .any(|v| v.as_str().is_none_or(|s| s.contains('\0')))
+    }) {
+        return fail(code, msg);
+    }
+    Ok(())
 }
 /// Stream-hash a regular file using a caller-supplied scratch buffer without following a trailing symlink.
 pub(crate) fn hash_file_nofollow_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
@@ -479,8 +582,8 @@ pub fn state(root: &Path) -> Result<Value> {
     }
     Ok(v)
 }
-/// A declared project input must resolve inside the project.
-pub fn input(root: &Path, rel: &str) -> Result<PathBuf> {
+/// A declared project input must resolve inside the already-canonicalized project root.
+pub(crate) fn input_with_canon(root: &Path, root_canon: &Path, rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
     if rel.is_empty()
         || p.is_absolute()
@@ -489,10 +592,83 @@ pub fn input(root: &Path, rel: &str) -> Result<PathBuf> {
         return fail(2, "input must be a relative project path");
     }
     let full = root.join(p).canonicalize()?;
-    if !full.starts_with(root.canonicalize()?) {
+    if !full.starts_with(root_canon) {
         return fail(2, "input resolves outside project");
     }
     Ok(full)
+}
+/// A declared project input must resolve inside the project.
+pub fn input(root: &Path, rel: &str) -> Result<PathBuf> {
+    let root_canon = root.canonicalize()?;
+    input_with_canon(root, &root_canon, rel)
+}
+/// Validate and resolve a symlink-free output path strictly inside `root`.
+pub(crate) fn resolve_project_path(
+    root: &Path,
+    path: &Path,
+    label: &str,
+    check_ancestor_canon: bool,
+) -> Result<PathBuf> {
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return fail(2, format!("{label} must be nonempty without NUL bytes"));
+    }
+    let canon_root = root.canonicalize()?;
+    let rel: PathBuf = if path.is_absolute() {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return fail(2, format!("{label} must not traverse parent directories"));
+        }
+        if let Ok(stripped) = path.strip_prefix(&canon_root) {
+            stripped.to_path_buf()
+        } else if let Ok(stripped) = path.strip_prefix(root) {
+            stripped.to_path_buf()
+        } else {
+            return fail(2, format!("{label} must remain inside the project root"));
+        }
+    } else {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return fail(
+                2,
+                format!("relative {label} must not traverse parent directories"),
+            );
+        }
+        path.to_path_buf()
+    };
+    if rel.as_os_str().is_empty() {
+        return fail(
+            2,
+            format!("{label} must name a file inside the project root"),
+        );
+    }
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return fail(3, format!("symbolic-link {label} destination refused"));
+                    }
+                }
+            }
+            _ => return fail(2, format!("invalid {label} component")),
+        }
+    }
+    if check_ancestor_canon {
+        if let Some(parent) = cur.parent() {
+            let mut probe = parent.to_path_buf();
+            while !probe.exists() {
+                let Some(next) = probe.parent() else { break };
+                probe = next.to_path_buf();
+            }
+            if probe.exists() && !probe.canonicalize()?.starts_with(&canon_root) {
+                return fail(3, format!("{label} resolves outside the project root"));
+            }
+        }
+    }
+    safe_destination(&cur)?;
+    Ok(cur)
 }
 const MAX_INVENTORY_DEPTH: usize = 64;
 
@@ -528,47 +704,41 @@ fn is_known_build_target(root: &Path, depth: usize, name: &str, rel: &str) -> bo
             && root.join("core-native/Cargo.toml").is_file())
 }
 
-fn is_git_worktree_root(root: &Path) -> bool {
-    let Ok(inside) = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return false;
-    }
-    let Ok(top) = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !top.status.success() {
-        return false;
-    }
-    let Ok(top_str) = std::str::from_utf8(&top.stdout) else {
-        return false;
-    };
-    let top_path = Path::new(top_str.trim());
-    matches!(
-        (top_path.canonicalize(), root.canonicalize()),
-        (Ok(a), Ok(b)) if a == b
+/// Resolve worktree root status and `info/exclude` path in one `git rev-parse` subprocess.
+fn git_worktree_exclude(root: &Path) -> Option<PathBuf> {
+    let out = run_git(
+        root,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--git-path",
+            "info/exclude",
+        ],
     )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    let mut lines = text.lines();
+    let inside = lines.next()?.trim();
+    let top = lines.next()?.trim();
+    let excl = lines.next()?.trim();
+    if inside != "true" || top.is_empty() || excl.is_empty() {
+        return None;
+    }
+    let top_canon = Path::new(top).canonicalize().ok()?;
+    let root_canon = root.canonicalize().ok()?;
+    if top_canon != root_canon {
+        return None;
+    }
+    let p = Path::new(excl);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    })
 }
 
 fn collect_gitignores(
@@ -576,7 +746,7 @@ fn collect_gitignores(
     dir: &Path,
     depth: usize,
     buf: &mut [u8],
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, String, bool)>,
 ) -> Result<()> {
     if depth >= MAX_INVENTORY_DEPTH {
         return Ok(());
@@ -599,9 +769,10 @@ fn collect_gitignores(
                 out.push((
                     rel,
                     digest(format!("symlink:{}", fs::read_link(&p)?.display())),
+                    false,
                 ));
             } else if ft.is_file() {
-                out.push((rel, hash_file_nofollow_with_buf(&p, buf)?));
+                out.push((rel, hash_file_nofollow_with_buf(&p, buf)?, true));
             }
             continue;
         }
@@ -632,40 +803,14 @@ fn collect_gitignores(
     Ok(())
 }
 
-fn git_exclude_file(root: &Path) -> PathBuf {
-    let resolved = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(trimmed) = resolved {
-        let p = Path::new(&trimmed);
-        return if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root.join(p)
-        };
-    }
-    root.join(".git/info/exclude")
-}
-
-fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
-    let out = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .arg("-C")
-        .arg(root)
-        .args([
+fn inventory_git(
+    root: &Path,
+    exclude_path: &Path,
+    buf: &mut [u8],
+) -> Result<Vec<(String, String, bool)>> {
+    let out = run_git(
+        root,
+        &[
             "-c",
             "core.excludesFile=/dev/null",
             "ls-files",
@@ -673,11 +818,8 @@ fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
             "--cached",
             "--others",
             "--exclude-standard",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+        ],
+    )?;
     if !out.status.success() {
         return fail(
             3,
@@ -717,9 +859,14 @@ fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
             entries.push((
                 rel.to_string(),
                 digest(format!("symlink:{}", fs::read_link(&full)?.display())),
+                false,
             ));
         } else if meta.file_type().is_file() {
-            entries.push((rel.to_string(), hash_file_nofollow_with_buf(&full, buf)?));
+            entries.push((
+                rel.to_string(),
+                hash_file_nofollow_with_buf(&full, buf)?,
+                true,
+            ));
         } else if meta.file_type().is_dir() {
             // Submodule/gitlink directory entry.
             continue;
@@ -728,12 +875,12 @@ fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
         }
     }
     collect_gitignores(root, root, 0, buf, &mut entries)?;
-    let exclude_path = git_exclude_file(root);
-    match fs::symlink_metadata(&exclude_path) {
+    match fs::symlink_metadata(exclude_path) {
         Ok(meta) if meta.file_type().is_file() => {
             entries.push((
                 ".git/info/exclude".to_string(),
-                hash_file_nofollow_with_buf(&exclude_path, buf)?,
+                hash_file_nofollow_with_buf(exclude_path, buf)?,
+                true,
             ));
         }
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -741,8 +888,9 @@ fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
                 ".git/info/exclude".to_string(),
                 digest(format!(
                     "symlink:{}",
-                    fs::read_link(&exclude_path)?.display()
+                    fs::read_link(exclude_path)?.display()
                 )),
+                false,
             ));
         }
         Ok(_) => {}
@@ -791,7 +939,7 @@ fn inventory_walk(
     depth: usize,
     excludes: &[String],
     buf: &mut [u8],
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, String, bool)>,
 ) -> Result<()> {
     if depth >= MAX_INVENTORY_DEPTH {
         return fail(3, "inventory directory depth limit exceeded");
@@ -820,11 +968,12 @@ fn inventory_walk(
             out.push((
                 rel.to_string(),
                 digest(format!("symlink:{}", fs::read_link(&p)?.display())),
+                false,
             ));
         } else if ft.is_dir() {
             inventory_walk(root, &p, depth + 1, excludes, buf, out)?;
         } else if ft.is_file() {
-            out.push((rel.to_string(), hash_file_nofollow_with_buf(&p, buf)?));
+            out.push((rel.to_string(), hash_file_nofollow_with_buf(&p, buf)?, true));
         } else {
             return fail(3, format!("non-regular file in inventory refused: {rel}"));
         }
@@ -832,12 +981,19 @@ fn inventory_walk(
     Ok(())
 }
 
-/// Native two-tier streaming inventory: Git-aware when `root` is a Git worktree root with
-/// `git` available on `PATH`, falling back to a bounded pure-Rust `O_NOFOLLOW` walker.
-pub fn inventory(root: &Path) -> Result<Value> {
+/// Snapshot of workspace inventory with a lookup map containing non-symlink regular files only.
+pub(crate) struct InventorySnapshot {
+    pub value: Value,
+    pub regular_files: BTreeMap<String, String>,
+    pub digest: String,
+    pub count: usize,
+}
+
+/// Native two-tier streaming inventory returning canonical JSON, digest, count, and regular-file cache.
+pub(crate) fn inventory_detailed(root: &Path) -> Result<InventorySnapshot> {
     let mut buf = vec![0u8; 65536];
-    let mut entries = if is_git_worktree_root(root) {
-        inventory_git(root, &mut buf)?
+    let mut entries = if let Some(exclude_path) = git_worktree_exclude(root) {
+        inventory_git(root, &exclude_path, &mut buf)?
     } else {
         let excludes = configured_excludes(root);
         let mut out = Vec::new();
@@ -846,12 +1002,29 @@ pub fn inventory(root: &Path) -> Result<Value> {
     };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
-    Ok(Value::Array(
-        entries
-            .into_iter()
-            .map(|(path, sha256)| json!({"path": path, "sha256": sha256}))
-            .collect(),
-    ))
+    let count = entries.len();
+    let mut regular_files = BTreeMap::new();
+    let mut items = Vec::with_capacity(count);
+    for (path, sha256, is_regular) in entries {
+        if is_regular {
+            regular_files.insert(path.clone(), sha256.clone());
+        }
+        items.push(json!({"path": path, "sha256": sha256}));
+    }
+    let value = Value::Array(items);
+    let digest = inventory_digest(&value)?;
+    Ok(InventorySnapshot {
+        value,
+        regular_files,
+        digest,
+        count,
+    })
+}
+
+/// Native two-tier streaming inventory: Git-aware when `root` is a Git worktree root with
+/// `git` available on `PATH`, falling back to a bounded pure-Rust `O_NOFOLLOW` walker.
+pub fn inventory(root: &Path) -> Result<Value> {
+    inventory_detailed(root).map(|snap| snap.value)
 }
 /// Content digest of an inventory.
 pub fn inventory_digest(v: &Value) -> Result<String> {
@@ -859,45 +1032,42 @@ pub fn inventory_digest(v: &Value) -> Result<String> {
 }
 
 #[derive(Clone, Copy)]
-enum GlobTok {
+enum GlobTok<T> {
     DoubleStarSlash,
     DoubleStar,
     Star,
     Question,
-    Literal(char),
+    Literal(T),
 }
 
-/// Match relative POSIX-style paths against `*`, `?`, `**/`, and `**` glob patterns.
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let pchars: Vec<char> = pattern.chars().collect();
-    let mut tokens = Vec::with_capacity(pchars.len());
+fn glob_match_slice<T: Copy + Eq>(pat: &[T], text: &[T], star: T, qmark: T, slash: T) -> bool {
+    let mut tokens = Vec::with_capacity(pat.len());
     let mut i = 0;
-    while i < pchars.len() {
-        if pchars[i] == '*' && i + 1 < pchars.len() && pchars[i + 1] == '*' {
+    while i < pat.len() {
+        if pat[i] == star && i + 1 < pat.len() && pat[i + 1] == star {
             i += 2;
-            while i < pchars.len() && pchars[i] == '*' {
+            while i < pat.len() && pat[i] == star {
                 i += 1;
             }
-            if i < pchars.len() && pchars[i] == '/' {
+            if i < pat.len() && pat[i] == slash {
                 i += 1;
                 tokens.push(GlobTok::DoubleStarSlash);
             } else {
                 tokens.push(GlobTok::DoubleStar);
             }
-        } else if pchars[i] == '*' {
+        } else if pat[i] == star {
             i += 1;
             tokens.push(GlobTok::Star);
-        } else if pchars[i] == '?' {
+        } else if pat[i] == qmark {
             i += 1;
             tokens.push(GlobTok::Question);
         } else {
-            tokens.push(GlobTok::Literal(pchars[i]));
+            tokens.push(GlobTok::Literal(pat[i]));
             i += 1;
         }
     }
 
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
+    let n = text.len();
     let mut prev = vec![false; n + 1];
     let mut cur = vec![false; n + 1];
     prev[0] = true;
@@ -906,19 +1076,19 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
         cur.fill(false);
         match tok {
             GlobTok::Literal(c) => {
-                for (j, &ch) in chars.iter().enumerate() {
+                for (j, &ch) in text.iter().enumerate() {
                     cur[j + 1] = prev[j] && ch == c;
                 }
             }
             GlobTok::Question => {
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j] && ch != '/';
+                for (j, &ch) in text.iter().enumerate() {
+                    cur[j + 1] = prev[j] && ch != slash;
                 }
             }
             GlobTok::Star => {
                 cur[0] = prev[0];
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j + 1] || (ch != '/' && cur[j]);
+                for (j, &ch) in text.iter().enumerate() {
+                    cur[j + 1] = prev[j + 1] || (ch != slash && cur[j]);
                 }
             }
             GlobTok::DoubleStar => {
@@ -932,8 +1102,8 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
             GlobTok::DoubleStarSlash => {
                 let mut seen_prev = prev[0];
                 cur[0] = prev[0];
-                for (j, &ch) in chars.iter().enumerate() {
-                    cur[j + 1] = prev[j + 1] || (ch == '/' && seen_prev);
+                for (j, &ch) in text.iter().enumerate() {
+                    cur[j + 1] = prev[j + 1] || (ch == slash && seen_prev);
                     seen_prev |= prev[j + 1];
                 }
             }
@@ -944,6 +1114,17 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     prev[n]
 }
 
+/// Match relative POSIX-style paths against `*`, `?`, `**/`, and `**` glob patterns.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?', b'/')
+    } else {
+        let pchars: Vec<char> = pattern.chars().collect();
+        let tchars: Vec<char> = text.chars().collect();
+        glob_match_slice(&pchars, &tchars, '*', '?', '/')
+    }
+}
+
 #[cfg(test)]
 mod permission_tests {
     use super::*;
@@ -952,21 +1133,7 @@ mod permission_tests {
         process::{Child, Command, Stdio},
     };
 
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(nonce().unwrap());
-            fs::create_dir_all(&path).unwrap();
-            Self(path.canonicalize().unwrap())
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_util::TestFixture as Fixture;
     struct ChildGuard(Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -1130,21 +1297,7 @@ mod freshness_tests {
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
 
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(nonce().unwrap());
-            fs::create_dir_all(&path).unwrap();
-            Self(path.canonicalize().unwrap())
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_util::TestFixture as Fixture;
 
     #[test]
     fn hash_file_nofollow_streams_regular_and_refuses_specials() {
@@ -1402,5 +1555,17 @@ mod freshness_tests {
         ] {
             assert_eq!(parse_rfc3339_unix_nanos(bad), None, "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn fill_os_random_produces_nonzero_distinct_outputs() {
+        fill_os_random(&mut []).unwrap();
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a).unwrap();
+        fill_os_random(&mut b).unwrap();
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

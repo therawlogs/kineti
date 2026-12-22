@@ -38,28 +38,29 @@ fn patterns() -> &'static RedactPatterns {
     })
 }
 
+/// Return `true` when an environment variable name looks credential-bearing.
+pub(crate) fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "KEY",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+        "SESSION",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
 /// Collect non-empty values of sensitive host environment variables for redaction.
 pub fn sensitive_host_env_values() -> Vec<String> {
     let mut values = Vec::new();
     for (k, v) in std::env::vars() {
-        if v.len() < 6 {
-            continue;
-        }
-        let upper = k.to_ascii_uppercase();
-        if [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "PASSWD",
-            "KEY",
-            "CREDENTIAL",
-            "AUTH",
-            "COOKIE",
-            "SESSION",
-        ]
-        .iter()
-        .any(|needle| upper.contains(needle))
-        {
+        if v.len() >= 6 && is_secret_env_name(&k) {
             values.push(v);
         }
     }

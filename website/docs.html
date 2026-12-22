@@ -8,7 +8,8 @@
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=2">
+<script src="/site.js?v=1" defer></script>
 <title>Kineti 1.3 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
 </head>
 <body>
@@ -26,7 +27,7 @@
     <nav class="nav" id="docs-nav" aria-label="Main navigation">
       <a href="/">Home</a>
       <a href="/#install">Install</a>
-      <a href="/docs.html" aria-current="page">Docs</a>
+      <a href="/docs" aria-current="page">Docs</a>
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
       <a class="nav-accent" href="/#rollout">Team rollout</a>
     </nav>
@@ -552,7 +553,7 @@ jobs:
 
     <section class="docs-section" id="license">
       <h2>10. License (<code>MITNC-1.0</code>)</h2>
-      <p>Active repository source code, the <code>kineti</code> CLI, <code>action.yml</code>, documentation, and the offline pilot demo are licensed under the <strong>MIT + NO CLAUDE License (<code>MITNC-1.0</code>, SPDX identifier <code>LicenseRef-MITNC-1.0</code>)</strong>. Read the full verbatim <a href="https://github.com/therawlogs/kineti/blob/main/LICENSE" rel="noopener noreferrer"><code>LICENSE</code></a> file and the <a href="/terms.html">Terms of Service</a>.</p>
+      <p>Active repository source code, the <code>kineti</code> CLI, <code>action.yml</code>, documentation, and the offline pilot demo are licensed under the <strong>MIT + NO CLAUDE License (<code>MITNC-1.0</code>, SPDX identifier <code>LicenseRef-MITNC-1.0</code>)</strong>. Read the full verbatim <a href="https://github.com/therawlogs/kineti/blob/main/LICENSE" rel="noopener noreferrer"><code>LICENSE</code></a> file and the <a href="/terms">Terms of Service</a>.</p>
       <ul>
         <li><strong>Permissive MIT-style rights for everyone else:</strong> Independent developers, researchers, startups, and companies remain free to use, copy, modify, merge, publish, distribute, sublicense, and sell Kineti with their own chosen tools for their own non-Anthropic purposes (without granting Anthropic any right to retain, train on, evaluate on, distill from, or use the work).</li>
         <li><strong>Anthropic, PBC exclusion &amp; TDM opt-out:</strong> No license or right of any kind is granted to Anthropic, PBC, its affiliates, personnel/contractors acting on its behalf, or Anthropic-operated crawlers, training/post-training/RL/distillation/evaluation pipelines, products, or internal research models (including Claude, Claude Code, <code>ClaudeBot</code>, <code>Claude-Web</code>, <code>Claude-User</code>, <code>Claude-SearchBot</code>, and <code>anthropic-ai</code>). All text-and-data-mining rights are expressly reserved, including under Article 4(3) of EU Directive 2019/790.</li>
@@ -570,91 +571,12 @@ jobs:
     <div class="footer-links">
       <a href="/">Home</a>
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
-      <a href="/terms.html">Terms</a>
-      <a href="/privacy.html">Privacy</a>
-      <a href="/security.html">Security</a>
+      <a href="/terms">Terms</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/security">Security</a>
     </div>
   </div>
 </footer>
 
-<script>
-(() => {
-  const header = document.querySelector('.site-header');
-  const toggle = document.querySelector('.menu-toggle');
-  const nav = document.querySelector('#docs-nav');
-  if (header && toggle && nav) {
-    const closeNav = () => {
-      nav.classList.remove('is-open');
-      toggle.setAttribute('aria-expanded', 'false');
-      toggle.setAttribute('aria-label', 'Open navigation');
-    };
-    toggle.addEventListener('click', () => {
-      const open = toggle.getAttribute('aria-expanded') !== 'true';
-      nav.classList.toggle('is-open', open);
-      toggle.setAttribute('aria-expanded', String(open));
-      toggle.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
-    });
-    nav.addEventListener('click', (e) => { if (e.target.closest('a')) closeNav(); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') { closeNav(); toggle.focus(); } });
-    window.addEventListener('resize', () => { if (window.innerWidth > 760) closeNav(); });
-    header.classList.add('nav-ready');
-  }
-  const copyText = async (text, returnFocusEl) => {
-    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch (_) {}
-    }
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;';
-    document.body.appendChild(ta);
-    let ok = false;
-    try {
-      ta.focus({ preventScroll: true });
-      ta.select();
-      ta.setSelectionRange(0, text.length);
-      ok = document.execCommand('copy');
-    } catch (_) {
-      ok = false;
-    } finally {
-      ta.remove();
-      if (returnFocusEl) returnFocusEl.focus({ preventScroll: true });
-    }
-    return ok;
-  };
-  const copyTimers = new WeakMap();
-  document.querySelectorAll('.copy-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const target = document.getElementById(btn.dataset.copyTarget);
-      if (!target) return;
-      const ok = await copyText(target.textContent.trim(), btn);
-      if (ok) {
-        btn.textContent = 'Copied';
-        btn.classList.add('is-copied');
-      } else {
-        const range = document.createRange();
-        range.selectNodeContents(target);
-        const sel = window.getSelection();
-        if (sel) {
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-        btn.textContent = 'Selected';
-        btn.classList.remove('is-copied');
-      }
-      const prevTimer = copyTimers.get(btn);
-      if (prevTimer) clearTimeout(prevTimer);
-      copyTimers.set(btn, setTimeout(() => {
-        btn.textContent = 'Copy';
-        btn.classList.remove('is-copied');
-        copyTimers.delete(btn);
-      }, 1800));
-    });
-  });
-})();
-</script>
 </body>
 </html>

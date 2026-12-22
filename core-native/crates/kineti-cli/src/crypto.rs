@@ -4,7 +4,7 @@
 //! CNSA 2.0 compliant). Verifiers support `ML-DSA-87`, `ML-DSA-65`, and read-only legacy `Ed25519`
 //! so historical records remain verifiable without rewriting bytes (`G06`/`G11`).
 use crate::{
-    compat::{canonical, digest},
+    compat::{canonical_excluding, digest, ED25519_SPKI_PREFIX},
     store::{self, Error, Lock, Result},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -15,23 +15,16 @@ use ml_dsa::{
     SigningKey as MlSigningKey, VerifyingKey as MlVerifyingKey,
 };
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 use zeroize::Zeroizing;
 
 /// Deprecation warning emitted when an existing repository still uses a 256-bit ECC Ed25519 key.
 pub const ED25519_DEPRECATION_WARNING: &str =
     "ed25519 is a deprecated 256-bit ECC key; run 'kineti key rotate --apply' to migrate to ml-dsa-87 (FIPS 204)";
 
-// RFC 8410 Ed25519 DER prefixes (OID 1.3.101.112).
+// RFC 8410 Ed25519 PKCS#8 DER prefix (OID 1.3.101.112).
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-];
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
 // RFC 9881 ML-DSA AlgorithmIdentifier SEQUENCE (parameters MUST be absent).
@@ -162,7 +155,7 @@ impl TryRng for UrandomRng {
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
-        fs::File::open("/dev/urandom")?.read_exact(dst)
+        store::fill_os_random(dst)
     }
 }
 
@@ -170,7 +163,7 @@ impl TryCryptoRng for UrandomRng {}
 
 fn read_os_seed() -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0u8; 32]);
-    fs::File::open("/dev/urandom")?.read_exact(&mut *seed)?;
+    store::fill_os_random(&mut *seed)?;
     Ok(seed)
 }
 
@@ -623,12 +616,25 @@ pub fn load_or_create_issuer(root: &Path) -> Result<(PrivateKey, String)> {
 }
 
 fn unsigned_canonical(value: &Value) -> Result<String> {
-    let mut unsigned = value.clone();
-    unsigned
-        .as_object_mut()
-        .ok_or_else(|| Error(7, "signed object required".into()))?
-        .shift_remove("signature");
-    canonical(&unsigned).map_err(|e| Error(7, e))
+    if !value.is_object() {
+        return store::fail(7, "signed object required");
+    }
+    canonical_excluding(value, Some("signature")).map_err(|e| Error(7, e))
+}
+
+/// Ensure `pem` parses as a post-quantum SPKI public key, returning exit `7` with the flag name on failure.
+pub(crate) fn require_pqc_spki_pem(pem: &str, flag_name: &str) -> Result<()> {
+    match PublicKey::parse_spki_pem(pem) {
+        Ok(pk) if pk.algorithm().is_pqc() => Ok(()),
+        Ok(_) => store::fail(
+            7,
+            format!(
+                "legacy Ed25519 {} rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                flag_name.trim_start_matches("--").replace('-', " ")
+            ),
+        ),
+        Err(_) => store::fail(7, format!("invalid {flag_name} SPKI PEM")),
+    }
 }
 
 /// Sign a canonical-v2 JSON object with an already-loaded issuer key, optionally refusing legacy non-PQC keys (`exit 3`).
@@ -675,10 +681,10 @@ pub fn sign_canonical_v2_with_policy(
     sign_canonical_v2_with_key(&key, &public, value, require_pqc)
 }
 
-/// Verify a `kineti-canonical-v2` signature against `trusted_pem`, returning the verified algorithm
-/// or an explicit reason code on failure.
-pub fn verify_canonical_v2_detailed(
+/// Verify a `kineti-canonical-v2` signature using an already-parsed trusted `PublicKey`.
+pub(crate) fn verify_canonical_v2_with_key(
     value: &Value,
+    key: &PublicKey,
     trusted_pem: &str,
     policy: VerifyPolicy,
 ) -> std::result::Result<SigningAlgorithm, &'static str> {
@@ -689,7 +695,6 @@ pub fn verify_canonical_v2_detailed(
     if obj.get("issuer_key").and_then(Value::as_str) != Some(trusted_pem) {
         return Err("issuer_mismatch");
     }
-    let key = PublicKey::parse_spki_pem(trusted_pem).map_err(|_| "unsupported_public_key")?;
     let alg = key.algorithm();
     if policy.require_pqc && !alg.is_pqc() {
         return Err("pqc_required");
@@ -726,6 +731,24 @@ pub fn verify_canonical_v2_detailed(
     } else {
         Err("signature_invalid")
     }
+}
+
+/// Verify a `kineti-canonical-v2` signature against `trusted_pem`, returning the verified algorithm
+/// or an explicit reason code on failure.
+pub fn verify_canonical_v2_detailed(
+    value: &Value,
+    trusted_pem: &str,
+    policy: VerifyPolicy,
+) -> std::result::Result<SigningAlgorithm, &'static str> {
+    let obj = value.as_object().ok_or("object_required")?;
+    if obj.get("encoding").and_then(Value::as_str) != Some("kineti-canonical-v2") {
+        return Err("invalid_encoding");
+    }
+    if obj.get("issuer_key").and_then(Value::as_str) != Some(trusted_pem) {
+        return Err("issuer_mismatch");
+    }
+    let key = PublicKey::parse_spki_pem(trusted_pem).map_err(|_| "unsupported_public_key")?;
+    verify_canonical_v2_with_key(value, &key, trusted_pem, policy)
 }
 
 /// Verify a `kineti-canonical-v2` signature against `trusted_pem` under `policy`.
@@ -957,21 +980,18 @@ pub fn key_rotate(root: &Path, target_alg: SigningAlgorithm, apply: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_util::TestFixture;
 
-    struct Fixture(PathBuf);
+    struct Fixture(TestFixture);
     impl Fixture {
         fn new() -> Self {
-            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(store::nonce().unwrap());
-            fs::create_dir_all(p.join(".kineti")).unwrap();
-            Self(p.canonicalize().unwrap())
+            Self(TestFixture::with_kineti_dir())
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    impl std::ops::Deref for Fixture {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0 .0
         }
     }
 

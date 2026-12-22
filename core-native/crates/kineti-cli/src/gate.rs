@@ -60,16 +60,7 @@ pub fn ci_with_baseline(
         baseline_opts.require_pqc_signatures || crypto::policy_require_pqc_signatures(&config)?;
     if require_pqc {
         if let Some(ref pem) = baseline_opts.trusted_baseline_key {
-            match crypto::PublicKey::parse_spki_pem(pem) {
-                Ok(pk) if pk.algorithm().is_pqc() => {}
-                Ok(_) => {
-                    return store::fail(
-                        7,
-                        "legacy Ed25519 trusted baseline key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
-                    );
-                }
-                Err(_) => return store::fail(7, "invalid --trusted-baseline-key SPKI PEM"),
-            }
+            crypto::require_pqc_spki_pem(pem, "--trusted-baseline-key")?;
         }
     }
     let labels = if required.is_empty() {
@@ -97,26 +88,13 @@ pub fn ci_with_baseline(
             "required checks empty; configure at least one required label",
         );
     }
-    let stage = state["stage"]
-        .as_u64()
-        .or_else(|| state["current_stage"].as_u64())
-        .ok_or_else(|| {
-            Error(
-                1,
-                "project stage missing; preview init for missing fields".into(),
-            )
-        })?;
-    if stage >= 7 && state["gates"]["spec"] == "fail" {
-        return store::fail(1, "spec approval failed");
-    }
-    if state["gates"]["security"] == "fail" || stage >= 11 && state["gates"]["security"] != "pass" {
-        return store::fail(1, "security gate must pass before ship");
-    }
+    check_state_gates(&state).map_err(|(_, code, msg)| Error(code, msg))?;
+    let mut check_ctx = receipt::CheckContext::load(root, Some(&config), require_pqc)?;
     let mut checks = vec![];
     let mut observed_executed: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for label in &labels {
         let configured = if commands.is_none() {
-            configured(root, label, true)?
+            configured_from_config(root, &config, label, true)?
         } else {
             None
         };
@@ -135,7 +113,7 @@ pub fn ci_with_baseline(
         })?;
         validate_argv(expected)?;
         let check =
-            receipt::check_kind_with_pqc(root, label, max_age, Some(expected), false, require_pqc)
+            receipt::check_with_context(&mut check_ctx, label, max_age, Some(expected), false)
                 .map_err(|e| {
                     if require_pqc && e.0 == 7 && e.1.contains("PQC policy") {
                         Error(7, format!("required check {label}: {}", e.1))
@@ -146,7 +124,7 @@ pub fn ci_with_baseline(
                         )
                     }
                 })?;
-        if let Some(min) = label_min_passed(root, label)? {
+        if let Some(min) = parse_min_passed_value(&config, label)? {
             let passed = check["receipt"]["verification"]["passed"].as_u64();
             if passed.is_none_or(|n| n < min) {
                 return store::fail(
@@ -229,16 +207,52 @@ pub fn ci_with_baseline(
         json!({"checks_passed":true,"checks":checks,"participating_ci_only":true,"provider_billing":"unknown"}),
     )
 }
-fn validate_argv(value: &Value) -> Result<()> {
-    if value.as_array().is_none_or(|a| {
-        a.is_empty()
-            || a.iter()
-                .any(|v| v.as_str().is_none_or(|s| s.contains('\0')))
-            || a[0].as_str().is_none_or(str::is_empty)
-    }) {
-        return store::fail(2, "required command must be a nonempty argv array");
+/// Validate stage/spec/security gates on a loaded `.kineti/state.json`.
+pub(crate) fn check_state_gates(
+    state: &Value,
+) -> std::result::Result<(), (&'static str, i32, String)> {
+    let stage = state["stage"]
+        .as_u64()
+        .or_else(|| state["current_stage"].as_u64())
+        .ok_or((
+            "ci:stage",
+            1,
+            "project stage missing; preview init for missing fields".into(),
+        ))?;
+    if stage >= 7 && state["gates"]["spec"] == "fail" {
+        return Err(("ci:spec", 1, "spec approval failed".into()));
+    }
+    if state["gates"]["security"] == "fail" || stage >= 11 && state["gates"]["security"] != "pass" {
+        return Err((
+            "ci:security",
+            1,
+            "security gate must pass before ship".into(),
+        ));
     }
     Ok(())
+}
+pub(crate) fn configured_from_config(
+    root: &Path,
+    config: &Value,
+    label: &str,
+    test_default: bool,
+) -> Result<Option<Value>> {
+    if let Some(map) = config.get("commands") {
+        let map = map
+            .as_object()
+            .ok_or_else(|| Error(2, "command mapping must be an object".into()))?;
+        if !map.is_empty() {
+            let value = map
+                .get(label)
+                .ok_or_else(|| Error(1, "required command mapping missing".into()))?;
+            validate_argv(value)?;
+            return Ok(Some(value.clone()));
+        }
+    }
+    legacy_command(root, label, test_default)
+}
+fn validate_argv(value: &Value) -> Result<()> {
+    store::validate_argv_value(value, 2, "required command must be a nonempty argv array")
 }
 /// Resolve an exact declared command strictly from `.kineti/gate.json` without legacy fallback.
 pub fn configured_strict(root: &Path, label: &str) -> Result<Value> {

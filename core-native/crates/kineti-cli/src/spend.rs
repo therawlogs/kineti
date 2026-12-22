@@ -171,9 +171,10 @@ fn legacy(root: &Path) -> Result<(u64, BTreeMap<String, u64>, bool)> {
         return Ok((0, BTreeMap::new(), false));
     }
     let mut s = store::read(&p)?;
+    let entries = store::lines(&log)?;
     // Main's historical seed may omit empty fields. Fill a read-only view only
     // when both the charged log and all supplied totals/stages prove it is empty.
-    if store::lines(&log)?.is_empty()
+    if entries.is_empty()
         && (s["total_microcents"] == 0 || s["total_usd"] == 0)
         && ["total_microcents", "total_usd", "entries"]
             .iter()
@@ -201,7 +202,6 @@ fn legacy(root: &Path) -> Result<(u64, BTreeMap<String, u64>, bool)> {
     {
         return store::fail(3, "legacy trip reason malformed");
     }
-    let entries = store::lines(&log)?;
     let pending = s
         .get("routing_reservations")
         .map(|v| {
@@ -362,20 +362,27 @@ fn recovery_guard(root: &Path) -> Result<()> {
     if !log.exists() && !guard.exists() && !marker.exists() && !view.exists() {
         return Ok(());
     }
-    if !marker.exists()
-        || !log.exists()
-        || !guard.exists()
-        || store::read(&guard)?["sha256"] != digest(fs::read(&log)?)
-    {
+    let (rows, log_sha, _) = if !marker.exists() || !log.exists() || !guard.exists() {
         return store::fail(
             3,
             "recovery history changed or was interrupted; exact inspection required",
         );
-    }
+    } else {
+        let g = store::read(&guard)?;
+        let res = store::lines_with_sha256(&log)?;
+        if g["sha256"] != res.1 {
+            return store::fail(
+                3,
+                "recovery history changed or was interrupted; exact inspection required",
+            );
+        }
+        res
+    };
+    let _ = log_sha;
     let mut pending = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut last = None;
-    for row in store::lines(&log)? {
+    for row in rows {
         let id = row["id"]
             .as_str()
             .ok_or_else(|| Error(3, "recovery id missing".into()))?
@@ -406,10 +413,12 @@ fn recovery_guard(root: &Path) -> Result<()> {
         );
     }
     let last = last.ok_or_else(|| Error(3, "recovery completion missing".into()))?;
-    if !view.exists()
-        || last["view_sha256"] != digest(fs::read(&view)?)
-        || last["proposal_sha256"] != store::read(&view)?["proposal_sha256"]
-    {
+    if !view.exists() {
+        return store::fail(3, "reviewed recovery view changed or is missing");
+    }
+    let (view_bytes, view_sha) = store::read_bytes_with_sha256(&view)?;
+    let view_val: Value = serde_json::from_slice(&view_bytes)?;
+    if last["view_sha256"] != view_sha || last["proposal_sha256"] != view_val["proposal_sha256"] {
         return store::fail(3, "reviewed recovery view changed or is missing");
     }
     Ok(())
@@ -716,7 +725,8 @@ pub fn recovery_proposal(root: &Path) -> Result<Value> {
 pub fn propose_from(root: &Path, source: &Path) -> Result<Value> {
     original_reservations_clear(root)?;
     let source = source.canonicalize()?;
-    if !source.starts_with(root.canonicalize()?) || source == root.canonicalize()? {
+    let root_canon = root.canonicalize()?;
+    if !source.starts_with(&root_canon) || source == root_canon {
         return store::fail(
             2,
             "recovery source must be a preserved snapshot inside the project",

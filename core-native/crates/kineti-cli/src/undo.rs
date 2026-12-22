@@ -13,12 +13,12 @@ use std::{
 
 fn records(root: &Path) -> Result<Vec<Value>> {
     let path = root.join(".kineti/saga.jsonl");
-    let original = store::lines(&path)?;
+    let (original, original_sha, _) = store::lines_with_sha256(&path)?;
     let guard = root.join(".kineti/saga.guard.json");
     if path.exists() && guard.exists() {
         let g = store::read(&guard)?;
         if let Some(hash) = g["sha256"].as_str() {
-            if digest(fs::read(&path)?) != hash {
+            if original_sha != hash {
                 return store::fail(3, "legacy undo guard differs; inspected recovery required");
             }
         }
@@ -41,11 +41,14 @@ fn records(root: &Path) -> Result<Vec<Value>> {
     let native_guard = root.join(".kineti/undo.native.guard.json");
     if native.exists() || native_guard.exists() {
         let g = store::read(&native_guard)?;
-        if digest(fs::read(&native)?) != g["sha256"].as_str().unwrap_or("") {
+        let (native_rows, native_sha, _) = store::lines_with_sha256(&native)?;
+        if native_sha != g["sha256"].as_str().unwrap_or("") {
             return store::fail(3,"native undo history changed or was interrupted; inspect exact bytes before undo inspect");
         }
+        all.extend(native_rows);
+    } else {
+        all.extend(store::lines(&native)?);
     }
-    all.extend(store::lines(&native)?);
     Ok(all)
 }
 fn append(root: &Path, v: Value) -> Result<()> {
@@ -60,9 +63,8 @@ fn append(root: &Path, v: Value) -> Result<()> {
 pub fn inspect(root: &Path, expected: Option<&str>, confirmed: bool) -> Result<Value> {
     let _lock = Lock::take(&root.join(".kineti/undo.lock"))?;
     let path = root.join(".kineti/undo.native.jsonl");
-    let bytes = fs::read(&path)?;
-    let hash = digest(&bytes);
-    let rows = store::lines(&path)?;
+    let (bytes, hash) = store::read_bytes_with_sha256(&path)?;
+    let rows = store::parse_lines_bytes(&path, &bytes)?;
     if !confirmed {
         return Ok(json!({"sha256":hash,"records":rows,"requires_inspection":true}));
     }
@@ -118,14 +120,14 @@ pub fn transaction(root: &Path, run: &str, commit: bool) -> Result<Value> {
 }
 /// Register an exact argv inverse; string aliases are parsed without a shell.
 pub fn push(root: &Path, label: &str, run: &str, argv: Vec<String>) -> Result<Value> {
-    if label.is_empty()
-        || run.is_empty()
-        || argv.is_empty()
-        || argv[0].is_empty()
-        || argv.iter().any(|v| v.contains('\0'))
-    {
+    if label.is_empty() || run.is_empty() {
         return store::fail(2, "undo registration requires label, run and exact argv");
     }
+    store::validate_argv_slice(
+        &argv,
+        2,
+        "undo registration requires label, run and exact argv",
+    )?;
     store::state(root)?;
     let _lock = Lock::take(&root.join(".kineti/undo.lock"))?;
     let all = records(root)?;

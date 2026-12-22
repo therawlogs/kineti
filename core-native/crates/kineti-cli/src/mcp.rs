@@ -335,26 +335,7 @@ pub fn serve(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        fn new() -> Self {
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(store::nonce().unwrap());
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir.canonicalize().unwrap())
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_util::TestFixture as TempRoot;
 
     #[test]
     fn evidence_record_accepts_new_polyglot_parsers_and_rejects_unknown_parser() {

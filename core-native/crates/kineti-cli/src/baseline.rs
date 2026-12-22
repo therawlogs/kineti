@@ -11,9 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::ffi::OsStrExt,
-    path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
 };
 
 /// Schema identifier for persisted test-count baseline artifacts.
@@ -227,81 +225,16 @@ pub fn load_file_with_policy(
 }
 
 fn resolve_project_output_path(root: &Path, path: &Path) -> Result<PathBuf> {
-    let raw = path.as_os_str();
-    if raw.is_empty() || raw.as_bytes().contains(&0) {
-        return store::fail(2, "baseline output path must be nonempty without NUL bytes");
-    }
-    let canon_root = root.canonicalize()?;
-    let rel: PathBuf = if path.is_absolute() {
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return store::fail(
-                2,
-                "baseline output path must not traverse parent directories",
-            );
-        }
-        if let Ok(stripped) = path.strip_prefix(&canon_root) {
-            stripped.to_path_buf()
-        } else if let Ok(stripped) = path.strip_prefix(root) {
-            stripped.to_path_buf()
-        } else {
-            return store::fail(
-                2,
-                "baseline output path must remain inside the project root",
-            );
-        }
-    } else {
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return store::fail(
-                2,
-                "relative baseline output path must not traverse parent directories",
-            );
-        }
-        path.to_path_buf()
-    };
-    if rel.as_os_str().is_empty() {
-        return store::fail(
-            2,
-            "baseline output path must name a file inside the project root",
-        );
-    }
-    let mut cur = canon_root.clone();
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir => continue,
-            Component::Normal(seg) => {
-                cur.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return store::fail(3, "symbolic-link baseline output destination refused");
-                    }
-                }
-            }
-            _ => return store::fail(2, "invalid baseline output path component"),
-        }
-    }
-    store::safe_destination(&cur)?;
-    Ok(cur)
+    store::resolve_project_path(root, path, "baseline output path", false)
 }
 
 fn git_head_sha(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "HEAD^{commit}"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let out = store::run_git(root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
     if !out.status.success() {
         return None;
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let valid = (sha.len() == 40 || sha.len() == 64)
-        && sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    valid.then_some(sha)
+    store::is_hex_sha(&sha, true).then_some(sha)
 }
 
 /// Export a signed `kineti-test-baseline-v1` JSON file from fresh, count-aware passing receipts.
@@ -315,25 +248,43 @@ pub fn export_from_receipts(
     git_ref: Option<&str>,
     max_age: u64,
 ) -> Result<Value> {
+    export_from_receipts_with_policy(root, labels, out_path, git_ref, max_age, None, false)
+}
+
+/// Export a signed baseline using an optional pre-loaded base policy and PQC flag while reusing one `CheckContext`.
+pub(crate) fn export_from_receipts_with_policy(
+    root: &Path,
+    labels: Vec<String>,
+    out_path: &Path,
+    git_ref: Option<&str>,
+    max_age: u64,
+    policy_override: Option<(&Value, &str)>,
+    force_pqc: bool,
+) -> Result<Value> {
     if max_age == 0 || max_age > 5_256_000 {
         return store::fail(2, "max evidence age must be 1..=5256000 minutes");
     }
     let resolved_out = resolve_project_output_path(root, out_path)?;
     store::state(root)?;
 
-    let gate_path = root.join(".kineti/gate.json");
-    let (gate_policy, policy_sha256) = if fs::symlink_metadata(&gate_path).is_ok() {
-        let bytes = store::read_bytes_nofollow(&gate_path)?;
-        let sha = digest(&bytes);
-        let val: Value = serde_json::from_slice(&bytes)?;
-        (Some(val), Some(sha))
+    let (owned_policy, owned_sha) = if policy_override.is_none() {
+        let gate_path = root.join(".kineti/gate.json");
+        if fs::symlink_metadata(&gate_path).is_ok() {
+            let (bytes, sha) = store::read_bytes_with_sha256(&gate_path)?;
+            let val: Value = serde_json::from_slice(&bytes)?;
+            (Some(val), Some(sha))
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
     };
+    let gate_policy: Option<&Value> = policy_override.map(|(v, _)| v).or(owned_policy.as_ref());
+    let policy_sha256: Option<String> = policy_override.map(|(_, s)| s.to_owned()).or(owned_sha);
 
     let target_labels = if !labels.is_empty() {
         labels
-    } else if let Some(ref policy) = gate_policy {
+    } else if let Some(policy) = gate_policy {
         policy
             .get("required_checks")
             .and_then(Value::as_array)
@@ -365,18 +316,19 @@ pub fn export_from_receipts(
         );
     }
 
-    let require_pqc = gate_policy
-        .as_ref()
-        .map(crypto::policy_require_pqc_signatures)
-        .transpose()?
-        .unwrap_or(false);
+    let require_pqc = force_pqc
+        || gate_policy
+            .map(crypto::policy_require_pqc_signatures)
+            .transpose()?
+            .unwrap_or(false);
+    let mut check_ctx = receipt::CheckContext::load(root, gate_policy, require_pqc)?;
 
     let mut checks_map = serde_json::Map::new();
     for label in &target_labels {
         if label.is_empty() || label.contains('\0') {
             return store::fail(2, "label must be nonempty without NUL bytes");
         }
-        let checked = receipt::check_kind_with_pqc(root, label, max_age, None, false, require_pqc)
+        let checked = receipt::check_with_context(&mut check_ctx, label, max_age, None, false)
             .map_err(|e| {
                 if require_pqc && e.0 == 7 && e.1.contains("PQC policy") {
                     Error(7, format!("baseline export check '{label}': {}", e.1))
@@ -572,26 +524,20 @@ pub fn evaluate_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestFixture;
 
-    struct Fixture(PathBuf);
+    struct Fixture(TestFixture);
     impl Fixture {
         fn new() -> Self {
-            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(store::nonce().unwrap());
-            fs::create_dir_all(p.join(".kineti")).unwrap();
-            store::write(
-                &p.join(".kineti/state.json"),
-                &json!({"version":1,"root_goal":"Baseline test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
-            )
-            .unwrap();
-            fs::write(p.join("test.txt"), "test input\n").unwrap();
-            Self(p.canonicalize().unwrap())
+            let fx = TestFixture::with_state("Baseline test");
+            fx.write("test.txt", "test input\n");
+            Self(fx)
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    impl std::ops::Deref for Fixture {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0 .0
         }
     }
 

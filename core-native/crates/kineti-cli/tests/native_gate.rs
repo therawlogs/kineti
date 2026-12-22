@@ -47,6 +47,38 @@ impl Project {
     fn check(&self) -> Output {
         self.run(&["test", "check", "--label", "release"])
     }
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    fn init_git_repo(&self) {
+        self.git(&["init", "-b", "main"]);
+        self.git(&["config", "user.name", "Kineti Test"]);
+        self.git(&["config", "user.email", "test@kineti.invalid"]);
+    }
+    fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kineti"));
+        cmd.args(args)
+            .env("HOME", self.0.join("home"))
+            .env("CODEX_HOME", self.0.join(".kineti/codex-home"))
+            .current_dir(&self.0);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
 }
 impl Drop for Project {
     fn drop(&mut self) {
@@ -121,11 +153,8 @@ fn exact_empty_and_spaced_arguments_are_preserved() {
 #[test]
 fn environment_changes_invalidate() {
     let p = Project::new();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_kineti"));
-    let o = c
-        .current_dir(&p.0)
-        .env("FIXTURE_MODE", "first")
-        .args([
+    let o = p.run_env(
+        &[
             "test",
             "run",
             "--label",
@@ -138,16 +167,14 @@ fn environment_changes_invalidate() {
             "/bin/sh",
             "-c",
             "printf '1 pass\\n0 fail\\n'",
-        ])
-        .output()
-        .unwrap();
+        ],
+        &[("FIXTURE_MODE", "first")],
+    );
     assert!(o.status.success(), "{}", value(&o));
-    let o = Command::new(env!("CARGO_BIN_EXE_kineti"))
-        .current_dir(&p.0)
-        .env("FIXTURE_MODE", "second")
-        .args(["test", "check", "--label", "env"])
-        .output()
-        .unwrap();
+    let o = p.run_env(
+        &["test", "check", "--label", "env"],
+        &[("FIXTURE_MODE", "second")],
+    );
     assert_eq!(o.status.code(), Some(4));
 }
 #[test]
@@ -2223,23 +2250,9 @@ fn pa06_two_tier_parsers_multi_suite_bun_cargo_ignore_and_exit_code() {
 fn pa07_pa08_pa09_pr_check_cli_end_to_end_and_audit_verification() {
     let p = Project::new();
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&p.0)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        p.git(args);
     };
-    git(&["init", "-b", "main"]);
+    p.init_git_repo();
     fs::create_dir_all(p.0.join("tests")).unwrap();
     fs::write(
         p.0.join("tests/test_auth.py"),
@@ -2424,26 +2437,8 @@ fn v1_0_version_and_signature_only_trusted_key_nofollow() {
 fn pr_review_agent_scrubs_credentials_enforces_five_part_reuse_redacts_secrets_and_keeps_verdict_immutable(
 ) {
     let p = Project::new();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&p.0)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Kineti Test"]);
-    git(&["config", "user.email", "test@kineti.invalid"]);
+    let git = |args: &[&str]| p.git(args);
+    p.init_git_repo();
 
     fs::create_dir_all(p.0.join("tests")).unwrap();
     fs::write(
@@ -2971,26 +2966,8 @@ fn one_step_review_defaults_bootstrap_guidance_blocked_json_and_setup_raw_argv()
     fs::create_dir_all(&dir).unwrap();
     let p = Project(dir.canonicalize().unwrap());
 
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&p.0)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Kineti Test"]);
-    git(&["config", "user.email", "test@kineti.invalid"]);
+    let git = |args: &[&str]| p.git(args);
+    p.init_git_repo();
     fs::create_dir_all(p.0.join("tests")).unwrap();
     fs::write(
         p.0.join("tests/test_app.py"),
@@ -3142,28 +3119,11 @@ fn sandbox_docker_review_enforces_exact_tree_digest_pin_zero_init_isolation_and_
     let fail_rm_stubs = make_dir();
     let sigterm_stubs = make_dir();
 
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&p.0)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |args: &[&str]| p.git(args);
 
     let pinned_image = "ghcr.io/example/ci@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Kineti Test"]);
-    git(&["config", "user.email", "test@kineti.invalid"]);
+    p.init_git_repo();
     fs::create_dir_all(p.0.join(".kineti")).unwrap();
     fs::create_dir_all(p.0.join("tests")).unwrap();
     fs::write(p.0.join(".gitignore"), ".kineti/*\n!.kineti/gate.json\n").unwrap();
