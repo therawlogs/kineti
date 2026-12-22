@@ -14,4 +14,6 @@ pub mod self_test;
 pub mod setup;
 pub mod spend;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_util;
 pub mod undo;

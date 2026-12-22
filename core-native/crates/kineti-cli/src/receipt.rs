@@ -1,6 +1,6 @@
 //! Versioned native receipts. Output parsing never proves honest test execution.
 use crate::{
-    compat::{canonical, digest, verify_legacy},
+    compat::{canonical, canonical_excluding, digest, verify_legacy},
     crypto::{self, VerifyPolicy},
     store::{self, Error, Lock, Result},
 };
@@ -12,6 +12,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -70,11 +71,10 @@ pub fn is_supported_parser(mode: &str) -> bool {
 }
 
 fn unsigned(v: &Value) -> Result<String> {
-    let mut v = v.clone();
-    v.as_object_mut()
-        .ok_or_else(|| Error(7, "receipt object required".into()))?
-        .shift_remove("signature");
-    canonical(&v).map_err(|e| Error(7, e))
+    if !v.is_object() {
+        return store::fail(7, "receipt object required");
+    }
+    canonical_excluding(v, Some("signature")).map_err(|e| Error(7, e))
 }
 /// Sign a canonical-v2 JSON object with the project's active issuer key (`ML-DSA-87` default, `ML-DSA-65`, or legacy `Ed25519`).
 #[cfg(test)]
@@ -132,12 +132,21 @@ fn resolve(root: &Path, command: &str) -> Result<PathBuf> {
     }
     store::fail(2, format!("executable missing: {command}"))
 }
+fn gate_sha256() -> Result<&'static str> {
+    static GATE_SHA: OnceLock<String> = OnceLock::new();
+    if let Some(s) = GATE_SHA.get() {
+        return Ok(s.as_str());
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let h = store::hash_file_nofollow(&exe)?;
+    let _ = GATE_SHA.set(h);
+    Ok(GATE_SHA.get().expect("gate sha initialized").as_str())
+}
 fn runtime(root: &Path, argv: &[String]) -> Result<Value> {
     let p = resolve(root, &argv[0])?;
-    let exe = std::env::current_exe()?.canonicalize()?;
     Ok(json!({
         "kineti_version": env!("CARGO_PKG_VERSION"),
-        "gate_sha256": store::hash_file_nofollow(&exe)?,
+        "gate_sha256": gate_sha256()?,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "executable": p,
@@ -150,14 +159,19 @@ fn env_digest(name: &str) -> Result<String> {
         canonical(&json!({"set":value.is_some(),"value":value})).map_err(|e| Error(2, e))?,
     ))
 }
-fn files(root: &Path, declared: &[String]) -> Result<Value> {
+fn files_with_cache(
+    root: &Path,
+    root_canon: &Path,
+    declared: &[String],
+    cache: Option<&BTreeMap<String, String>>,
+) -> Result<Value> {
     let mut out = vec![];
     let mut buf = vec![0u8; 65536];
-    let root_canon = root.canonicalize()?;
     fn walk(
         root: &Path,
         root_canon: &Path,
         p: &Path,
+        cache: Option<&BTreeMap<String, String>>,
         buf: &mut [u8],
         out: &mut Vec<Value>,
     ) -> Result<()> {
@@ -172,7 +186,7 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
                 if name == ".git" || name == ".kineti" {
                     continue;
                 }
-                walk(root, root_canon, &e.path(), buf, out)?;
+                walk(root, root_canon, &e.path(), cache, buf, out)?;
             }
         } else {
             if !p.is_file() {
@@ -182,16 +196,23 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
             if !resolved.starts_with(root_canon) {
                 return store::fail(2, "declared file escapes project");
             }
+            let rel_path = p.strip_prefix(root).map_err(|e| Error(2, e.to_string()))?;
+            let sha = rel_path
+                .to_str()
+                .map(|s| s.strip_prefix("./").unwrap_or(s))
+                .and_then(|s| cache.and_then(|c| c.get(s)))
+                .cloned()
+                .map_or_else(|| store::hash_file_nofollow_with_buf(&resolved, buf), Ok)?;
             out.push(json!({
-                "path": p.strip_prefix(root).map_err(|e| Error(2, e.to_string()))?,
-                "sha256": store::hash_file_nofollow_with_buf(&resolved, buf)?,
+                "path": rel_path,
+                "sha256": sha,
             }));
         }
         Ok(())
     }
     for rel in declared {
-        store::input(root, rel)?;
-        walk(root, &root_canon, &root.join(rel), &mut buf, &mut out)?;
+        store::input_with_canon(root, root_canon, rel)?;
+        walk(root, root_canon, &root.join(rel), cache, &mut buf, &mut out)?;
     }
     out.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_owned());
     out.dedup_by(|a, b| a["path"] == b["path"]);
@@ -199,6 +220,13 @@ fn files(root: &Path, declared: &[String]) -> Result<Value> {
 }
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+fn checked_add_counts(sum: &mut (u64, u64, u64), delta: (u64, u64, u64)) -> Option<()> {
+    sum.0 = sum.0.checked_add(delta.0)?;
+    sum.1 = sum.1.checked_add(delta.1)?;
+    sum.2 = sum.2.checked_add(delta.2)?;
+    (sum.0 <= MAX_SAFE_INT && sum.1 <= MAX_SAFE_INT && sum.2 <= MAX_SAFE_INT).then_some(())
+}
 
 fn tok_count_re() -> &'static regex_lite::Regex {
     static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
@@ -217,12 +245,14 @@ fn summary_cargo(output: &str) -> Option<(u64, u64, u64)> {
     let mut sum = (0u64, 0u64, 0u64);
     for c in rust.captures_iter(output) {
         matched = true;
-        sum.0 = sum.0.checked_add(c[1].parse::<u64>().ok()?)?;
-        sum.1 = sum.1.checked_add(c[2].parse::<u64>().ok()?)?;
-        sum.2 = sum.2.checked_add(c[3].parse::<u64>().ok()?)?;
-        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-            return None;
-        }
+        checked_add_counts(
+            &mut sum,
+            (
+                c[1].parse::<u64>().ok()?,
+                c[2].parse::<u64>().ok()?,
+                c[3].parse::<u64>().ok()?,
+            ),
+        )?;
     }
     matched.then_some(sum)
 }
@@ -235,27 +265,19 @@ fn summary_bun(output: &str) -> Option<(u64, u64, u64)> {
     let skip = SKIP.get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*(\d+) skip\s*$").unwrap());
     let mut pass_matches = 0usize;
     let mut fail_matches = 0usize;
-    let mut passed = 0u64;
-    let mut failed = 0u64;
-    let mut skipped = 0u64;
+    let mut sum = (0u64, 0u64, 0u64);
     for c in pass.captures_iter(output) {
         pass_matches += 1;
-        passed = passed.checked_add(c[1].parse::<u64>().ok()?)?;
+        checked_add_counts(&mut sum, (c[1].parse::<u64>().ok()?, 0, 0))?;
     }
     for c in fail.captures_iter(output) {
         fail_matches += 1;
-        failed = failed.checked_add(c[1].parse::<u64>().ok()?)?;
+        checked_add_counts(&mut sum, (0, c[1].parse::<u64>().ok()?, 0))?;
     }
     for c in skip.captures_iter(output) {
-        skipped = skipped.checked_add(c[1].parse::<u64>().ok()?)?;
+        checked_add_counts(&mut sum, (0, 0, c[1].parse::<u64>().ok()?))?;
     }
-    if pass_matches == 0 && fail_matches == 0 {
-        return None;
-    }
-    if passed > MAX_SAFE_INT || failed > MAX_SAFE_INT || skipped > MAX_SAFE_INT {
-        return None;
-    }
-    Some((passed, failed, skipped))
+    (pass_matches > 0 || fail_matches > 0).then_some(sum)
 }
 fn xml_attr_u64(attrs: &str, name: &str) -> Option<u64> {
     let bytes = attrs.as_bytes();
@@ -318,35 +340,20 @@ fn summary_junit(output: &str) -> Option<(u64, u64, u64)> {
         SUITE_RE.get_or_init(|| regex_lite::Regex::new(r"(?is)<testsuite\b([^>]*)>").unwrap());
     let suites_re =
         SUITES_RE.get_or_init(|| regex_lite::Regex::new(r"(?is)<testsuites\b([^>]*)>").unwrap());
-    let mut matched = false;
-    let mut sum = (0u64, 0u64, 0u64);
-    for c in suite_re.captures_iter(output) {
-        if xml_attr_u64(&c[1], "tests").is_some() {
-            let (p, f, s) = parse_junit_attrs(&c[1])?;
-            sum.0 = sum.0.checked_add(p)?;
-            sum.1 = sum.1.checked_add(f)?;
-            sum.2 = sum.2.checked_add(s)?;
-            if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-                return None;
-            }
-            matched = true;
-        }
-    }
-    if !matched {
-        for c in suites_re.captures_iter(output) {
+    for re in [suite_re, suites_re] {
+        let mut matched = false;
+        let mut sum = (0u64, 0u64, 0u64);
+        for c in re.captures_iter(output) {
             if xml_attr_u64(&c[1], "tests").is_some() {
-                let (p, f, s) = parse_junit_attrs(&c[1])?;
-                sum.0 = sum.0.checked_add(p)?;
-                sum.1 = sum.1.checked_add(f)?;
-                sum.2 = sum.2.checked_add(s)?;
-                if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-                    return None;
-                }
+                checked_add_counts(&mut sum, parse_junit_attrs(&c[1])?)?;
                 matched = true;
             }
         }
+        if matched {
+            return Some(sum);
+        }
     }
-    matched.then_some(sum)
+    None
 }
 fn summary_maven(output: &str) -> Option<(u64, u64, u64)> {
     // Match Maven Surefire/Failsafe module summary lines (without per-class `, Time elapsed:` suffix)
@@ -368,12 +375,7 @@ fn summary_maven(output: &str) -> Option<(u64, u64, u64)> {
         let failed = failures.checked_add(errors)?;
         let non_passed = failed.checked_add(skipped)?;
         let passed = total.checked_sub(non_passed)?;
-        sum.0 = sum.0.checked_add(passed)?;
-        sum.1 = sum.1.checked_add(failed)?;
-        sum.2 = sum.2.checked_add(skipped)?;
-        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-            return None;
-        }
+        checked_add_counts(&mut sum, (passed, failed, skipped))?;
         matched = true;
     }
     matched.then_some(sum)
@@ -401,13 +403,10 @@ fn summary_pytest(output: &str) -> Option<(u64, u64, u64)> {
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in line_re.captures_iter(clean.as_ref()) {
-        let body = c[1].trim();
-        let mut line_p = 0u64;
-        let mut line_f = 0u64;
-        let mut line_s = 0u64;
+        let mut line = (0u64, 0u64, 0u64);
         let mut has_outcome = false;
         let mut valid_line = true;
-        for part in body.split(',') {
+        for part in c[1].trim().split(',') {
             let tok = part.trim();
             if tok == "no tests ran" {
                 has_outcome = true;
@@ -421,15 +420,15 @@ fn summary_pytest(output: &str) -> Option<(u64, u64, u64)> {
             match &tc[2] {
                 "passed" => {
                     has_outcome = true;
-                    line_p = line_p.checked_add(n)?;
+                    line.0 = line.0.checked_add(n)?;
                 }
                 "failed" | "error" | "errors" => {
                     has_outcome = true;
-                    line_f = line_f.checked_add(n)?;
+                    line.1 = line.1.checked_add(n)?;
                 }
                 "skipped" | "xfailed" => {
                     has_outcome = true;
-                    line_s = line_s.checked_add(n)?;
+                    line.2 = line.2.checked_add(n)?;
                 }
                 "xpassed" => {
                     has_outcome = true;
@@ -444,12 +443,7 @@ fn summary_pytest(output: &str) -> Option<(u64, u64, u64)> {
         if !valid_line || !has_outcome {
             continue;
         }
-        sum.0 = sum.0.checked_add(line_p)?;
-        sum.1 = sum.1.checked_add(line_f)?;
-        sum.2 = sum.2.checked_add(line_s)?;
-        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-            return None;
-        }
+        checked_add_counts(&mut sum, line)?;
         matched = true;
     }
     matched.then_some(sum)
@@ -495,13 +489,8 @@ fn summary_jest_or_vitest_json(output: &str) -> Option<(u64, u64, u64)> {
             let mut de = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
             if let Some(Ok(v)) = de.next() {
                 let consumed = de.byte_offset();
-                if let Some((p, f, s)) = extract_jest_vitest_json_counts(&v) {
-                    sum.0 = sum.0.checked_add(p)?;
-                    sum.1 = sum.1.checked_add(f)?;
-                    sum.2 = sum.2.checked_add(s)?;
-                    if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-                        return None;
-                    }
+                if let Some(delta) = extract_jest_vitest_json_counts(&v) {
+                    checked_add_counts(&mut sum, delta)?;
                     matched = true;
                     cursor = start + consumed.max(1);
                     continue;
@@ -511,6 +500,32 @@ fn summary_jest_or_vitest_json(output: &str) -> Option<(u64, u64, u64)> {
         cursor += line_end;
     }
     matched.then_some(sum)
+}
+fn parse_jest_or_vitest_tokens(
+    parts: &[&str],
+    total: u64,
+    allow_pending: bool,
+) -> Option<Option<(u64, u64, u64)>> {
+    let tok_re = tok_count_re();
+    let mut line = (0u64, 0u64, 0u64);
+    for part in parts {
+        let Some(tc) = tok_re.captures(part) else {
+            return Some(None);
+        };
+        let n = tc[1].parse::<u64>().ok()?;
+        match &tc[2] {
+            "passed" => line.0 = line.0.checked_add(n)?,
+            "failed" => line.1 = line.1.checked_add(n)?,
+            "skipped" | "todo" | "disabled" => line.2 = line.2.checked_add(n)?,
+            "pending" if allow_pending => line.2 = line.2.checked_add(n)?,
+            _ => return Some(None),
+        }
+    }
+    let accounted = line.0.checked_add(line.1)?.checked_add(line.2)?;
+    if accounted > total || total > MAX_SAFE_INT {
+        return None;
+    }
+    Some(Some(line))
 }
 fn summary_jest(output: &str) -> Option<(u64, u64, u64)> {
     let clean = strip_ansi(output);
@@ -535,41 +550,11 @@ fn summary_jest(output: &str) -> Option<(u64, u64, u64)> {
             continue;
         }
         let total = last_caps[1].parse::<u64>().ok()?;
-        let mut line_p = 0u64;
-        let mut line_f = 0u64;
-        let mut line_s = 0u64;
-        let mut valid = true;
-        for part in &parts[..parts.len() - 1] {
-            let Some(tc) = tok_re.captures(part) else {
-                valid = false;
-                break;
-            };
-            let n = tc[1].parse::<u64>().ok()?;
-            match &tc[2] {
-                "passed" => line_p = line_p.checked_add(n)?,
-                "failed" => line_f = line_f.checked_add(n)?,
-                "skipped" | "pending" | "todo" | "disabled" => {
-                    line_s = line_s.checked_add(n)?;
-                }
-                _ => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if !valid {
+        let Some(line) = parse_jest_or_vitest_tokens(&parts[..parts.len() - 1], total, true)?
+        else {
             continue;
-        }
-        let accounted = line_p.checked_add(line_f)?.checked_add(line_s)?;
-        if accounted > total || total > MAX_SAFE_INT {
-            return None;
-        }
-        sum.0 = sum.0.checked_add(line_p)?;
-        sum.1 = sum.1.checked_add(line_f)?;
-        sum.2 = sum.2.checked_add(line_s)?;
-        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-            return None;
-        }
+        };
+        checked_add_counts(&mut sum, line)?;
         matched = true;
     }
     matched.then_some(sum)
@@ -582,7 +567,6 @@ fn summary_vitest(output: &str) -> Option<(u64, u64, u64)> {
     static LINE_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     let line_re = LINE_RE
         .get_or_init(|| regex_lite::Regex::new(r"(?m)^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$").unwrap());
-    let tok_re = tok_count_re();
     let mut matched = false;
     let mut sum = (0u64, 0u64, 0u64);
     for c in line_re.captures_iter(clean.as_ref()) {
@@ -591,41 +575,10 @@ fn summary_vitest(output: &str) -> Option<(u64, u64, u64)> {
         if parts.is_empty() {
             continue;
         }
-        let mut line_p = 0u64;
-        let mut line_f = 0u64;
-        let mut line_s = 0u64;
-        let mut valid = true;
-        for part in parts {
-            let Some(tc) = tok_re.captures(part) else {
-                valid = false;
-                break;
-            };
-            let n = tc[1].parse::<u64>().ok()?;
-            match &tc[2] {
-                "passed" => line_p = line_p.checked_add(n)?,
-                "failed" => line_f = line_f.checked_add(n)?,
-                "skipped" | "todo" | "disabled" => {
-                    line_s = line_s.checked_add(n)?;
-                }
-                _ => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if !valid {
+        let Some(line) = parse_jest_or_vitest_tokens(&parts, total, false)? else {
             continue;
-        }
-        let accounted = line_p.checked_add(line_f)?.checked_add(line_s)?;
-        if accounted > total || total > MAX_SAFE_INT {
-            return None;
-        }
-        sum.0 = sum.0.checked_add(line_p)?;
-        sum.1 = sum.1.checked_add(line_f)?;
-        sum.2 = sum.2.checked_add(line_s)?;
-        if sum.0 > MAX_SAFE_INT || sum.1 > MAX_SAFE_INT || sum.2 > MAX_SAFE_INT {
-            return None;
-        }
+        };
+        checked_add_counts(&mut sum, line)?;
         matched = true;
     }
     matched.then_some(sum)
@@ -1435,23 +1388,6 @@ const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "CI",
 ];
 
-fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    [
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "KEY",
-        "CREDENTIAL",
-        "AUTH",
-        "COOKIE",
-        "SESSION",
-    ]
-    .iter()
-    .any(|s| upper.contains(s))
-}
-
 /// Execute exact argv with one deadline for child status and both output EOFs.
 /// Cleanup has a separate one-second bound; escaped descendants are not contained.
 pub fn execute(root: &Path, argv: &[String], timeout: u64) -> Result<(Option<i32>, String, bool)> {
@@ -1493,7 +1429,7 @@ pub fn execute_scrubbed(
         }
     }
     for key in extra_env_keys {
-        if !is_secret_env_name(key) {
+        if !crate::sanitize::is_secret_env_name(key) {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
             }
@@ -1602,11 +1538,20 @@ pub fn execute_scrubbed(
     // Every post-spawn outcome, including setup/read/status/poll errors, goes
     // through bounded cleanup. The waitable leader pins identity until signaling.
     let status = execution.cleanup(!matches!(supervision, Ok(true)))?;
-    let mut output = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&stdout.bytes),
-        String::from_utf8_lossy(&stderr.bytes)
-    );
+    let mut output = match String::from_utf8(stdout.bytes) {
+        Ok(mut s) => {
+            s.reserve(stderr.bytes.len() + 1);
+            s
+        }
+        Err(e) => {
+            let lossy = String::from_utf8_lossy(e.as_bytes());
+            let mut s = String::with_capacity(lossy.len() + stderr.bytes.len() + 1);
+            s.push_str(&lossy);
+            s
+        }
+    };
+    output.push('\n');
+    output.push_str(&String::from_utf8_lossy(&stderr.bytes));
     let complete = matches!(supervision, Ok(true));
     if !complete {
         output.push_str(&match supervision {
@@ -1622,15 +1567,62 @@ pub fn execute_scrubbed(
 }
 /// Record an observed command and bind it to exact declared/native inputs.
 pub fn run(root: &Path, opts: Run) -> Result<Value> {
-    run_core(root, opts).0
+    run_core(root, opts, false, false).0
 }
 
 /// Run a supervised command and return `(Result<Value>, captured_output)` so callers can inspect logs on failure.
 pub fn run_with_output(root: &Path, opts: Run) -> (Result<Value>, String) {
-    run_core(root, opts)
+    run_core(root, opts, true, false)
 }
 
-fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
+/// Run a supervised command, return captured output, and build the verified check JSON
+/// directly from the freshly written passing receipt without re-reading `evidence.jsonl`
+/// or re-verifying its signature.
+pub(crate) fn run_with_output_and_verify(root: &Path, opts: Run) -> (Result<Value>, String) {
+    run_core(root, opts, true, true)
+}
+
+fn verify_declared_files(
+    root: &Path,
+    root_canon: &Path,
+    lists: &[&Value],
+    cache: Option<&BTreeMap<String, String>>,
+    buf: &mut [u8],
+) -> Result<()> {
+    for list in lists {
+        for item in list
+            .as_array()
+            .ok_or_else(|| Error(7, "file inventory missing".into()))?
+        {
+            let rel = item["path"]
+                .as_str()
+                .ok_or_else(|| Error(7, "file path missing".into()))?;
+            match fs::symlink_metadata(root.join(rel)) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                _ => return store::fail(4, "declared file missing or replaced with symlink"),
+            }
+            let p = store::input_with_canon(root, root_canon, rel)
+                .map_err(|_| Error(4, "declared file missing".into()))?;
+            let norm = rel.strip_prefix("./").unwrap_or(rel);
+            let actual = match cache.and_then(|c| c.get(norm)) {
+                Some(h) => h.clone(),
+                None => store::hash_file_nofollow_with_buf(&p, buf)
+                    .map_err(|_| Error(4, "declared file missing".into()))?,
+            };
+            if actual != item["sha256"].as_str().unwrap_or("") {
+                return store::fail(4, "declared file changed");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_core(
+    root: &Path,
+    opts: Run,
+    capture_output: bool,
+    verify_return: bool,
+) -> (Result<Value>, String) {
     let mut captured_output = String::new();
     let res = (|| -> Result<Value> {
         let parser_mode = if opts.parser.is_empty() {
@@ -1645,15 +1637,13 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             return store::fail(2, "min_passed must be 1..=9007199254740991");
         }
         if opts.label.is_empty()
-            || opts.argv.is_empty()
-            || opts.argv[0].is_empty()
-            || opts.argv.iter().any(|s| s.contains('\0'))
             || opts.timeout == 0
             || opts.timeout > 86400
             || !["test", "check", "package"].contains(&opts.kind.as_str())
         {
             return store::fail(2, "invalid run options");
         }
+        store::validate_argv_slice(&opts.argv, 2, "invalid run options")?;
         if opts.kind == "test" && opts.tests.is_empty() {
             return store::fail(2, "test receipt requires --required-test");
         }
@@ -1687,14 +1677,23 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         {
             return store::fail(2, "junit_reports requires --parser junit or --parser auto");
         }
-        let tests = files(root, &opts.tests)?;
+        let root_canon = root.canonicalize()?;
+        let before_snap = store::inventory_detailed(root)?;
+        let tests = files_with_cache(
+            root,
+            &root_canon,
+            &opts.tests,
+            Some(&before_snap.regular_files),
+        )?;
         if opts.kind == "test" && tests.as_array().unwrap().is_empty() {
             return store::fail(2, "test inventory is empty");
         }
-        let artifacts = files(root, &opts.artifacts)?;
-        let before = store::inventory(root)?;
-        let before_digest = store::inventory_digest(&before)?;
-        let before_count = before.as_array().map_or(0, Vec::len);
+        let artifacts = files_with_cache(
+            root,
+            &root_canon,
+            &opts.artifacts,
+            Some(&before_snap.regular_files),
+        )?;
         let runtime_before = runtime(root, &opts.argv)?;
         let mut environment = json!({});
         for name in opts.env.iter().chain(["PATH".to_string()].iter()) {
@@ -1734,8 +1733,8 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         };
         let (exit, output, truncated) =
             execute_scrubbed(root, &opts.argv, opts.timeout, &opts.env)?;
-        captured_output = output.clone();
-        let stable = store::inventory(root)? == before
+        let after_snap = store::inventory_detailed(root)?;
+        let stable = after_snap.value == before_snap.value
             && runtime(root, &opts.argv)? == runtime_before
             && environment
                 .as_object()
@@ -1764,25 +1763,31 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
                 tests,
             )
         };
+        if capture_output {
+            captured_output = output;
+        }
         let passed = exit == Some(0) && stable && observed && !truncated;
-        let dependencies = files(
+        let dep_paths: Vec<String> = [
+            "Cargo.lock",
+            "core-native/Cargo.lock",
+            "package-lock.json",
+            "bun.lock",
+            "gradle.lockfile",
+        ]
+        .iter()
+        .filter(|p| root.join(p).is_file())
+        .map(ToString::to_string)
+        .collect();
+        let dependencies = files_with_cache(
             root,
-            &[
-                "Cargo.lock",
-                "core-native/Cargo.lock",
-                "package-lock.json",
-                "bun.lock",
-                "gradle.lockfile",
-            ]
-            .iter()
-            .filter(|p| root.join(p).is_file())
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
+            &root_canon,
+            &dep_paths,
+            Some(&after_snap.regular_files),
         )?;
         let mut manifest = json!({
             "command": opts.argv,
-            "inventory_sha256": before_digest.as_str(),
-            "inventory_count": before_count,
+            "inventory_sha256": before_snap.digest.as_str(),
+            "inventory_count": before_snap.count,
             "dependencies": dependencies,
             "environment": environment,
             "runtime": runtime_before,
@@ -1798,10 +1803,11 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
         if !effective_junit_reports.is_empty() {
             manifest["junit_reports"] = json!(effective_junit_reports);
         }
+        let alg = key.algorithm();
         let mut receipt = json!({
             "receipt_version": 3,
             "encoding": "kineti-canonical-v2",
-            "signature_algorithm": key.algorithm().as_str(),
+            "signature_algorithm": alg.as_str(),
             "run_id": store::nonce()?,
             "at": store::now(),
             "label": opts.label,
@@ -1809,7 +1815,7 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
             "exit_code": exit,
             "result_kind": opts.kind,
             "outcome": if passed { "passed" } else { "failed" },
-            "fingerprint": before_digest.as_str(),
+            "fingerprint": before_snap.digest.as_str(),
             "manifest": manifest,
             "verification": verification,
             "mutated_during_run": !stable,
@@ -1828,9 +1834,69 @@ fn run_core(root: &Path, opts: Run) -> (Result<Value>, String) {
                 ),
             ));
         }
+        if verify_return {
+            let mut verify_buf = vec![0u8; 65536];
+            verify_declared_files(
+                root,
+                &root_canon,
+                &[
+                    &receipt["manifest"]["dependencies"],
+                    &receipt["manifest"]["artifacts"],
+                    &receipt["verification"]["inventory"],
+                ],
+                Some(&after_snap.regular_files),
+                &mut verify_buf,
+            )?;
+            let is_test = opts.kind == "test";
+            return Ok(json!({
+                "status": if is_test { "fresh" } else { "operational" },
+                "signature_valid": true,
+                "signature_algorithm": alg.as_str(),
+                "pqc_signature": alg.is_pqc(),
+                "independent_test_execution": false,
+                "gate_authorized": is_test,
+                "receipt": receipt,
+            }));
+        }
         Ok(receipt)
     })();
     (res, captured_output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_verification_json(
+    parser: &str,
+    count_observed: bool,
+    status: &str,
+    allow_ignored: Option<bool>,
+    min_passed: Option<u64>,
+    parsed: Option<(u64, u64, u64)>,
+    junit_extra: Option<(&[Value], u64)>,
+    tests: Value,
+    output: &str,
+    truncated: bool,
+) -> Value {
+    let mut obj = json!({
+        "parser": parser,
+        "count_observed": count_observed,
+        "status": status,
+        "executed": parsed.and_then(|(p, f, _)| p.checked_add(f)),
+        "passed": parsed.map(|v| v.0),
+        "failed": parsed.map(|v| v.1),
+        "skipped": parsed.map(|v| v.2),
+        "inventory": tests,
+        "output_sha256": digest(output.as_bytes()),
+        "truncated": truncated,
+    });
+    if let Some(ai) = allow_ignored {
+        obj["allow_ignored"] = json!(ai);
+        obj["min_passed"] = json!(min_passed);
+    }
+    if let Some((reports, stale)) = junit_extra {
+        obj["junit_reports"] = json!(reports);
+        obj["stale_reports_skipped"] = json!(stale);
+    }
+    obj
 }
 
 /// Evaluate fresh JUnit XML report files read from disk after execution.
@@ -1848,22 +1914,18 @@ pub(crate) fn evaluate_junit_disk_output(
         parsed.is_some_and(|(p, f, s)| p >= min_passed && f == 0 && (s == 0 || allow_ignored));
     (
         observed,
-        json!({
-            "parser": "kineti-native-summary-v1",
-            "count_observed": parsed.is_some(),
-            "allow_ignored": allow_ignored,
-            "min_passed": effective_min_opt,
-            "status": if observed { "valid" } else { "unsupported" },
-            "executed": parsed.and_then(|(p, f, _)| p.checked_add(f)),
-            "passed": parsed.map(|v| v.0),
-            "failed": parsed.map(|v| v.1),
-            "skipped": parsed.map(|v| v.2),
-            "junit_reports": eval.parsed_reports,
-            "stale_reports_skipped": eval.stale_reports_skipped,
-            "inventory": tests,
-            "output_sha256": digest(output.as_bytes()),
-            "truncated": truncated,
-        }),
+        build_verification_json(
+            "kineti-native-summary-v1",
+            parsed.is_some(),
+            if observed { "valid" } else { "unsupported" },
+            Some(allow_ignored),
+            effective_min_opt,
+            parsed,
+            Some((&eval.parsed_reports, eval.stale_reports_skipped)),
+            tests,
+            output,
+            truncated,
+        ),
     )
 }
 
@@ -1880,18 +1942,18 @@ pub(crate) fn evaluate_test_output(
     if kind == "test" && parser_mode == "exit-code" {
         (
             true,
-            json!({
-                "parser": "kineti-exit-code-v1",
-                "count_observed": false,
-                "status": "valid",
-                "executed": Value::Null,
-                "passed": Value::Null,
-                "failed": Value::Null,
-                "skipped": Value::Null,
-                "inventory": tests,
-                "output_sha256": digest(output.as_bytes()),
-                "truncated": truncated,
-            }),
+            build_verification_json(
+                "kineti-exit-code-v1",
+                false,
+                "valid",
+                None,
+                None,
+                None,
+                None,
+                tests,
+                output,
+                truncated,
+            ),
         )
     } else {
         let parsed = summary(output, parser_mode);
@@ -1901,46 +1963,129 @@ pub(crate) fn evaluate_test_output(
                 .is_some_and(|(p, f, s)| p >= min_passed && f == 0 && (s == 0 || allow_ignored));
         (
             observed,
-            json!({
-                "parser": "kineti-native-summary-v1",
-                "count_observed": kind == "test" && parsed.is_some(),
-                "allow_ignored": allow_ignored,
-                "min_passed": effective_min_opt,
-                "status": if observed { "valid" } else { "unsupported" },
-                "executed": parsed.and_then(|(p, f, _)| p.checked_add(f)),
-                "passed": parsed.map(|v| v.0),
-                "failed": parsed.map(|v| v.1),
-                "skipped": parsed.map(|v| v.2),
-                "inventory": tests,
-                "output_sha256": digest(output.as_bytes()),
-                "truncated": truncated,
-            }),
+            build_verification_json(
+                "kineti-native-summary-v1",
+                kind == "test" && parsed.is_some(),
+                if observed { "valid" } else { "unsupported" },
+                Some(allow_ignored),
+                effective_min_opt,
+                parsed,
+                None,
+                tests,
+                output,
+                truncated,
+            ),
         )
+    }
+}
+
+/// Reusable single-load context for read-only receipt verification across multiple labels.
+/// Must be dropped before any command execution or workspace mutation.
+pub(crate) struct CheckContext {
+    root: PathBuf,
+    root_canon: PathBuf,
+    policy_override: Option<Value>,
+    require_pqc: bool,
+    trusted: Option<(String, Option<crypto::PublicKey>)>,
+    records: Vec<Value>,
+    inventory: Option<store::InventorySnapshot>,
+    env_cache: BTreeMap<String, String>,
+    runtime_cache: BTreeMap<Vec<String>, Value>,
+    configured_cache: BTreeMap<(String, bool), Option<Value>>,
+    hash_buf: Vec<u8>,
+}
+
+impl CheckContext {
+    /// Load state, PQC requirement, and `evidence.jsonl` once for read-only verification.
+    pub(crate) fn load(
+        root: &Path,
+        policy_override: Option<&Value>,
+        require_pqc_flag: bool,
+    ) -> Result<Self> {
+        store::state(root)?;
+        let require_pqc = require_pqc_flag
+            || match policy_override {
+                Some(policy) => crypto::policy_require_pqc_signatures(policy)?,
+                None => crypto::configured_require_pqc_signatures(root)?,
+            };
+        let records = {
+            let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
+            store::lines(&root.join(".kineti/evidence.jsonl"))?
+        };
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_canon: root.canonicalize()?,
+            policy_override: policy_override.cloned(),
+            require_pqc,
+            trusted: None,
+            records,
+            inventory: None,
+            env_cache: BTreeMap::new(),
+            runtime_cache: BTreeMap::new(),
+            configured_cache: BTreeMap::new(),
+            hash_buf: vec![0u8; 65536],
+        })
+    }
+
+    fn load_trusted(&mut self) -> Result<(&str, Option<&crypto::PublicKey>)> {
+        if self.trusted.is_none() {
+            let trusted_path = self.root.join(".kineti/evidence-issuer.pem");
+            store::safe_destination(&trusted_path)?;
+            let pem = store::read_text_nofollow(&trusted_path).map_err(|e| {
+                if e.0 == 3 {
+                    e
+                } else {
+                    Error(7, "trusted issuer missing".into())
+                }
+            })?;
+            let pk = crypto::PublicKey::parse_spki_pem(&pem).ok();
+            self.trusted = Some((pem, pk));
+        }
+        let (pem, pk) = self.trusted.as_ref().expect("trusted issuer loaded");
+        Ok((pem.as_str(), pk.as_ref()))
+    }
+
+    fn ensure_inventory(&mut self) -> Result<&store::InventorySnapshot> {
+        if self.inventory.is_none() {
+            self.inventory = Some(store::inventory_detailed(&self.root)?);
+        }
+        Ok(self.inventory.as_ref().expect("inventory loaded"))
+    }
+
+    fn cached_runtime(&mut self, argv: &[String]) -> Result<&Value> {
+        if !self.runtime_cache.contains_key(argv) {
+            let v = runtime(&self.root, argv)?;
+            self.runtime_cache.insert(argv.to_vec(), v);
+        }
+        Ok(&self.runtime_cache[argv])
+    }
+
+    fn cached_env_digest(&mut self, key: &str) -> Result<&str> {
+        if !self.env_cache.contains_key(key) {
+            let d = env_digest(key)?;
+            self.env_cache.insert(key.to_owned(), d);
+        }
+        Ok(self.env_cache[key].as_str())
+    }
+
+    fn cached_configured(&mut self, label: &str, is_test: bool) -> Result<Option<&Value>> {
+        let key = (label.to_owned(), is_test);
+        if !self.configured_cache.contains_key(&key) {
+            let v = match self.policy_override {
+                Some(ref policy) => {
+                    crate::gate::configured_from_config(&self.root, policy, label, is_test)?
+                }
+                None => crate::gate::configured(&self.root, label, is_test)?,
+            };
+            self.configured_cache.insert(key.clone(), v);
+        }
+        Ok(self.configured_cache[&key].as_ref())
     }
 }
 
 /// Signature and freshness are separate. Legacy evidence remains readable without upgraded authority.
 pub fn check(root: &Path, label: &str, max_age: u64, expected: Option<&Value>) -> Result<Value> {
     check_kind(root, label, max_age, expected, false)
-}
-/// Check a test receipt against an explicit base-branch policy with optional CLI `--require-pqc-signatures`.
-pub(crate) fn check_with_policy_and_pqc(
-    root: &Path,
-    label: &str,
-    max_age: u64,
-    expected: Option<&Value>,
-    policy: &Value,
-    require_pqc: bool,
-) -> Result<Value> {
-    check_internal(
-        root,
-        label,
-        max_age,
-        expected,
-        false,
-        Some(policy),
-        require_pqc,
-    )
 }
 
 /// Enforce 5-part receipt reuse binding:
@@ -1994,21 +2139,43 @@ pub(crate) fn can_reuse_receipt_with_pqc(
     allow_local_reuse: bool,
     require_pqc: bool,
 ) -> Result<Option<Value>> {
-    let checked = match check_with_policy_and_pqc(
-        root,
+    let mut ctx = CheckContext::load(root, Some(base_policy), require_pqc)?;
+    can_reuse_receipt_with_context(
+        &mut ctx,
         label,
+        expected_argv,
         max_age,
-        Some(expected_argv),
         base_policy,
-        require_pqc,
-    ) {
+        base_policy_sha256,
+        head_sha,
+        expected_profile,
+        trusted_producer_keys,
+        allow_local_reuse,
+    )
+}
+
+/// Enforce 5-part receipt reuse binding reusing an already-loaded `CheckContext`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_reuse_receipt_with_context(
+    ctx: &mut CheckContext,
+    label: &str,
+    expected_argv: &Value,
+    max_age: u64,
+    base_policy: &Value,
+    base_policy_sha256: &str,
+    head_sha: Option<&str>,
+    expected_profile: &str,
+    trusted_producer_keys: &[String],
+    allow_local_reuse: bool,
+) -> Result<Option<Value>> {
+    let checked = match check_with_context(ctx, label, max_age, Some(expected_argv), false) {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
     let receipt = &checked["receipt"];
     let manifest = &receipt["manifest"];
 
-    // 1. Exact code binding (`head_sha` when known; `inventory_sha256` already checked by `check_with_policy`).
+    // 1. Exact code binding (`head_sha` when known; `inventory_sha256` already checked by `check_with_context`).
     if let Some(expected_head) = head_sha {
         if manifest["head_sha"].as_str() != Some(expected_head) {
             return Ok(None);
@@ -2037,7 +2204,7 @@ pub(crate) fn can_reuse_receipt_with_pqc(
         return Ok(None);
     }
 
-    // 3. Exact command binding (`manifest.command == expected_argv`, already verified by `check_with_policy`).
+    // 3. Exact command binding (`manifest.command == expected_argv`, already verified by `check_with_context`).
     if &manifest["command"] != expected_argv {
         return Ok(None);
     }
@@ -2128,54 +2295,64 @@ fn check_internal(
     if max_age == 0 || max_age > 5_256_000 {
         return store::fail(2, "receipt age must be 1..5256000 minutes");
     }
-    store::state(root)?;
-    let require_pqc = require_pqc_flag
-        || match policy_override {
-            Some(policy) => crypto::policy_require_pqc_signatures(policy)?,
-            None => crypto::configured_require_pqc_signatures(root)?,
-        };
-    let records = {
-        let _lock = Lock::take(&root.join(".kineti/evidence.lock"))?;
-        store::lines(&root.join(".kineti/evidence.jsonl"))?
-    };
-    let r = records
+    let mut ctx = CheckContext::load(root, policy_override, require_pqc_flag)?;
+    check_with_context(&mut ctx, label, max_age, expected, operational)
+}
+
+/// Verify a receipt label using a pre-loaded read-only `CheckContext`.
+pub(crate) fn check_with_context(
+    ctx: &mut CheckContext,
+    label: &str,
+    max_age: u64,
+    expected: Option<&Value>,
+    operational: bool,
+) -> Result<Value> {
+    if max_age == 0 || max_age > 5_256_000 {
+        return store::fail(2, "receipt age must be 1..5256000 minutes");
+    }
+    let r = ctx
+        .records
         .iter()
         .rev()
         .find(|v| v["label"] == label)
+        .cloned()
         .ok_or_else(|| Error(5, format!("missing evidence: {label}")))?;
-    let trusted_path = root.join(".kineti/evidence-issuer.pem");
-    store::safe_destination(&trusted_path)?;
-    let trusted = store::read_text_nofollow(&trusted_path).map_err(|e| {
-        if e.0 == 3 {
-            e
-        } else {
-            Error(7, "trusted issuer missing".into())
-        }
-    })?;
-    let verified_alg = if r.get("encoding").is_none() {
-        if !verify_legacy(r, &trusted) {
-            return store::fail(7, "altered or untrusted receipt");
-        }
-        if require_pqc {
-            return store::fail(
-                7,
-                "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
-            );
-        }
-        return store::fail(6,"legacy signature is valid; exact legacy runtime/parser freshness is unsupported by this native installation, so it cannot authorize CI");
-    } else {
-        if r["receipt_version"] != 3 || r["encoding"] != "kineti-canonical-v2" {
-            return store::fail(7, "altered or untrusted receipt");
-        }
-        match crypto::verify_canonical_v2_detailed(r, &trusted, VerifyPolicy { require_pqc }) {
-            Ok(alg) => alg,
-            Err("pqc_required") => {
+    let require_pqc = ctx.require_pqc;
+    let verified_alg = {
+        let (trusted, trusted_key) = ctx.load_trusted()?;
+        if r.get("encoding").is_none() {
+            if !verify_legacy(&r, trusted) {
+                return store::fail(7, "altered or untrusted receipt");
+            }
+            if require_pqc {
                 return store::fail(
                     7,
                     "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
                 );
             }
-            Err(_) => return store::fail(7, "altered or untrusted receipt"),
+            return store::fail(6,"legacy signature is valid; exact legacy runtime/parser freshness is unsupported by this native installation, so it cannot authorize CI");
+        } else {
+            if r["receipt_version"] != 3 || r["encoding"] != "kineti-canonical-v2" {
+                return store::fail(7, "altered or untrusted receipt");
+            }
+            let Some(pk) = trusted_key else {
+                return store::fail(7, "altered or untrusted receipt");
+            };
+            match crypto::verify_canonical_v2_with_key(
+                &r,
+                pk,
+                trusted,
+                VerifyPolicy { require_pqc },
+            ) {
+                Ok(alg) => alg,
+                Err("pqc_required") => {
+                    return store::fail(
+                        7,
+                        "legacy Ed25519 signature rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
+                    );
+                }
+                Err(_) => return store::fail(7, "altered or untrusted receipt"),
+            }
         }
     };
     let at_ns = store::parse_rfc3339_unix_nanos(
@@ -2207,19 +2384,20 @@ fn check_internal(
             return store::fail(7, "receipt does not record supported passing test evidence");
         }
         let parser_name = r["verification"]["parser"].as_str().unwrap_or("");
-        let (gate_min, gate_parser, gate_junit_reports) = if let Some(policy) = policy_override {
-            (
-                crate::gate::parse_min_passed_value(policy, label)?,
-                parse_policy_parser(policy, label)?,
-                parse_policy_junit_reports(policy, label)?,
-            )
-        } else {
-            (
-                configured_min_passed(root, label)?,
-                configured_parser(root, label)?,
-                configured_junit_reports(root, label)?,
-            )
-        };
+        let (gate_min, gate_parser, gate_junit_reports) =
+            if let Some(ref policy) = ctx.policy_override {
+                (
+                    crate::gate::parse_min_passed_value(policy, label)?,
+                    parse_policy_parser(policy, label)?,
+                    parse_policy_junit_reports(policy, label)?,
+                )
+            } else {
+                (
+                    configured_min_passed(&ctx.root, label)?,
+                    configured_parser(&ctx.root, label)?,
+                    configured_junit_reports(&ctx.root, label)?,
+                )
+            };
         match parser_name {
             "kineti-native-summary-v1" => {
                 let allow_ignored = r["verification"]
@@ -2274,12 +2452,12 @@ fn check_internal(
                 .ok_or_else(|| Error(7, "command argument invalid".into()))
         })
         .collect::<Result<Vec<_>>>()?;
-    let configured = if expected.is_none() {
-        crate::gate::configured(root, label, is_test)?
+    let configured_owned = if expected.is_none() {
+        ctx.cached_configured(label, is_test)?.cloned()
     } else {
         None
     };
-    let expected = expected.or(configured.as_ref());
+    let expected = expected.or(configured_owned.as_ref());
     if argv.is_empty()
         || argv[0].is_empty()
         || argv.iter().any(|s| s.contains('\0'))
@@ -2287,61 +2465,49 @@ fn check_internal(
     {
         return store::fail(7, "command does not match required exact argv");
     }
-    let current_inventory = store::inventory(root)?;
-    let inventory_matches = if let Some(expected_digest) = m.get("inventory_sha256") {
-        let expected_digest = expected_digest
-            .as_str()
-            .ok_or_else(|| Error(7, "inventory_sha256 invalid".into()))?;
-        if r["fingerprint"].as_str() != Some(expected_digest) {
-            return store::fail(7, "receipt fingerprint mismatch");
+    let inventory_matches = {
+        let snap = ctx.ensure_inventory()?;
+        if let Some(expected_digest) = m.get("inventory_sha256") {
+            let expected_digest = expected_digest
+                .as_str()
+                .ok_or_else(|| Error(7, "inventory_sha256 invalid".into()))?;
+            if r["fingerprint"].as_str() != Some(expected_digest) {
+                return store::fail(7, "receipt fingerprint mismatch");
+            }
+            let count_matches = match m.get("inventory_count") {
+                Some(c) => c.as_u64() == Some(snap.count as u64),
+                None => true,
+            };
+            snap.digest == expected_digest && count_matches
+        } else if let Some(expected_inputs) = m.get("inputs") {
+            &snap.value == expected_inputs
+        } else {
+            return store::fail(7, "manifest inventory missing");
         }
-        let current_digest = store::inventory_digest(&current_inventory)?;
-        let count_matches = match m.get("inventory_count") {
-            Some(c) => c.as_u64() == Some(current_inventory.as_array().map_or(0, Vec::len) as u64),
-            None => true,
-        };
-        current_digest == expected_digest && count_matches
-    } else if let Some(expected_inputs) = m.get("inputs") {
-        &current_inventory == expected_inputs
-    } else {
-        return store::fail(7, "manifest inventory missing");
     };
-    if !inventory_matches || runtime(root, &argv)? != m["runtime"] {
+    if !inventory_matches || ctx.cached_runtime(&argv)? != &m["runtime"] {
         return store::fail(4, "inputs or runtime changed");
     }
     for (k, v) in m["environment"]
         .as_object()
         .ok_or_else(|| Error(7, "environment missing".into()))?
     {
-        if env_digest(k)? != v.as_str().unwrap_or("") {
+        if ctx.cached_env_digest(k)? != v.as_str().unwrap_or("") {
             return store::fail(4, format!("environment changed: {k}"));
         }
     }
-    for list in [
-        &m["dependencies"],
-        &m["artifacts"],
-        &r["verification"]["inventory"],
-    ] {
-        for item in list
-            .as_array()
-            .ok_or_else(|| Error(7, "file inventory missing".into()))?
-        {
-            let rel = item["path"]
-                .as_str()
-                .ok_or_else(|| Error(7, "file path missing".into()))?;
-            match fs::symlink_metadata(root.join(rel)) {
-                Ok(meta) if !meta.file_type().is_symlink() => {}
-                _ => return store::fail(4, "declared file missing or replaced with symlink"),
-            }
-            let p =
-                store::input(root, rel).map_err(|_| Error(4, "declared file missing".into()))?;
-            let actual = store::hash_file_nofollow(&p)
-                .map_err(|_| Error(4, "declared file missing".into()))?;
-            if actual != item["sha256"].as_str().unwrap_or("") {
-                return store::fail(4, "declared file changed");
-            }
-        }
-    }
+    let regular_files = ctx.inventory.as_ref().map(|s| &s.regular_files);
+    verify_declared_files(
+        &ctx.root,
+        &ctx.root_canon,
+        &[
+            &m["dependencies"],
+            &m["artifacts"],
+            &r["verification"]["inventory"],
+        ],
+        regular_files,
+        &mut ctx.hash_buf,
+    )?;
     Ok(json!({
         "status": if is_test { "fresh" } else { "operational" },
         "signature_valid": true,
@@ -2546,19 +2712,18 @@ mod supervision_tests {
     use super::*;
     use std::{io::Write, os::fd::AsRawFd, sync::mpsc};
 
-    struct Fixture(PathBuf);
+    use crate::test_util::TestFixture;
+
+    struct Fixture(TestFixture);
     impl Fixture {
         fn new() -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/runner-tests")
-                .join(&store::nonce().unwrap()[..12]);
-            fs::create_dir_all(root.join(".kineti")).unwrap();
-            Self(root.canonicalize().unwrap())
+            Self(TestFixture::with_runner_dir())
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    impl std::ops::Deref for Fixture {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0 .0
         }
     }
     fn shell(root: &Path, text: &str, timeout: u64) -> (Option<i32>, String, bool) {
@@ -3269,26 +3434,25 @@ mod supervision_tests {
 mod parser_and_signing_tests {
     use super::*;
 
-    struct Fixture(PathBuf);
+    use crate::test_util::TestFixture;
+
+    struct Fixture(TestFixture);
     impl Fixture {
         fn new() -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/runner-tests")
-                .join(&store::nonce().unwrap()[..12]);
-            fs::create_dir_all(root.join(".kineti")).unwrap();
-            let root = root.canonicalize().unwrap();
+            let fx = TestFixture::with_runner_dir();
             store::write(
-                &root.join(".kineti/state.json"),
+                &fx.0.join(".kineti/state.json"),
                 &json!({"root_goal": "Receipt parser and signing test"}),
             )
             .unwrap();
-            fs::write(root.join("test.txt"), "fixture").unwrap();
-            Self(root)
+            fx.write("test.txt", "fixture");
+            Self(fx)
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    impl std::ops::Deref for Fixture {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0 .0
         }
     }
 
@@ -3863,5 +4027,61 @@ FAIL\texample.com/pkg\t0.02s\n";
         assert_eq!(xml_attr_u64(r#"tests="abc""#, "tests"), None);
         assert_eq!(xml_attr_u64(r#"tests="12"#, "tests"), None);
         assert_eq!(xml_attr_u64(r#"name="x""#, "tests"), None);
+    }
+
+    #[test]
+    fn check_context_detects_symlink_gitignored_fallback_and_mutation_after_reload() {
+        let f = Fixture::new();
+        f.0.write(".gitignore", ".kineti/\nignored.txt\n");
+        f.0.write("ignored.txt", "v1\n");
+        f.0.git(&["init", "-b", "main"]);
+        f.0.commit("init");
+
+        run(
+            &f.0,
+            Run {
+                label: "ctx".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '1 pass\\n0 fail\\n'".into(),
+                ],
+                tests: vec!["test.txt".into(), "ignored.txt".into()],
+                timeout: 10,
+                kind: "test".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut ctx = CheckContext::load(&f.0, None, false).unwrap();
+        let ok = check_with_context(&mut ctx, "ctx", 60, None, false).unwrap();
+        assert_eq!(ok["status"], "fresh");
+        assert!(ctx
+            .inventory
+            .as_ref()
+            .unwrap()
+            .regular_files
+            .contains_key("test.txt"));
+        assert!(!ctx
+            .inventory
+            .as_ref()
+            .unwrap()
+            .regular_files
+            .contains_key("ignored.txt"));
+
+        // Mutating a gitignored declared file is caught once CheckContext is reloaded.
+        f.0.write("ignored.txt", "v2\n");
+        let mut reloaded = CheckContext::load(&f.0, None, false).unwrap();
+        let err = check_with_context(&mut reloaded, "ctx", 60, None, false).unwrap_err();
+        assert_eq!(err.0, 4);
+
+        // Replacing a tracked declared file with a symlink pointing to identical bytes is rejected.
+        f.0.write("ignored.txt", "v1\n");
+        f.0.write("real_copy.txt", "fixture");
+        fs::remove_file(f.0.join("test.txt")).unwrap();
+        std::os::unix::fs::symlink(f.0.join("real_copy.txt"), f.0.join("test.txt")).unwrap();
+        let mut after_link = CheckContext::load(&f.0, None, false).unwrap();
+        assert!(check_with_context(&mut after_link, "ctx", 60, None, false).is_err());
     }
 }

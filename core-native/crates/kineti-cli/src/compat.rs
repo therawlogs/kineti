@@ -1,17 +1,30 @@
 //! Original JavaScript signing bytes and the distinct native canonical encoding.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// Lowercase hexadecimal encoder using a static lookup table.
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+/// RFC 8410 Ed25519 SubjectPublicKeyInfo DER prefix (OID 1.3.101.112).
+pub(crate) const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Append lowercase hexadecimal bytes directly into `out` using a static lookup table.
+pub(crate) fn hex_into(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    out.reserve(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
+}
+
+/// Lowercase hexadecimal encoder using a static lookup table.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    hex_into(bytes, &mut out);
     out
 }
 
@@ -20,10 +33,11 @@ pub fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex_encode(&Sha256::digest(bytes.as_ref()))
 }
 
-fn js_number(n: &serde_json::Number) -> String {
+fn push_js_number(n: &serde_json::Number, out: &mut String) {
     let x = n.as_f64().expect("JSON number");
     if x == 0.0 {
-        return "0".into();
+        out.push('0');
+        return;
     }
     let negative = x < 0.0;
     let raw = x.abs().to_string();
@@ -40,71 +54,88 @@ fn js_number(n: &serde_json::Number) -> String {
     while digits.ends_with('0') && digits.len() > 1 {
         digits.pop();
     }
-    let sign = if negative { "-" } else { "" };
+    if negative {
+        out.push('-');
+    }
     if point > 21 || point <= -6 {
         let exp = point - 1;
-        let frac = if digits.len() > 1 {
-            format!(".{}", &digits[1..])
-        } else {
-            String::new()
-        };
-        format!(
-            "{sign}{}{frac}e{}{exp}",
-            &digits[..1],
-            if exp >= 0 { "+" } else { "" }
-        )
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
     } else if point <= 0 {
-        format!("{sign}0.{}{}", "0".repeat((-point) as usize), digits)
+        out.push_str("0.");
+        for _ in 0..(-point) {
+            out.push('0');
+        }
+        out.push_str(&digits);
     } else if point as usize >= digits.len() {
-        format!(
-            "{sign}{digits}{}",
-            "0".repeat(point as usize - digits.len())
-        )
+        out.push_str(&digits);
+        for _ in 0..(point as usize - digits.len()) {
+            out.push('0');
+        }
     } else {
-        format!(
-            "{sign}{}.{}",
-            &digits[..point as usize],
-            &digits[point as usize..]
-        )
+        out.push_str(&digits[..point as usize]);
+        out.push('.');
+        out.push_str(&digits[point as usize..]);
+    }
+}
+
+fn push_json_str(s: &str, out: &mut String) {
+    out.push_str(&serde_json::to_string(s).expect("JSON string"));
+}
+
+fn write_legacy_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Number(n) => push_js_number(n, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_legacy_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_cached_key(|(k, _)| {
+                match k
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n != u32::MAX && n.to_string() == **k)
+                {
+                    Some(idx) => (0u8, idx),
+                    None => (1u8, 0u32),
+                }
+            });
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_str(k, out);
+                out.push(':');
+                write_legacy_json(v, out);
+            }
+            out.push('}');
+        }
+        _ => out.push_str(&serde_json::to_string(value).expect("JSON")),
     }
 }
 
 /// Reproduce JSON.stringify property order and number spelling, not sorted JSON.
 pub fn legacy_json(value: &Value) -> String {
-    match value {
-        Value::Number(n) => js_number(n),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(legacy_json).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(map) => {
-            let index = |key: &str| {
-                key.parse::<u32>()
-                    .ok()
-                    .filter(|n| *n != u32::MAX && n.to_string() == key)
-            };
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| match (index(a), index(b)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            });
-            format!(
-                "{{{}}}",
-                entries
-                    .iter()
-                    .map(|(k, v)| format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        legacy_json(v)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        _ => serde_json::to_string(value).expect("JSON"),
-    }
+    let mut out = String::with_capacity(64);
+    write_legacy_json(value, &mut out);
+    out
 }
 
 /// Remove only the signature; retain original insertion ordering.
@@ -147,52 +178,95 @@ pub fn public_key(pem: &str) -> Result<VerifyingKey, String> {
     let der = STANDARD
         .decode(body.split_whitespace().collect::<String>())
         .map_err(|e| e.to_string())?;
-    if der.len() != 44 || der[..12] != [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0] {
+    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
         return Err("not an Ed25519 SPKI key".into());
     }
     VerifyingKey::from_bytes(der[12..].try_into().unwrap()).map_err(|e| e.to_string())
 }
 
+fn write_canonical(
+    v: &Value,
+    depth: usize,
+    skip_top_key: Option<&str>,
+    out: &mut String,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Err("JSON nesting limit exceeded".into());
+    }
+    match v {
+        Value::Null => out.push_str("[\"null\"]"),
+        Value::Bool(b) => {
+            out.push_str(if *b {
+                "[\"bool\",true]"
+            } else {
+                "[\"bool\",false]"
+            });
+        }
+        Value::String(s) => {
+            out.push_str("[\"string\",\"");
+            hex_into(s.as_bytes(), out);
+            out.push_str("\"]");
+        }
+        Value::Number(n) => {
+            let mut x = n.as_f64().ok_or("invalid number")?;
+            if !x.is_finite() || (x.fract() == 0.0 && x.abs() > 9_007_199_254_740_991.0) {
+                return Err("unsafe JSON number".into());
+            }
+            if x == 0.0 {
+                x = 0.0;
+            }
+            out.push_str("[\"f64\",\"");
+            hex_into(&x.to_bits().to_be_bytes(), out);
+            out.push_str("\"]");
+        }
+        Value::Array(a) => {
+            out.push_str("[\"array\",[");
+            for (i, item) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, depth + 1, None, out)?;
+            }
+            out.push_str("]]");
+        }
+        Value::Object(m) => {
+            let mut entries: Vec<_> = m
+                .iter()
+                .filter(|(k, _)| skip_top_key.is_none_or(|skip| k.as_str() != skip))
+                .collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push_str("[\"object\",[");
+            for (i, (k, val)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("[\"");
+                hex_into(k.as_bytes(), out);
+                out.push_str("\",");
+                write_canonical(val, depth + 1, None, out)?;
+                out.push(']');
+            }
+            out.push_str("]]");
+        }
+    }
+    Ok(())
+}
+
+/// Stream `kineti-canonical-v2` directly into one buffer, optionally omitting one top-level key.
+pub(crate) fn canonical_excluding(
+    value: &Value,
+    skip_top_key: Option<&str>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(256);
+    out.push_str("[\"kineti-canonical-v2\",");
+    write_canonical(value, 0, skip_top_key, &mut out)?;
+    out.push(']');
+    Ok(out)
+}
+
 /// kineti-canonical-v2 typed ASCII tree; mirrors the existing cross-language code.
 pub fn canonical(value: &Value) -> Result<String, String> {
-    fn encode(v: &Value, depth: usize) -> Result<Value, String> {
-        if depth > 128 {
-            return Err("JSON nesting limit exceeded".into());
-        }
-        Ok(match v {
-            Value::Null => json!(["null"]),
-            Value::Bool(b) => json!(["bool", b]),
-            Value::String(s) => json!(["string", hex_encode(s.as_bytes())]),
-            Value::Number(n) => {
-                let mut x = n.as_f64().ok_or("invalid number")?;
-                if !x.is_finite() || (x.fract() == 0.0 && x.abs() > 9_007_199_254_740_991.0) {
-                    return Err("unsafe JSON number".into());
-                }
-                if x == 0.0 {
-                    x = 0.0;
-                }
-                json!(["f64", format!("{:016x}", x.to_bits())])
-            }
-            Value::Array(a) => json!([
-                "array",
-                a.iter()
-                    .map(|v| encode(v, depth + 1))
-                    .collect::<Result<Vec<_>, _>>()?
-            ]),
-            Value::Object(m) => {
-                let mut entries: Vec<_> = m.iter().collect();
-                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-                json!([
-                    "object",
-                    entries
-                        .iter()
-                        .map(|(k, v)| Ok(json!([hex_encode(k.as_bytes()), encode(v, depth + 1)?])))
-                        .collect::<Result<Vec<Value>, String>>()?
-                ])
-            }
-        })
-    }
-    Ok(json!(["kineti-canonical-v2", encode(value, 0)?]).to_string())
+    canonical_excluding(value, None)
 }
 
 #[cfg(test)]

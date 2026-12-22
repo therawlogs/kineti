@@ -171,11 +171,7 @@ pub fn validate_sandbox_image(image: &str) -> Result<()> {
     {
         return store::fail(2, "invalid sandbox image repository name");
     }
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !store::is_hex_sha(hex, false) {
         return store::fail(
             2,
             "sandbox image digest must be exactly 64 lowercase hexadecimal characters",
@@ -214,15 +210,7 @@ pub struct MaterializedTree {
 }
 
 fn run_git_cmd(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| Error(3, format!("failed to invoke git: {e}")))
+    store::run_git(root, args)
 }
 
 pub(crate) fn validate_tree_rel_path(path: &str) -> Result<PathBuf> {
@@ -494,13 +482,9 @@ pub struct SandboxExecResult {
     pub container_cleaned: bool,
 }
 
-fn docker_rm_container(docker_bin: &str, container_name: &str) -> Result<()> {
+fn docker_cmd(docker_bin: &str) -> Command {
     let mut cmd = Command::new(docker_bin);
-    cmd.args(["rm", "-f", container_name])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.env_clear().stdin(Stdio::null());
     for key in [
         "PATH",
         "HOME",
@@ -512,12 +496,46 @@ fn docker_rm_container(docker_bin: &str, container_name: &str) -> Result<()> {
             cmd.env(key, v);
         }
     }
-    let out = cmd.output().map_err(|e| {
-        Error(
-            3,
-            format!("failed to run docker rm -f {container_name}: {e}"),
-        )
-    })?;
+    cmd
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut pipe: Option<R>,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        if let Some(ref mut r) = pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let rem = MAX_SANDBOX_OUTPUT_BYTES.saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+                if n > rem {
+                    truncated = true;
+                }
+            }
+        }
+        (buf, truncated)
+    })
+}
+
+fn docker_rm_container(docker_bin: &str, container_name: &str) -> Result<()> {
+    let out = docker_cmd(docker_bin)
+        .args(["rm", "-f", container_name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            Error(
+                3,
+                format!("failed to run docker rm -f {container_name}: {e}"),
+            )
+        })?;
     if out.status.success() {
         return Ok(());
     }
@@ -533,24 +551,11 @@ fn docker_rm_container(docker_bin: &str, container_name: &str) -> Result<()> {
 }
 
 fn docker_kill_container(docker_bin: &str, container_name: &str) {
-    let mut cmd = Command::new(docker_bin);
-    cmd.args(["kill", container_name])
-        .env_clear()
-        .stdin(Stdio::null())
+    let _ = docker_cmd(docker_bin)
+        .args(["kill", container_name])
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for key in [
-        "PATH",
-        "HOME",
-        "DOCKER_HOST",
-        "DOCKER_CONFIG",
-        "XDG_RUNTIME_DIR",
-    ] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
-    }
-    let _ = cmd.status();
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn append_cleanup_log(root: &Path, record: &Value) {
@@ -589,12 +594,11 @@ pub fn run_command_in_docker(
     argv: &[String],
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<SandboxExecResult> {
-    if argv.is_empty() || argv[0].is_empty() || argv.iter().any(|s| s.contains('\0')) {
-        return store::fail(
-            2,
-            "sandbox command must be a nonempty argv without NUL bytes",
-        );
-    }
+    store::validate_argv_slice(
+        argv,
+        2,
+        "sandbox command must be a nonempty argv without NUL bytes",
+    )?;
     validate_sandbox_image(&cfg.image)?;
 
     let run_id = store::nonce()?;
@@ -624,7 +628,8 @@ pub fn run_command_in_docker(
         }),
     );
 
-    let mut cmd = Command::new(docker_bin);
+    // Pass only minimal docker-client host variables (never GITHUB_TOKEN / AWS_* / API keys).
+    let mut cmd = docker_cmd(docker_bin);
     cmd.args([
         "run",
         "--rm",
@@ -664,24 +669,9 @@ pub fn run_command_in_docker(
     ])
     .args(argv)
     .current_dir(root)
-    .env_clear()
     .process_group(0)
-    .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-
-    // Pass only minimal docker-client host variables (never GITHUB_TOKEN / AWS_* / API keys).
-    for key in [
-        "PATH",
-        "HOME",
-        "DOCKER_HOST",
-        "DOCKER_CONFIG",
-        "XDG_RUNTIME_DIR",
-    ] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
-    }
 
     let mut child = cmd.spawn().map_err(|e| {
         Error(
@@ -690,49 +680,8 @@ pub fn run_command_in_docker(
         )
     })?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
-        let mut buf = Vec::new();
-        let mut truncated = false;
-        if let Some(ref mut pipe) = stdout_pipe {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let rem = MAX_SANDBOX_OUTPUT_BYTES.saturating_sub(buf.len());
-                if rem > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(rem)]);
-                }
-                if n > rem {
-                    truncated = true;
-                }
-            }
-        }
-        (buf, truncated)
-    });
-    let err_reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
-        let mut buf = Vec::new();
-        let mut truncated = false;
-        if let Some(ref mut pipe) = stderr_pipe {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let rem = MAX_SANDBOX_OUTPUT_BYTES.saturating_sub(buf.len());
-                if rem > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(rem)]);
-                }
-                if n > rem {
-                    truncated = true;
-                }
-            }
-        }
-        (buf, truncated)
-    });
+    let out_reader = spawn_bounded_pipe_reader(child.stdout.take());
+    let err_reader = spawn_bounded_pipe_reader(child.stderr.take());
 
     let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds);
     let mut timed_out = false;
@@ -872,30 +821,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestFixture;
 
-    fn temp_repo() -> PathBuf {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.kineti/native-gate-tests")
-            .join(store::nonce().unwrap());
-        fs::create_dir_all(&p).unwrap();
-        p.canonicalize().unwrap()
-    }
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    fn temp_repo() -> TestFixture {
+        TestFixture::new()
     }
 
     #[test]
@@ -929,29 +858,20 @@ mod tests {
     #[test]
     fn materialize_verified_tree_ignores_export_ignore_and_export_subst_and_excludes_dot_git() {
         let dir = temp_repo();
-        git(&dir, &["init", "-b", "main"]);
-        git(&dir, &["config", "user.name", "Kineti Test"]);
-        git(&dir, &["config", "user.email", "test@kineti.invalid"]);
+        dir.git(&["init", "-b", "main"]);
+        dir.git(&["config", "user.name", "Kineti Test"]);
+        dir.git(&["config", "user.email", "test@kineti.invalid"]);
 
         // Malicious PR tries to strip `tests/` via export-ignore and mutate `app.txt` via export-subst.
-        fs::create_dir_all(dir.join("tests")).unwrap();
-        fs::write(
-            dir.join(".gitattributes"),
+        dir.write(
+            ".gitattributes",
             "tests/ export-ignore\ntests/** export-ignore\napp.txt export-subst\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("tests/test_secret.py"),
-            "def test_must_exist(): pass\n",
-        )
-        .unwrap();
-        fs::write(dir.join("app.txt"), "rev=$Format:%H$\n").unwrap();
-        git(
-            &dir,
-            &["add", ".gitattributes", "tests/test_secret.py", "app.txt"],
         );
-        git(&dir, &["commit", "-m", "pr with export-ignore"]);
-        let head_sha = git(&dir, &["rev-parse", "HEAD"]);
+        dir.write("tests/test_secret.py", "def test_must_exist(): pass\n");
+        dir.write("app.txt", "rev=$Format:%H$\n");
+        dir.git(&["add", ".gitattributes", "tests/test_secret.py", "app.txt"]);
+        dir.git(&["commit", "-m", "pr with export-ignore"]);
+        let head_sha = dir.git(&["rev-parse", "HEAD"]);
 
         let staging = dir.join(".kineti/test-staging");
         let tree = materialize_verified_tree(&dir, &head_sha, &staging).unwrap();
@@ -962,14 +882,11 @@ mod tests {
         );
         assert!(!tree.dir.join(".git").exists());
         assert_eq!(tree.file_count, 3);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sandbox_timeout_cancellation_and_cleanup_failure_are_handled_explicitly() {
-        let dir = temp_repo();
-        fs::create_dir_all(dir.join(".kineti")).unwrap();
+        let dir = TestFixture::with_kineti_dir();
         let staging = dir.join(".kineti/fake-tree");
         fs::create_dir_all(&staging).unwrap();
         let tree = MaterializedTree {
@@ -1056,22 +973,20 @@ mod tests {
         assert!(err.1.contains("docker rm -f kineti-sbx-"));
         let log_raw = fs::read_to_string(dir.join(".kineti/sandbox-cleanup.jsonl")).unwrap();
         assert!(log_raw.contains("\"cleaned\":false"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn materialize_refuses_escaping_and_absolute_symlinks_and_reports_staging_cleanup_failure() {
         let dir = temp_repo();
-        git(&dir, &["init", "-b", "main"]);
-        git(&dir, &["config", "user.name", "Kineti Test"]);
-        git(&dir, &["config", "user.email", "test@kineti.invalid"]);
+        dir.git(&["init", "-b", "main"]);
+        dir.git(&["config", "user.name", "Kineti Test"]);
+        dir.git(&["config", "user.email", "test@kineti.invalid"]);
 
         // 1. Escaping relative symlink in Git tree is refused.
         symlink("../outside-secret", dir.join("escape-link")).unwrap();
-        git(&dir, &["add", "escape-link"]);
-        git(&dir, &["commit", "-m", "escaping symlink"]);
-        let escape_sha = git(&dir, &["rev-parse", "HEAD"]);
+        dir.git(&["add", "escape-link"]);
+        dir.git(&["commit", "-m", "escaping symlink"]);
+        let escape_sha = dir.git(&["rev-parse", "HEAD"]);
         let escape_err =
             materialize_verified_tree(&dir, &escape_sha, &dir.join(".kineti/sbx-escape"))
                 .unwrap_err();
@@ -1082,9 +997,9 @@ mod tests {
         // 2. Absolute symlink in Git tree is refused.
         fs::remove_file(dir.join("escape-link")).unwrap();
         symlink("/etc/passwd", dir.join("abs-link")).unwrap();
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-m", "absolute symlink"]);
-        let abs_sha = git(&dir, &["rev-parse", "HEAD"]);
+        dir.git(&["add", "-A"]);
+        dir.git(&["commit", "-m", "absolute symlink"]);
+        let abs_sha = dir.git(&["rev-parse", "HEAD"]);
         let abs_err =
             materialize_verified_tree(&dir, &abs_sha, &dir.join(".kineti/sbx-abs")).unwrap_err();
         assert_eq!(abs_err.0, 3);
@@ -1107,7 +1022,5 @@ mod tests {
             assert!(log_raw.contains("\"kind\":\"staging_cleanup\""));
             assert!(log_raw.contains("\"cleaned\":false"));
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,9 +4,10 @@ use crate::{
     baseline,
     compat::digest,
     crypto::{self, SigningAlgorithm, VerifyPolicy},
+    gate,
     receipt::{self, sign_object_with_policy},
     sandbox, sanitize, spend,
-    store::{self, glob_match, Error, Result},
+    store::{self, glob_match, is_hex_sha, run_git, Error, Result},
 };
 use regex_lite::Regex;
 use serde_json::{json, Value};
@@ -14,9 +15,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    io::{Read, Write},
-    os::unix::ffi::OsStrExt,
-    path::{Component, Path, PathBuf},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
 };
@@ -78,6 +78,18 @@ pub struct PrCheckOpts {
     pub override_evidence_path: Option<PathBuf>,
     /// Append an opt-in offline Linear Reviews `riskScore` extension comment block to `pr-summary.md`.
     pub linear_risk_score: bool,
+    /// Skip check execution, `--compare-base`, and `--require-ci` when policy or test tampering is found, while still emitting the signed audit and summary.
+    pub fail_fast: bool,
+    /// Fail closed unless base-branch `required_checks`, `parsers`, `timeouts`, and `required_tests` are explicitly valid for every required label.
+    pub require_explicit_tests: bool,
+    /// Tolerate GitHub's synthetic PR merge checkout (`HEAD != head_sha`) and pre-step untracked CI files outside `.kineti/` (incompatible with `--override-evidence`).
+    pub allow_ci_merge_checkout: bool,
+    /// Optional goal used to bootstrap only `.kineti/state.json` after preflight passes, without touching `.kineti/gate.json`.
+    pub bootstrap_ci_state_goal: Option<String>,
+    /// Optional path to export a signed `kineti-test-baseline-v1` JSON file only when the verdict is not blocked.
+    pub baseline_out: Option<PathBuf>,
+    /// Optional git ref name recorded in the exported baseline (requires `baseline_out`).
+    pub baseline_ref: Option<String>,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -150,6 +162,20 @@ enum TestLang {
     Jvm,
 }
 
+#[derive(Clone, Copy)]
+struct FileClass {
+    is_ci_script: bool,
+    is_xml: bool,
+    is_gradle: bool,
+    is_package_json: bool,
+    is_test: bool,
+    lang: Option<TestLang>,
+}
+
+fn compile_re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("valid static pr_guard regex")
+}
+
 struct Patterns {
     hunk_header: OnceLock<Regex>,
     rust_ignore: OnceLock<Regex>,
@@ -197,133 +223,110 @@ impl Patterns {
         }
     }
     fn hunk_header(&self) -> &Regex {
-        self.hunk_header.get_or_init(|| {
-            Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-                .expect("valid hunk header regex")
-        })
+        self.hunk_header
+            .get_or_init(|| compile_re(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"))
     }
     fn rust_ignore(&self) -> &Regex {
-        self.rust_ignore.get_or_init(|| {
-            Regex::new(r"#\[\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\])")
-                .expect("valid rust ignore regex")
-        })
+        self.rust_ignore
+            .get_or_init(|| compile_re(r"#\[\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\])"))
     }
     fn rust_cfg_attr_ignore(&self) -> &Regex {
         self.rust_cfg_attr_ignore.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"#\[\s*(?:[A-Za-z0-9_]+::)*cfg_attr\s*\([^)]*,\s*(?:[A-Za-z0-9_]+::)*ignore(?:\s*=|\s*\(|\s*\))",
             )
-            .expect("valid rust cfg_attr ignore regex")
         })
     }
     fn rust_test_def(&self) -> &Regex {
-        self.rust_test_def.get_or_init(|| {
-            Regex::new(r"#\[\s*(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\s*\]")
-                .expect("valid rust test def regex")
-        })
+        self.rust_test_def
+            .get_or_init(|| compile_re(r"#\[\s*(?:[A-Za-z0-9_]+::)*test(?:\s*\([^)]*\))?\s*\]"))
     }
     fn python_skip(&self) -> &Regex {
         self.python_skip.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?:@pytest\.mark\.(?:skip|skipif|xfail)\b|@unittest\.skip(?:If|Unless)?\b|\bpytest\.(?:skip|xfail)\s*\(|\bself\.skipTest\s*\()",
             )
-            .expect("valid python skip regex")
         })
     }
     fn python_test_def(&self) -> &Regex {
-        self.python_test_def.get_or_init(|| {
-            Regex::new(r"^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(")
-                .expect("valid python test def regex")
-        })
+        self.python_test_def
+            .get_or_init(|| compile_re(r"^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\("))
     }
     fn js_skip(&self) -> &Regex {
         self.js_skip.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?:\b(?:test|it|describe)\.(?:skip|only|todo)(?:\.each)?\s*\(|\b(?:xit|xtest|xdescribe)\s*\()",
             )
-            .expect("valid js skip regex")
         })
     }
     fn js_test_def(&self) -> &Regex {
         self.js_test_def
-            .get_or_init(|| Regex::new(r"^\s*(?:test|it)\s*\(").expect("valid js test def regex"))
+            .get_or_init(|| compile_re(r"^\s*(?:test|it)\s*\("))
     }
     fn go_skip(&self) -> &Regex {
-        self.go_skip.get_or_init(|| {
-            Regex::new(r"\b(?:t|b)\.(?:Skip|Skipf|SkipNow)\s*\(").expect("valid go skip regex")
-        })
+        self.go_skip
+            .get_or_init(|| compile_re(r"\b(?:t|b)\.(?:Skip|Skipf|SkipNow)\s*\("))
     }
     fn go_test_def(&self) -> &Regex {
-        self.go_test_def.get_or_init(|| {
-            Regex::new(r"^\s*func\s+Test[A-Za-z0-9_]+\s*\(").expect("valid go test def regex")
-        })
+        self.go_test_def
+            .get_or_init(|| compile_re(r"^\s*func\s+Test[A-Za-z0-9_]+\s*\("))
     }
     fn jvm_disabled_or_ignore(&self) -> &Regex {
         self.jvm_disabled_or_ignore.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Disabled(?:If(?:SystemProperty|EnvironmentVariable)?|OnOs|OnJre|ForJreRange|InNativeImage)?|Ignore)\b",
             )
-            .expect("valid jvm disabled/ignore regex")
         })
     }
     fn jvm_testng_disabled(&self) -> &Regex {
         self.jvm_testng_disabled.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*Test\s*\([^)]*\benabled\s*=\s*false\b",
             )
-            .expect("valid jvm testng disabled regex")
         })
     }
     fn jvm_assumptions_abort(&self) -> &Regex {
-        self.jvm_assumptions_abort.get_or_init(|| {
-            Regex::new(r"\bAssumptions\.abort\s*\(").expect("valid jvm assumptions abort regex")
-        })
+        self.jvm_assumptions_abort
+            .get_or_init(|| compile_re(r"\bAssumptions\.abort\s*\("))
     }
     fn jvm_test_def(&self) -> &Regex {
         self.jvm_test_def.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?:^|[\s;{}(),])@(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b",
             )
-            .expect("valid jvm test def regex")
         })
     }
     fn weakening_flag(&self) -> &Regex {
         self.weakening_flag.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r#"(?:--passWithNoTests\b|--skip-tests\b|-DskipTests\b|-Dmaven\.test\.skip\b|-DskipITs\b|-Dtest\.skip=true\b|(?:^|[\s"'=])-k\s*=?\s*(?:""|'')|(?:^|[\s"'])--ignore(?:=|\s|["']|$))"#,
             )
-            .expect("valid weakening flag regex")
         })
     }
     fn gradle_weakening_flag(&self) -> &Regex {
         self.gradle_weakening_flag.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r#"(?:^|[\s"'`])(?:\./)?gradle(?:w)?\b[^\n#]*(?:\s-x\s+|\s--exclude-task(?:=|\s+))["']?(?:test|check)\b"#,
             )
-            .expect("valid gradle weakening flag regex")
         })
     }
     fn pom_skip_tests(&self) -> &Regex {
         self.pom_skip_tests.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r"(?i)<\s*(?:skipTests|maven\.test\.skip)\s*>\s*true\s*<\s*/\s*(?:skipTests|maven\.test\.skip)\s*>",
             )
-            .expect("valid pom skip tests regex")
         })
     }
     fn gradle_disable_test(&self) -> &Regex {
         self.gradle_disable_test.get_or_init(|| {
-            Regex::new(
+            compile_re(
                 r#"(?:\btest\s*\.\s*enabled\s*=\s*false\b|\btasks\s*\.\s*(?:test|named\s*\(\s*["']test["']\s*\))\s*\{[^}]*\benabled\s*=\s*false\b)"#,
             )
-            .expect("valid gradle disable test regex")
         })
     }
     fn pkg_test_script(&self) -> &Regex {
-        self.pkg_test_script.get_or_init(|| {
-            Regex::new(r#"^\s*"test"\s*:\s*"([^"]*)"\s*,?\s*$"#)
-                .expect("valid package test script regex")
-        })
+        self.pkg_test_script
+            .get_or_init(|| compile_re(r#"^\s*"test"\s*:\s*"([^"]*)"\s*,?\s*$"#))
     }
 }
 
@@ -346,34 +349,42 @@ impl<F> DiffScanner<'_, F>
 where
     F: FnMut(&str) -> bool,
 {
-    fn is_test_file(&mut self, path: &str) -> bool {
-        if matches_explicit_required_test(path, self.policy) || is_default_test_path(path) {
-            return true;
+    fn classify_file(&mut self, path: &str) -> FileClass {
+        let lower = path.to_ascii_lowercase();
+        let is_test = matches_explicit_required_test(path, self.policy)
+            || is_default_test_path(path)
+            || (lower.ends_with(".rs") && (self.rust_has_tests)(path));
+        FileClass {
+            is_ci_script: is_ci_or_script_file(path),
+            is_xml: lower.ends_with(".xml"),
+            is_gradle: lower.ends_with(".gradle") || lower.ends_with(".gradle.kts"),
+            is_package_json: is_package_json(&lower),
+            is_test,
+            lang: detect_test_lang(&lower),
         }
-        if path.ends_with(".rs") {
-            return (self.rust_has_tests)(path);
-        }
-        false
     }
 
-    fn inspect_added_line(&mut self, file: &str, line_no: u64, content: &str) {
+    fn push_finding(&mut self, file: &str, line: u64, rule: &str, content: &str) {
+        self.findings.push(TamperFinding {
+            file: file.to_owned(),
+            line,
+            rule: rule.to_owned(),
+            snippet: truncate_snippet(content),
+        });
+    }
+
+    fn inspect_added_line(&mut self, file: &str, class: FileClass, line_no: u64, content: &str) {
         let trimmed = content.trim();
 
-        if is_ci_or_script_file(file) {
-            let lower = file.to_ascii_lowercase();
-            if lower.ends_with(".xml") {
+        if class.is_ci_script {
+            if class.is_xml {
                 let code = strip_xml_comments(content);
                 if self.patterns.pom_skip_tests().is_match(&code)
                     || self.patterns.weakening_flag().is_match(&code)
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_weakening_test_flag".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_weakening_test_flag", content);
                 }
-            } else if lower.ends_with(".gradle") || lower.ends_with(".gradle.kts") {
+            } else if class.is_gradle {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
                 if !ct.is_empty()
@@ -381,47 +392,32 @@ where
                         || self.patterns.gradle_weakening_flag().is_match(ct)
                         || self.patterns.weakening_flag().is_match(ct))
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_weakening_test_flag".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_weakening_test_flag", content);
                 }
             } else {
-                let is_hash_comment = !is_package_json(file) && trimmed.starts_with('#');
+                let is_hash_comment = !class.is_package_json && trimmed.starts_with('#');
                 if !is_hash_comment
                     && (self.patterns.weakening_flag().is_match(content)
                         || self.patterns.gradle_weakening_flag().is_match(content))
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_weakening_test_flag".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
-                } else if is_package_json(file)
+                    self.push_finding(file, line_no, "added_weakening_test_flag", content);
+                } else if class.is_package_json
                     && self
                         .patterns
                         .pkg_test_script()
                         .captures(content)
                         .is_some_and(|caps| is_weakened_package_test_cmd(&caps[1]))
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "weakened_package_test_script".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "weakened_package_test_script", content);
                 }
             }
         }
 
-        if !self.is_test_file(file) {
+        if !class.is_test {
             return;
         }
 
-        match detect_test_lang(file) {
+        match class.lang {
             Some(TestLang::Rust) => {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
@@ -431,12 +427,7 @@ where
                 if self.patterns.rust_ignore().is_match(ct)
                     || self.patterns.rust_cfg_attr_ignore().is_match(ct)
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_rust_ignore".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_rust_ignore", content);
                 }
                 if self.patterns.rust_test_def().is_match(ct) {
                     self.added_tests += 1;
@@ -444,12 +435,7 @@ where
             }
             Some(TestLang::Python) if !trimmed.starts_with('#') => {
                 if self.patterns.python_skip().is_match(content) {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_python_skip".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_python_skip", content);
                 }
                 if self.patterns.python_test_def().is_match(content) {
                     self.added_tests += 1;
@@ -462,12 +448,7 @@ where
                     return;
                 }
                 if self.patterns.js_skip().is_match(ct) {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_js_skip_or_only".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_js_skip_or_only", content);
                 }
                 if self.patterns.js_test_def().is_match(ct) {
                     self.added_tests += 1;
@@ -480,12 +461,7 @@ where
                     return;
                 }
                 if self.patterns.go_skip().is_match(ct) {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_go_skip".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_go_skip", content);
                 }
                 if self.patterns.go_test_def().is_match(ct) {
                     self.added_tests += 1;
@@ -502,12 +478,7 @@ where
                     || is_testng_disabled
                     || self.patterns.jvm_assumptions_abort().is_match(ct)
                 {
-                    self.findings.push(TamperFinding {
-                        file: file.to_owned(),
-                        line: line_no,
-                        rule: "added_java_disabled_or_ignore".to_owned(),
-                        snippet: truncate_snippet(content),
-                    });
+                    self.push_finding(file, line_no, "added_java_disabled_or_ignore", content);
                 }
                 if !is_testng_disabled && self.patterns.jvm_test_def().is_match(ct) {
                     self.added_tests += 1;
@@ -517,12 +488,12 @@ where
         }
     }
 
-    fn inspect_deleted_line(&mut self, file: &str, content: &str) {
-        if !self.is_test_file(file) {
+    fn inspect_deleted_line(&mut self, class: FileClass, content: &str) {
+        if !class.is_test {
             return;
         }
         let trimmed = content.trim();
-        let matched = match detect_test_lang(file) {
+        let matched = match class.lang {
             Some(TestLang::Rust) => {
                 let code = strip_slash_code(content);
                 let ct = code.trim();
@@ -641,6 +612,25 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     {
         return store::fail(2, "--sandbox docker requires execution_profile sandbox");
     }
+    if use_docker_sandbox && opts.baseline_out.is_some() {
+        return store::fail(2, "--baseline-out is unsupported with --sandbox docker");
+    }
+    if opts
+        .bootstrap_ci_state_goal
+        .as_deref()
+        .is_some_and(|g| g.trim().is_empty())
+    {
+        return store::fail(2, "--bootstrap-ci-state-goal must be nonempty");
+    }
+    if opts.baseline_ref.is_some() && opts.baseline_out.is_none() {
+        return store::fail(2, "--baseline-ref requires --baseline-out");
+    }
+    if opts.allow_ci_merge_checkout && opts.override_evidence_path.is_some() {
+        return store::fail(
+            2,
+            "--allow-ci-merge-checkout cannot be combined with --override-evidence",
+        );
+    }
     if use_docker_sandbox
         && !root.join(".kineti/state.json").exists()
         && (root.join(".kineti/spend.json").exists()
@@ -678,6 +668,11 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         .as_deref()
         .map(|p| resolve_output_path(root, p))
         .transpose()?;
+    let resolved_baseline_out = opts
+        .baseline_out
+        .as_deref()
+        .map(|p| resolve_output_path(root, p))
+        .transpose()?;
 
     let base_sha = git_rev_parse_commit(root, &effective_base_ref, "base_ref")?;
     let head_sha = git_rev_parse_commit(root, head_ref, "head_ref")?;
@@ -688,28 +683,10 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let require_pqc = opts.require_pqc_signatures || policy.require_pqc_signatures;
     if require_pqc {
         for key_pem in &opts.trusted_producer_keys {
-            match crypto::PublicKey::parse_spki_pem(key_pem) {
-                Ok(pk) if pk.algorithm().is_pqc() => {}
-                Ok(_) => {
-                    return store::fail(
-                        7,
-                        "legacy Ed25519 trusted producer key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
-                    );
-                }
-                Err(_) => return store::fail(7, "invalid --trusted-producer-key SPKI PEM"),
-            }
+            crypto::require_pqc_spki_pem(key_pem, "--trusted-producer-key")?;
         }
         if let Some(ref key_pem) = opts.trusted_baseline_key {
-            match crypto::PublicKey::parse_spki_pem(key_pem) {
-                Ok(pk) if pk.algorithm().is_pqc() => {}
-                Ok(_) => {
-                    return store::fail(
-                        7,
-                        "legacy Ed25519 trusted baseline key rejected by PQC policy; rotate key with 'kineti key rotate --apply'",
-                    );
-                }
-                Err(_) => return store::fail(7, "invalid --trusted-baseline-key SPKI PEM"),
-            }
+            crypto::require_pqc_spki_pem(key_pem, "--trusted-baseline-key")?;
         }
     }
     let sandbox_cfg = if use_docker_sandbox {
@@ -720,11 +697,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     } else {
         None
     };
-    if opts.run_checks && !use_docker_sandbox {
-        verify_clean_head_checkout(root, &head_sha)?;
-    }
-    let changed_files = git_diff_name_status(root, &diff_base_sha, &head_sha)?;
 
+    // Preflight policy, override, and diff tamper scan BEFORE clean-checkout check and state bootstrap.
+    let changed_files = git_diff_name_status(root, &diff_base_sha, &head_sha)?;
     let mut protected_touched = BTreeSet::new();
     for entry in &changed_files {
         if !entry.status.starts_with('C')
@@ -743,7 +718,14 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let policy_tamper_files: Vec<String> = protected_touched.into_iter().collect();
     let override_eval = match opts.override_evidence_path.as_deref() {
         Some(path) => {
-            let resolved = resolve_override_evidence_path(root, path, &changed_files)?;
+            let resolved = resolve_unmodified_pr_input(
+                root,
+                path,
+                &changed_files,
+                "--override-evidence",
+                "override evidence",
+                "override evidence must come from CI or outside PR diff",
+            )?;
             evaluate_override_evidence(&resolved, &head_sha, &policy)?
         }
         None => OverrideEval {
@@ -772,15 +754,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let diff_text = git_diff_unified_zero(root, &diff_base_sha, &head_sha)?;
     static PATTERNS: Patterns = Patterns::new();
     let patterns = &PATTERNS;
-    let mut rust_cache: BTreeMap<String, bool> = BTreeMap::new();
+    let rust_cache = preload_rust_test_flags(root, &diff_base_sha, &head_sha, &diff_text, &policy);
     let scan = scan_unified_diff(&diff_text, &policy, patterns, |path| {
-        if let Some(&cached) = rust_cache.get(path) {
-            return cached;
-        }
-        let has_tests = rust_file_has_tests(root, &head_sha, path)
-            || rust_file_has_tests(root, &diff_base_sha, path);
-        rust_cache.insert(path.to_owned(), has_tests);
-        has_tests
+        rust_cache.get(path).copied().unwrap_or(false)
     });
     findings.extend(scan.findings);
 
@@ -801,6 +777,10 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         });
     }
 
+    let strict_policy =
+        opts.require_explicit_tests || opts.execution_profile.as_deref() == Some("ci");
+    let fail_fast_triggered = opts.fail_fast && (policy_tamper_detected || !findings.is_empty());
+
     let effective_max_age = if opts.max_age > 0 {
         opts.max_age
     } else {
@@ -814,29 +794,6 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             .clone()
             .unwrap_or_else(receipt::detect_execution_profile)
     };
-    let required_labels: Vec<String> = if !opts.require_evidence.is_empty() {
-        opts.require_evidence.clone()
-    } else if effective_run_checks {
-        base_policy_value
-            .get("required_checks")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let explicit_baseline_requested =
-        opts.baseline_path.is_some() || !opts.base_executed.is_empty() || opts.compare_base;
-    if explicit_baseline_requested && required_labels.is_empty() {
-        return store::fail(
-            2,
-            "--baseline, --base-executed, and --compare-base require --require-evidence or --run",
-        );
-    }
 
     let mut evidence_checks = Vec::new();
     let mut evidence_failures = Vec::new();
@@ -845,11 +802,239 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let mut check_logs: Vec<(String, String)> = Vec::new();
     let mut sandbox_tree_sha256: Option<String> = None;
     let mut sandbox_image_used: Option<String> = None;
-    let base_commands = base_policy_value.get("commands").and_then(Value::as_object);
-    if let Some(ref sbx_cfg) = sandbox_cfg {
-        sandbox_image_used = Some(sbx_cfg.image.clone());
-        sandbox::with_verified_staging(root, &head_sha, |tree| {
-            sandbox_tree_sha256 = Some(tree.tree_sha256.clone());
+
+    let required_labels: Vec<String> = if !opts.require_evidence.is_empty() {
+        opts.require_evidence.clone()
+    } else if effective_run_checks {
+        if strict_policy {
+            match base_policy_value.get("required_checks") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.is_empty() && !s.contains('\0'))
+                            .map(String::from)
+                            .ok_or_else(|| {
+                                Error(
+                                    1,
+                                    "base policy 'required_checks' entries must be nonempty strings"
+                                        .into(),
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(_) => {
+                    return store::fail(1, "base policy 'required_checks' must be an array");
+                }
+            }
+        } else {
+            base_policy_value
+                .get("required_checks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    };
+    if strict_policy && effective_run_checks && required_labels.is_empty() && !fail_fast_triggered {
+        evidence_failures.push(json!({
+            "label": "policy:required_checks",
+            "code": 1,
+            "error": "base-branch .kineti/gate.json must declare at least one label in required_checks",
+        }));
+    }
+
+    let explicit_baseline_requested =
+        opts.baseline_path.is_some() || !opts.base_executed.is_empty() || opts.compare_base;
+    if !fail_fast_triggered
+        && explicit_baseline_requested
+        && required_labels.is_empty()
+        && !(strict_policy && !evidence_failures.is_empty())
+    {
+        return store::fail(
+            2,
+            "--baseline, --base-executed, and --compare-base require --require-evidence or --run",
+        );
+    }
+
+    let max_test_count_drop = policy.max_test_count_drop.unwrap_or(0);
+    let mut loaded_baseline = baseline::LoadedBaseline::default();
+
+    if !fail_fast_triggered {
+        if opts.run_checks && !use_docker_sandbox && !opts.allow_ci_merge_checkout {
+            verify_clean_head_checkout(root, &head_sha)?;
+        }
+        if let Some(ref goal) = opts.bootstrap_ci_state_goal {
+            crate::init::bootstrap_ci_state_only(root, goal)?;
+        }
+
+        let base_commands = base_policy_value.get("commands").and_then(Value::as_object);
+        if let Some(ref sbx_cfg) = sandbox_cfg {
+            sandbox_image_used = Some(sbx_cfg.image.clone());
+            sandbox::with_verified_staging(root, &head_sha, |tree| {
+                sandbox_tree_sha256 = Some(tree.tree_sha256.clone());
+                for label in &required_labels {
+                    let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": 1,
+                            "error": "required command mapping missing in base-branch .kineti/gate.json",
+                        }));
+                        continue;
+                    };
+                    if !validate_argv(expected) {
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": 1,
+                            "error": "base-branch command mapping must be a nonempty argv string array",
+                        }));
+                        continue;
+                    }
+                    let argv: Vec<String> = expected
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    let LabelCheckConfig {
+                        parser,
+                        min_passed,
+                        junit_reports,
+                        timeout: _timeout,
+                        tests: tests_for_label,
+                    } = match resolve_label_check_config(
+                        &base_policy_value,
+                        &policy,
+                        label,
+                        strict_policy,
+                    ) {
+                        Ok(cfg) => cfg,
+                        Err((code, error)) => {
+                            evidence_failures.push(json!({
+                                "label": label,
+                                "code": code,
+                                "error": error,
+                            }));
+                            continue;
+                        }
+                    };
+                    if !junit_reports.is_empty() {
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": 2,
+                            "error": "junit_reports on read-only /workspace is unsupported in --sandbox docker; use --parser maven or stdout JUnit XML inside Docker sandbox",
+                        }));
+                        continue;
+                    }
+                    let mut missing_test: Option<String> = None;
+                    for rel in &tests_for_label {
+                        if rel == "." {
+                            continue;
+                        }
+                        let clean_rel = match sandbox::validate_tree_rel_path(rel) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                missing_test = Some(rel.clone());
+                                break;
+                            }
+                        };
+                        let candidate = tree.dir.join(clean_rel);
+                        if fs::symlink_metadata(&candidate).is_err() {
+                            missing_test = Some(rel.clone());
+                            break;
+                        }
+                    }
+                    if let Some(missing) = missing_test {
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": 1,
+                            "error": format!("required test path '{missing}' is missing in verified head commit tree"),
+                        }));
+                        continue;
+                    }
+
+                    let exec =
+                        sandbox::run_command_in_docker(root, "docker", sbx_cfg, tree, &argv, None)?;
+                    if exec.cancelled {
+                        return store::fail(
+                            3,
+                            format!(
+                                "sandbox execution cancelled while running check '{label}'; container {} cleaned up",
+                                exec.container_name
+                            ),
+                        );
+                    }
+                    if !exec.output.is_empty() {
+                        check_logs.push((label.clone(), exec.output.clone()));
+                    }
+                    let (observed, ver) = receipt::evaluate_test_output(
+                        &parser,
+                        &exec.output,
+                        exec.truncated,
+                        "test",
+                        min_passed,
+                        false,
+                        json!(tests_for_label),
+                    );
+                    let passed = exec.exit_code == Some(0)
+                        && !exec.timed_out
+                        && !exec.cancelled
+                        && !exec.truncated
+                        && observed;
+                    if passed {
+                        let count_observed = ver["count_observed"].as_bool().unwrap_or_else(|| {
+                            ver["parser"].as_str() != Some("kineti-exit-code-v1")
+                        });
+                        let executed = if count_observed {
+                            ver["executed"].as_u64().or_else(|| {
+                                ver["passed"].as_u64().and_then(|p| {
+                                    ver["failed"].as_u64().and_then(|f| p.checked_add(f))
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        observed_executed.insert(label.clone(), executed);
+                        passed_evidence_labels.push(label.clone());
+                        evidence_checks.push(json!({
+                            "label": label,
+                            "run_id": exec.container_name,
+                            "status": "fresh",
+                            "parser": ver["parser"],
+                            "executed": executed,
+                            "passed": ver["passed"],
+                            "failed": ver["failed"],
+                            "skipped": ver["skipped"],
+                            "count_observed": count_observed,
+                            "command": argv,
+                            "execution_profile": "sandbox",
+                            "network_policy": "isolated",
+                            "sandbox_image": sbx_cfg.image,
+                            "sandbox_tree_sha256": tree.tree_sha256,
+                            "container_cleaned": exec.container_cleaned,
+                            "at": store::now(),
+                        }));
+                    } else {
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": 1,
+                            "error": format!(
+                                "sandbox check failed: exit={:?}, timed_out={}, cancelled={}, truncated={}, output_supported={}",
+                                exec.exit_code, exec.timed_out, exec.cancelled, exec.truncated, observed
+                            ),
+                        }));
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut check_ctx: Option<receipt::CheckContext> = None;
             for label in &required_labels {
                 let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
                     evidence_failures.push(json!({
@@ -867,307 +1052,193 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                     }));
                     continue;
                 }
-                let argv: Vec<String> = expected
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                let parser = base_policy_value
-                    .get("parsers")
-                    .and_then(|p| p.get(label))
-                    .and_then(Value::as_str)
-                    .unwrap_or("auto")
-                    .to_owned();
-                if !receipt::is_supported_parser(&parser) {
-                    evidence_failures.push(json!({
-                        "label": label,
-                        "code": 2,
-                        "error": format!("invalid configured parser: {parser}"),
-                    }));
-                    continue;
-                }
-                let junit_reports = receipt::parse_policy_junit_reports(&base_policy_value, label)?;
-                if !junit_reports.is_empty() {
-                    evidence_failures.push(json!({
-                        "label": label,
-                        "code": 2,
-                        "error": "junit_reports on read-only /workspace is unsupported in --sandbox docker; use --parser maven or stdout JUnit XML inside Docker sandbox",
-                    }));
-                    continue;
-                }
-                let min_passed = crate::gate::parse_min_passed_value(&base_policy_value, label)?;
-                let tests_for_label = tests_for_check_label(&base_policy_value, &policy, label);
-                let mut missing_test: Option<String> = None;
-                for rel in &tests_for_label {
-                    if rel == "." {
-                        continue;
-                    }
-                    let clean_rel = match sandbox::validate_tree_rel_path(rel) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            missing_test = Some(rel.clone());
-                            break;
-                        }
-                    };
-                    let candidate = tree.dir.join(clean_rel);
-                    if fs::symlink_metadata(&candidate).is_err() {
-                        missing_test = Some(rel.clone());
-                        break;
-                    }
-                }
-                if let Some(missing) = missing_test {
-                    evidence_failures.push(json!({
-                        "label": label,
-                        "code": 1,
-                        "error": format!("required test path '{missing}' is missing in verified head commit tree"),
-                    }));
-                    continue;
-                }
 
-                let exec =
-                    sandbox::run_command_in_docker(root, "docker", sbx_cfg, tree, &argv, None)?;
-                if exec.cancelled {
-                    return store::fail(
-                        3,
-                        format!(
-                            "sandbox execution cancelled while running check '{label}'; container {} cleaned up",
-                            exec.container_name
-                        ),
-                    );
-                }
-                if !exec.output.is_empty() {
-                    check_logs.push((label.clone(), exec.output.clone()));
-                }
-                let (observed, ver) = receipt::evaluate_test_output(
-                    &parser,
-                    &exec.output,
-                    exec.truncated,
-                    "test",
-                    min_passed,
-                    false,
-                    json!(tests_for_label),
-                );
-                let passed = exec.exit_code == Some(0)
-                    && !exec.timed_out
-                    && !exec.cancelled
-                    && !exec.truncated
-                    && observed;
-                if passed {
-                    let count_observed = ver["count_observed"]
-                        .as_bool()
-                        .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
-                    let executed = if count_observed {
-                        ver["executed"].as_u64().or_else(|| {
-                            ver["passed"]
-                                .as_u64()
-                                .and_then(|p| ver["failed"].as_u64().and_then(|f| p.checked_add(f)))
-                        })
-                    } else {
-                        None
-                    };
-                    observed_executed.insert(label.clone(), executed);
-                    passed_evidence_labels.push(label.clone());
-                    evidence_checks.push(json!({
-                        "label": label,
-                        "run_id": exec.container_name,
-                        "status": "fresh",
-                        "parser": ver["parser"],
-                        "executed": executed,
-                        "passed": ver["passed"],
-                        "failed": ver["failed"],
-                        "skipped": ver["skipped"],
-                        "count_observed": count_observed,
-                        "command": argv,
-                        "execution_profile": "sandbox",
-                        "network_policy": "isolated",
-                        "sandbox_image": sbx_cfg.image,
-                        "sandbox_tree_sha256": tree.tree_sha256,
-                        "container_cleaned": exec.container_cleaned,
-                        "at": store::now(),
-                    }));
-                } else {
-                    evidence_failures.push(json!({
-                        "label": label,
-                        "code": 1,
-                        "error": format!(
-                            "sandbox check failed: exit={:?}, timed_out={}, cancelled={}, truncated={}, output_supported={}",
-                            exec.exit_code, exec.timed_out, exec.cancelled, exec.truncated, observed
-                        ),
-                    }));
-                }
-            }
-            Ok(())
-        })?;
-    } else {
-        for label in &required_labels {
-            let Some(expected) = base_commands.and_then(|map| map.get(label)) else {
-                evidence_failures.push(json!({
-                    "label": label,
-                    "code": 1,
-                    "error": "required command mapping missing in base-branch .kineti/gate.json",
-                }));
-                continue;
-            };
-            if !validate_argv(expected) {
-                evidence_failures.push(json!({
-                    "label": label,
-                    "code": 1,
-                    "error": "base-branch command mapping must be a nonempty argv string array",
-                }));
-                continue;
-            }
-
-            let check_result: Result<Value> = if opts.run_checks {
-                match receipt::can_reuse_receipt_with_pqc(
-                    root,
-                    label,
-                    expected,
-                    effective_max_age,
-                    &base_policy_value,
-                    &base_policy_sha256,
-                    Some(&head_sha),
-                    &active_profile,
-                    &opts.trusted_producer_keys,
-                    opts.allow_local_reuse,
-                    require_pqc,
-                )? {
-                    Some(reused) => Ok(reused),
-                    None => {
-                        let argv: Vec<String> = expected
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        let parser = base_policy_value
-                            .get("parsers")
-                            .and_then(|p| p.get(label))
-                            .and_then(Value::as_str)
-                            .unwrap_or("auto")
-                            .to_owned();
-                        let min_passed =
-                            crate::gate::parse_min_passed_value(&base_policy_value, label)?;
-                        let junit_reports =
-                            receipt::parse_policy_junit_reports(&base_policy_value, label)?;
-                        let timeout = timeout_for_check_label(&base_policy_value, label);
-                        let tests_for_label =
-                            tests_for_check_label(&base_policy_value, &policy, label);
-                        let (run_res, raw_out) = receipt::run_with_output(
+                let check_result: Result<Value> = if opts.run_checks {
+                    if check_ctx.is_none() {
+                        check_ctx = Some(receipt::CheckContext::load(
                             root,
-                            receipt::Run {
-                                label: label.clone(),
-                                argv,
-                                tests: tests_for_label,
-                                junit_reports,
-                                timeout,
-                                kind: "test".to_owned(),
+                            Some(&base_policy_value),
+                            require_pqc,
+                        )?);
+                    }
+                    match receipt::can_reuse_receipt_with_context(
+                        check_ctx.as_mut().expect("check context loaded"),
+                        label,
+                        expected,
+                        effective_max_age,
+                        &base_policy_value,
+                        &base_policy_sha256,
+                        Some(&head_sha),
+                        &active_profile,
+                        &opts.trusted_producer_keys,
+                        opts.allow_local_reuse,
+                    )? {
+                        Some(reused) => Ok(reused),
+                        None => {
+                            let LabelCheckConfig {
                                 parser,
                                 min_passed,
-                                base_policy_sha256: Some(base_policy_sha256.clone()),
-                                head_sha: Some(head_sha.clone()),
-                                execution_profile: Some(active_profile.clone()),
-                                require_pqc_signatures: require_pqc,
-                                ..Default::default()
-                            },
-                        );
-                        if !raw_out.is_empty() {
-                            check_logs.push((label.clone(), raw_out));
-                        }
-                        match run_res {
-                            Ok(_) => receipt::check_with_policy_and_pqc(
-                                root,
-                                label,
-                                effective_max_age,
-                                Some(expected),
+                                junit_reports,
+                                timeout,
+                                tests: tests_for_label,
+                            } = match resolve_label_check_config(
                                 &base_policy_value,
-                                require_pqc,
-                            ),
-                            Err(e) => Err(e),
+                                &policy,
+                                label,
+                                strict_policy,
+                            ) {
+                                Ok(cfg) => cfg,
+                                Err((code, error)) => {
+                                    evidence_failures.push(json!({
+                                        "label": label,
+                                        "code": code,
+                                        "error": error,
+                                    }));
+                                    continue;
+                                }
+                            };
+                            let argv: Vec<String> = expected
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect();
+                            // Invalidate read-only CheckContext before executing any command.
+                            check_ctx = None;
+                            let (run_res, raw_out) = receipt::run_with_output_and_verify(
+                                root,
+                                receipt::Run {
+                                    label: label.clone(),
+                                    argv,
+                                    tests: tests_for_label,
+                                    junit_reports,
+                                    timeout,
+                                    kind: "test".to_owned(),
+                                    parser,
+                                    min_passed,
+                                    base_policy_sha256: Some(base_policy_sha256.clone()),
+                                    head_sha: Some(head_sha.clone()),
+                                    execution_profile: Some(active_profile.clone()),
+                                    require_pqc_signatures: require_pqc,
+                                    ..Default::default()
+                                },
+                            );
+                            if !raw_out.is_empty() {
+                                check_logs.push((label.clone(), raw_out));
+                            }
+                            run_res
                         }
                     }
-                }
-            } else {
-                receipt::check_with_policy_and_pqc(
-                    root,
-                    label,
-                    effective_max_age,
-                    Some(expected),
-                    &base_policy_value,
-                    require_pqc,
-                )
-            };
-
-            match check_result {
-                Ok(check_val) => {
-                    let r = &check_val["receipt"];
-                    let ver = &r["verification"];
-                    let count_observed = ver["count_observed"]
-                        .as_bool()
-                        .unwrap_or_else(|| ver["parser"].as_str() != Some("kineti-exit-code-v1"));
-                    let executed = receipt::receipt_executed_count(r);
-                    observed_executed.insert(label.clone(), executed);
-                    passed_evidence_labels.push(label.clone());
-                    evidence_checks.push(json!({
-                        "label": label,
-                        "run_id": r["run_id"],
-                        "status": check_val["status"],
-                        "parser": ver["parser"],
-                        "executed": executed,
-                        "passed": ver["passed"],
-                        "failed": ver["failed"],
-                        "skipped": ver["skipped"],
-                        "count_observed": count_observed,
-                        "command": r["manifest"]["command"],
-                        "execution_profile": r["manifest"]["execution_profile"],
-                        "signature_algorithm": check_val["signature_algorithm"],
-                        "signature": r["signature"],
-                        "at": r["at"],
-                    }));
-                }
-                Err(err) => {
-                    if require_pqc && (err.0 == 7 || err.0 == 3) && err.1.contains("PQC policy") {
-                        return Err(err);
+                } else {
+                    if check_ctx.is_none() {
+                        match receipt::CheckContext::load(
+                            root,
+                            Some(&base_policy_value),
+                            require_pqc,
+                        ) {
+                            Ok(ctx) => check_ctx = Some(ctx),
+                            Err(err) => {
+                                if require_pqc
+                                    && (err.0 == 7 || err.0 == 3)
+                                    && err.1.contains("PQC policy")
+                                {
+                                    return Err(err);
+                                }
+                                evidence_failures.push(json!({
+                                    "label": label,
+                                    "code": err.0,
+                                    "error": err.1,
+                                }));
+                                continue;
+                            }
+                        }
                     }
-                    evidence_failures.push(json!({
-                        "label": label,
-                        "code": err.0,
-                        "error": err.1,
-                    }));
+                    receipt::check_with_context(
+                        check_ctx.as_mut().expect("check context loaded"),
+                        label,
+                        effective_max_age,
+                        Some(expected),
+                        false,
+                    )
+                };
+
+                match check_result {
+                    Ok(check_val) => {
+                        let r = &check_val["receipt"];
+                        let ver = &r["verification"];
+                        let count_observed = ver["count_observed"].as_bool().unwrap_or_else(|| {
+                            ver["parser"].as_str() != Some("kineti-exit-code-v1")
+                        });
+                        let executed = receipt::receipt_executed_count(r);
+                        observed_executed.insert(label.clone(), executed);
+                        passed_evidence_labels.push(label.clone());
+                        evidence_checks.push(json!({
+                            "label": label,
+                            "run_id": r["run_id"],
+                            "status": check_val["status"],
+                            "parser": ver["parser"],
+                            "executed": executed,
+                            "passed": ver["passed"],
+                            "failed": ver["failed"],
+                            "skipped": ver["skipped"],
+                            "count_observed": count_observed,
+                            "command": r["manifest"]["command"],
+                            "execution_profile": r["manifest"]["execution_profile"],
+                            "signature_algorithm": check_val["signature_algorithm"],
+                            "signature": r["signature"],
+                            "at": r["at"],
+                        }));
+                    }
+                    Err(err) => {
+                        if require_pqc && (err.0 == 7 || err.0 == 3) && err.1.contains("PQC policy")
+                        {
+                            return Err(err);
+                        }
+                        evidence_failures.push(json!({
+                            "label": label,
+                            "code": err.0,
+                            "error": err.1,
+                        }));
+                    }
                 }
             }
         }
-    }
 
-    let max_test_count_drop = policy.max_test_count_drop.unwrap_or(0);
-    let mut loaded_baseline = baseline::LoadedBaseline::default();
-    if !required_labels.is_empty() && (explicit_baseline_requested || policy.require_baseline) {
-        if let Some(ref bpath) = opts.baseline_path {
-            let resolved_bpath = resolve_baseline_input_path(root, bpath, &changed_files)?;
-            loaded_baseline = baseline::load_file_with_policy(
-                &resolved_bpath,
-                opts.trusted_baseline_key.as_deref(),
-                require_pqc,
-            )?;
-        } else if opts.compare_base {
-            loaded_baseline = measure_or_load_base_baseline(
-                root,
-                &diff_base_sha,
-                &base_policy_value,
-                &base_policy_sha256,
-                &policy,
-                &required_labels,
-                &active_profile,
-                sandbox_cfg.as_ref(),
-                require_pqc,
-            )?;
-        }
-        if !opts.base_executed.is_empty() {
-            for (k, v) in &opts.base_executed {
-                loaded_baseline.checks.insert(k.clone(), *v);
+        if !required_labels.is_empty() && (explicit_baseline_requested || policy.require_baseline) {
+            if let Some(ref bpath) = opts.baseline_path {
+                let resolved_bpath = resolve_unmodified_pr_input(
+                    root,
+                    bpath,
+                    &changed_files,
+                    "--baseline",
+                    "baseline",
+                    "baseline must come from main",
+                )?;
+                loaded_baseline = baseline::load_file_with_policy(
+                    &resolved_bpath,
+                    opts.trusted_baseline_key.as_deref(),
+                    require_pqc,
+                )?;
+            } else if opts.compare_base {
+                loaded_baseline = measure_or_load_base_baseline(
+                    root,
+                    &diff_base_sha,
+                    &base_policy_value,
+                    &base_policy_sha256,
+                    &policy,
+                    &required_labels,
+                    &active_profile,
+                    sandbox_cfg.as_ref(),
+                    require_pqc,
+                )?;
             }
-            if loaded_baseline.source == "none" {
-                loaded_baseline.source = "inline".to_owned();
+            if !opts.base_executed.is_empty() {
+                for (k, v) in &opts.base_executed {
+                    loaded_baseline.checks.insert(k.clone(), *v);
+                }
+                if loaded_baseline.source == "none" {
+                    loaded_baseline.source = "inline".to_owned();
+                }
             }
         }
     }
@@ -1177,7 +1248,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         &observed_executed,
         &loaded_baseline,
         max_test_count_drop,
-        policy.require_baseline && !required_labels.is_empty(),
+        !fail_fast_triggered && policy.require_baseline && !required_labels.is_empty(),
         effective_allow_test_reduction,
         Some(&diff_base_sha),
     );
@@ -1190,7 +1261,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         });
     }
 
-    if opts.require_ci {
+    if !fail_fast_triggered && opts.require_ci {
         match store::state(root) {
             Err(err) => {
                 evidence_failures.push(json!({
@@ -1207,35 +1278,12 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                         "error": err.1,
                     }));
                 }
-                let stage = state["stage"]
-                    .as_u64()
-                    .or_else(|| state["current_stage"].as_u64());
-                match stage {
-                    None => {
-                        evidence_failures.push(json!({
-                            "label": "ci:stage",
-                            "code": 1,
-                            "error": "project stage missing; preview init for missing fields",
-                        }));
-                    }
-                    Some(stage) => {
-                        if stage >= 7 && state["gates"]["spec"] == "fail" {
-                            evidence_failures.push(json!({
-                                "label": "ci:spec",
-                                "code": 1,
-                                "error": "spec approval failed",
-                            }));
-                        }
-                        if state["gates"]["security"] == "fail"
-                            || stage >= 11 && state["gates"]["security"] != "pass"
-                        {
-                            evidence_failures.push(json!({
-                                "label": "ci:security",
-                                "code": 1,
-                                "error": "security gate must pass before ship",
-                            }));
-                        }
-                    }
+                if let Err((label, code, msg)) = gate::check_state_gates(&state) {
+                    evidence_failures.push(json!({
+                        "label": label,
+                        "code": code,
+                        "error": msg,
+                    }));
                 }
             }
         }
@@ -1362,15 +1410,13 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     )?;
 
     if let Some(ref out_path) = resolved_audit_out {
-        let pretty = format!("{}\n", serde_json::to_string_pretty(&audit)?);
-        store::atomic(out_path, pretty.as_bytes())?;
+        store::write_pretty_atomic(out_path, &audit)?;
     }
 
     let packet = (resolved_packet_out.is_some() || opts.explainer_cmd.is_some())
         .then(|| build_investigation_packet(&audit, &diff_text, &check_logs, &sensitive_env));
     if let (Some(ref out_path), Some(ref packet)) = (&resolved_packet_out, &packet) {
-        let pretty = format!("{}\n", serde_json::to_string_pretty(packet)?);
-        store::atomic(out_path, pretty.as_bytes())?;
+        store::write_pretty_atomic(out_path, packet)?;
     }
 
     let advisory_explanation = opts
@@ -1390,6 +1436,20 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     );
     if let Some(ref out_path) = resolved_summary_out {
         store::atomic(out_path, summary_md.as_bytes())?;
+    }
+
+    if !blocked {
+        if let Some(ref out_path) = resolved_baseline_out {
+            baseline::export_from_receipts_with_policy(
+                root,
+                required_labels,
+                out_path,
+                opts.baseline_ref.as_deref(),
+                effective_max_age,
+                Some((&base_policy_value, &base_policy_sha256)),
+                require_pqc,
+            )?;
+        }
     }
 
     let error_message = if blocked {
@@ -1433,80 +1493,7 @@ fn validate_git_ref(value: &str, name: &str) -> Result<()> {
 }
 
 fn resolve_output_path(root: &Path, path: &Path) -> Result<PathBuf> {
-    let raw = path.as_os_str();
-    if raw.is_empty() || raw.as_bytes().contains(&0) {
-        return store::fail(2, "output path must be nonempty without NUL bytes");
-    }
-    let canon_root = root.canonicalize()?;
-    let rel: PathBuf = if path.is_absolute() {
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return store::fail(2, "output path must not traverse parent directories");
-        }
-        if let Ok(stripped) = path.strip_prefix(&canon_root) {
-            stripped.to_path_buf()
-        } else if let Ok(stripped) = path.strip_prefix(root) {
-            stripped.to_path_buf()
-        } else {
-            return store::fail(2, "output path must remain inside the project root");
-        }
-    } else {
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return store::fail(
-                2,
-                "relative output path must not traverse parent directories",
-            );
-        }
-        path.to_path_buf()
-    };
-    if rel.as_os_str().is_empty() {
-        return store::fail(2, "output path must name a file inside the project root");
-    }
-    let mut cur = canon_root.clone();
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir => continue,
-            Component::Normal(seg) => {
-                cur.push(seg);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return store::fail(3, "symbolic-link output destination refused");
-                    }
-                }
-            }
-            _ => return store::fail(2, "invalid output path component"),
-        }
-    }
-    if let Some(parent) = cur.parent() {
-        let mut probe = parent.to_path_buf();
-        while !probe.exists() {
-            let Some(next) = probe.parent() else { break };
-            probe = next.to_path_buf();
-        }
-        if probe.exists() && !probe.canonicalize()?.starts_with(&canon_root) {
-            return store::fail(3, "output path resolves outside the project root");
-        }
-    }
-    store::safe_destination(&cur)?;
-    Ok(cur)
-}
-
-fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| Error(3, format!("failed to invoke git: {e}")))
-}
-
-fn is_hex_sha(text: &str) -> bool {
-    (text.len() == 40 || text.len() == 64)
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    store::resolve_project_path(root, path, "output path", true)
 }
 
 fn git_rev_parse_commit(root: &Path, git_ref: &str, name: &str) -> Result<String> {
@@ -1516,7 +1503,7 @@ fn git_rev_parse_commit(root: &Path, git_ref: &str, name: &str) -> Result<String
         return store::fail(2, format!("unable to resolve {name} commit '{git_ref}'"));
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !is_hex_sha(&sha) {
+    if !is_hex_sha(&sha, true) {
         return store::fail(2, format!("unexpected commit digest for {name}"));
     }
     Ok(sha)
@@ -1528,7 +1515,7 @@ fn git_merge_base(root: &Path, base_sha: &str, head_sha: &str) -> Option<String>
         return None;
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    is_hex_sha(&sha).then_some(sha)
+    is_hex_sha(&sha, true).then_some(sha)
 }
 
 fn detect_default_base_ref(root: &Path) -> Result<String> {
@@ -1972,22 +1959,23 @@ fn override_authority_note(source: &str) -> Value {
     }
 }
 
-fn resolve_override_evidence_path(
+fn resolve_unmodified_pr_input(
     root: &Path,
     path: &Path,
     changed_files: &[ChangedFile],
+    flag: &str,
+    noun: &str,
+    origin_hint: &str,
 ) -> Result<PathBuf> {
+    use std::{os::unix::ffi::OsStrExt, path::Component};
     let raw = path.as_os_str();
     if raw.is_empty() || raw.as_bytes().contains(&0) {
-        return store::fail(
-            2,
-            "--override-evidence path must be nonempty without NUL bytes",
-        );
+        return store::fail(2, format!("{flag} path must be nonempty without NUL bytes"));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return store::fail(
             2,
-            "--override-evidence path must not traverse parent directories",
+            format!("{flag} path must not traverse parent directories"),
         );
     }
     let candidate = if path.is_absolute() {
@@ -1995,17 +1983,13 @@ fn resolve_override_evidence_path(
     } else {
         root.join(path)
     };
-    let meta = fs::symlink_metadata(&candidate).map_err(|_| {
-        Error(
-            1,
-            format!("override evidence file not found: {}", path.display()),
-        )
-    })?;
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| Error(1, format!("{noun} file not found: {}", path.display())))?;
     if meta.file_type().is_symlink() {
-        return store::fail(3, "symbolic-link override evidence file refused");
+        return store::fail(3, format!("symbolic-link {noun} file refused"));
     }
     if !meta.file_type().is_file() {
-        return store::fail(3, "override evidence path must be a regular file");
+        return store::fail(3, format!("{noun} path must be a regular file"));
     }
     if let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), candidate.canonicalize()) {
         if let Ok(rel_path) = canon_file.strip_prefix(&canon_root) {
@@ -2016,14 +2000,27 @@ fn resolve_override_evidence_path(
             if touched_by_pr {
                 return store::fail(
                     1,
-                    format!(
-                        "override evidence file '{rel}' was modified by this PR; override evidence must come from CI or outside PR diff"
-                    ),
+                    format!("{noun} file '{rel}' was modified by this PR; {origin_hint}"),
                 );
             }
         }
     }
     Ok(candidate)
+}
+
+fn push_rejected_review(
+    eval: &mut OverrideEval,
+    reviewer: &str,
+    review_id: Option<u64>,
+    commit_id: &str,
+    reason: &str,
+) {
+    eval.rejected_reviews.push(json!({
+        "reviewer": reviewer,
+        "review_id": review_id,
+        "commit_id": commit_id,
+        "reason": reason,
+    }));
 }
 
 fn parse_override_token_reason(body: &str, token: &str) -> Option<Option<String>> {
@@ -2095,7 +2092,7 @@ fn evaluate_override_evidence(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if !is_hex_sha(ev_head_sha) || !ev_head_sha.eq_ignore_ascii_case(head_sha) {
+    if !is_hex_sha(ev_head_sha, true) || !ev_head_sha.eq_ignore_ascii_case(head_sha) {
         eval.rejected_reviews.push(json!({
             "reason": "head_sha_mismatch",
             "expected": head_sha,
@@ -2158,26 +2155,15 @@ fn evaluate_override_evidence(
         let test_tok = parse_override_token_reason(body, &cfg.allow_test_reduction_token);
         let has_any_token = policy_tok.is_some() || test_tok.is_some();
 
-        if !is_hex_sha(commit_id) || !commit_id.eq_ignore_ascii_case(head_sha) {
+        if !is_hex_sha(commit_id, true) || !commit_id.eq_ignore_ascii_case(head_sha) {
             if has_any_token {
-                eval.rejected_reviews.push(json!({
-                    "reviewer": reviewer,
-                    "review_id": review_id,
-                    "commit_id": commit_id,
-                    "reason": "stale_commit_id",
-                }));
-            }
-            continue;
-        }
-
-        if state == "COMMENTED" || state == "PENDING" {
-            if has_any_token {
-                eval.rejected_reviews.push(json!({
-                    "reviewer": reviewer,
-                    "review_id": review_id,
-                    "commit_id": commit_id,
-                    "reason": "review_not_approved",
-                }));
+                push_rejected_review(
+                    &mut eval,
+                    &reviewer,
+                    review_id,
+                    commit_id,
+                    "stale_commit_id",
+                );
             }
             continue;
         }
@@ -2185,35 +2171,28 @@ fn evaluate_override_evidence(
         if state == "CHANGES_REQUESTED" || state == "DISMISSED" {
             if let Some(grants) = per_reviewer.get_mut(&reviewer) {
                 if grants.policy.is_some() || grants.test.is_some() {
-                    eval.rejected_reviews.push(json!({
-                        "reviewer": reviewer,
-                        "review_id": review_id,
-                        "commit_id": commit_id,
-                        "reason": "superseded_or_dismissed",
-                    }));
+                    push_rejected_review(
+                        &mut eval,
+                        &reviewer,
+                        review_id,
+                        commit_id,
+                        "superseded_or_dismissed",
+                    );
                 }
                 grants.policy = None;
                 grants.test = None;
             }
-            if has_any_token {
-                eval.rejected_reviews.push(json!({
-                    "reviewer": reviewer,
-                    "review_id": review_id,
-                    "commit_id": commit_id,
-                    "reason": "review_not_approved",
-                }));
-            }
-            continue;
         }
 
         if state != "APPROVED" {
             if has_any_token {
-                eval.rejected_reviews.push(json!({
-                    "reviewer": reviewer,
-                    "review_id": review_id,
-                    "commit_id": commit_id,
-                    "reason": "review_not_approved",
-                }));
+                push_rejected_review(
+                    &mut eval,
+                    &reviewer,
+                    review_id,
+                    commit_id,
+                    "review_not_approved",
+                );
             }
             continue;
         }
@@ -2223,23 +2202,25 @@ fn evaluate_override_evidence(
         }
 
         if reviewer.is_empty() || !cfg.maintainers.contains(&reviewer) {
-            eval.rejected_reviews.push(json!({
-                "reviewer": reviewer,
-                "review_id": review_id,
-                "commit_id": commit_id,
-                "reason": "reviewer_not_in_base_maintainers",
-            }));
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "reviewer_not_in_base_maintainers",
+            );
             continue;
         }
 
         let self_approved = !pr_author.is_empty() && reviewer == pr_author;
         if self_approved && !cfg.allow_self_approval {
-            eval.rejected_reviews.push(json!({
-                "reviewer": reviewer,
-                "review_id": review_id,
-                "commit_id": commit_id,
-                "reason": "self_approval_disallowed",
-            }));
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "self_approval_disallowed",
+            );
             continue;
         }
 
@@ -2290,48 +2271,138 @@ fn timeout_for_check_label(base_policy: &Value, label: &str) -> u64 {
         .unwrap_or(300)
 }
 
-fn resolve_baseline_input_path(
-    root: &Path,
-    path: &Path,
-    changed_files: &[ChangedFile],
-) -> Result<PathBuf> {
-    let raw = path.as_os_str();
-    if raw.is_empty() || raw.as_bytes().contains(&0) {
-        return store::fail(2, "--baseline path must be nonempty without NUL bytes");
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return store::fail(2, "--baseline path must not traverse parent directories");
-    }
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let meta = fs::symlink_metadata(&candidate)
-        .map_err(|_| Error(1, format!("baseline file not found: {}", path.display())))?;
-    if meta.file_type().is_symlink() {
-        return store::fail(3, "symbolic-link baseline file refused");
-    }
-    if !meta.file_type().is_file() {
-        return store::fail(3, "baseline path must be a regular file");
-    }
-    if let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), candidate.canonicalize()) {
-        if let Ok(rel_path) = canon_file.strip_prefix(&canon_root) {
-            let rel = normalize_rel_path(&rel_path.to_string_lossy());
-            let touched_by_pr = changed_files
-                .iter()
-                .any(|f| f.old_path == rel || f.new_path.as_deref() == Some(rel.as_str()));
-            if touched_by_pr {
-                return store::fail(
-                    1,
-                    format!(
-                        "baseline file '{rel}' was modified by this PR; baseline must come from main"
-                    ),
-                );
+struct LabelCheckConfig {
+    parser: String,
+    min_passed: Option<u64>,
+    junit_reports: Vec<String>,
+    timeout: u64,
+    tests: Vec<String>,
+}
+
+fn resolve_label_check_config(
+    base_policy: &Value,
+    policy: &BasePolicy,
+    label: &str,
+    strict_policy: bool,
+) -> std::result::Result<LabelCheckConfig, (i32, String)> {
+    let parser = match base_policy.get("parsers") {
+        None | Some(Value::Null) => "auto".to_owned(),
+        Some(raw) => {
+            if strict_policy {
+                let map = raw
+                    .as_object()
+                    .ok_or((1, "base policy 'parsers' must be an object".to_owned()))?;
+                match map.get(label) {
+                    None | Some(Value::Null) => "auto".to_owned(),
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or((1, format!("invalid parser entry for check '{label}'")))?;
+                        if !receipt::is_supported_parser(s) {
+                            return Err((2, format!("invalid configured parser: {s}")));
+                        }
+                        s.to_owned()
+                    }
+                }
+            } else {
+                raw.get(label)
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_owned()
             }
         }
+    };
+    if !receipt::is_supported_parser(&parser) {
+        return Err((2, format!("invalid configured parser: {parser}")));
     }
-    Ok(candidate)
+    let min_passed =
+        crate::gate::parse_min_passed_value(base_policy, label).map_err(|e| (e.0, e.1))?;
+    let junit_reports =
+        receipt::parse_policy_junit_reports(base_policy, label).map_err(|e| (e.0, e.1))?;
+    let timeout = if strict_policy {
+        let per_label = match base_policy.get("timeouts") {
+            None | Some(Value::Null) => None,
+            Some(raw) => {
+                let map = raw
+                    .as_object()
+                    .ok_or((1, "base policy 'timeouts' must be an object".to_owned()))?;
+                match map.get(label) {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().filter(|&n| (1..=86400).contains(&n)).ok_or((
+                        1,
+                        format!("invalid timeout for check '{label}'; expected 1..=86400"),
+                    ))?),
+                }
+            }
+        };
+        match per_label {
+            Some(n) => n,
+            None => match base_policy.get("timeout_seconds") {
+                None | Some(Value::Null) => 300,
+                Some(v) => v.as_u64().filter(|&n| (1..=86400).contains(&n)).ok_or((
+                    1,
+                    "invalid base policy 'timeout_seconds'; expected 1..=86400".to_owned(),
+                ))?,
+            },
+        }
+    } else {
+        timeout_for_check_label(base_policy, label)
+    };
+    let tests_for_label = if strict_policy {
+        let explicit = match base_policy.get("required_tests") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(_)) => policy.required_tests.clone(),
+            Some(Value::Object(map)) => match map.get(label) {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => {
+                    vec![normalize_rel_path(s)]
+                }
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.is_empty() && !s.contains('\0'))
+                            .map(normalize_rel_path)
+                            .ok_or((
+                                1,
+                                format!("invalid required_tests entry for check '{label}'"),
+                            ))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err((
+                        1,
+                        format!("invalid required_tests entry for check '{label}'"),
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err((
+                    1,
+                    "base policy 'required_tests' must be an array or object".to_owned(),
+                ));
+            }
+        };
+        if explicit.is_empty() {
+            return Err((
+                1,
+                format!(
+                    "base-branch .kineti/gate.json must declare required_tests for label '{label}'"
+                ),
+            ));
+        }
+        explicit
+    } else {
+        tests_for_check_label(base_policy, policy, label)
+    };
+    Ok(LabelCheckConfig {
+        parser,
+        min_passed,
+        junit_reports,
+        timeout,
+        tests: tests_for_label,
+    })
 }
 
 struct BaseCacheQuery<'a> {
@@ -2708,16 +2779,191 @@ fn git_diff_unified_zero(root: &Path, diff_base_sha: &str, head_sha: &str) -> Re
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn text_contains_rust_tests(text: &str) -> bool {
+    text.contains("#[test]") || text.contains("#[cfg(test)]") || text.contains("::test]")
+}
+
 fn rust_file_has_tests(root: &Path, sha: &str, path: &str) -> bool {
     let spec = format!("{sha}:{path}");
     let Ok(out) = run_git(root, &["show", &spec]) else {
         return false;
     };
-    if !out.status.success() {
-        return false;
+    out.status.success() && text_contains_rust_tests(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Pre-compute whether each modified non-default `.rs` file contains Rust tests.
+/// First checks diff hunk lines for `#[test]`, `#[cfg(test)]`, or `::test]`, then queries
+/// remaining paths across both revisions in one `git cat-file --batch` invocation.
+fn preload_rust_test_flags(
+    root: &Path,
+    diff_base_sha: &str,
+    head_sha: &str,
+    diff_text: &str,
+    policy: &BasePolicy,
+) -> BTreeMap<String, bool> {
+    let mut flags = BTreeMap::new();
+    let mut need_lookup = BTreeSet::new();
+    let mut cur_old_rs: Option<String> = None;
+    let mut cur_new_rs: Option<String> = None;
+    let mut in_hunk = false;
+    let mut old_rem: u64 = 0;
+    let mut new_rem: u64 = 0;
+
+    let register_rs = |path: String, lookup: &mut BTreeSet<String>| {
+        if matches_explicit_required_test(&path, policy) || is_default_test_path(&path) {
+            return None;
+        }
+        if !path.to_ascii_lowercase().ends_with(".rs") {
+            return None;
+        }
+        lookup.insert(path.clone());
+        Some(path)
+    };
+
+    for line in diff_text.lines() {
+        if in_hunk {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if let Some(body) = line.strip_prefix('+') {
+                new_rem = new_rem.saturating_sub(1);
+                if let Some(ref p) = cur_new_rs {
+                    if text_contains_rust_tests(body) {
+                        flags.insert(p.clone(), true);
+                        need_lookup.remove(p);
+                    }
+                }
+            } else if let Some(body) = line.strip_prefix('-') {
+                old_rem = old_rem.saturating_sub(1);
+                if let Some(ref p) = cur_old_rs {
+                    if text_contains_rust_tests(body) {
+                        flags.insert(p.clone(), true);
+                        need_lookup.remove(p);
+                    }
+                }
+            } else if line.starts_with(' ') {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+            } else {
+                in_hunk = false;
+            }
+            if in_hunk && old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+            if in_hunk {
+                continue;
+            }
+        }
+        if line.starts_with("diff --git ") {
+            cur_old_rs = None;
+            cur_new_rs = None;
+            in_hunk = false;
+        } else if line == "--- /dev/null" {
+            cur_old_rs = None;
+        } else if let Some(rest) = line.strip_prefix("--- a/") {
+            cur_old_rs = register_rs(normalize_diff_header_path(rest), &mut need_lookup);
+        } else if line == "+++ /dev/null" {
+            cur_new_rs = None;
+        } else if let Some(rest) = line.strip_prefix("+++ b/") {
+            cur_new_rs = register_rs(normalize_diff_header_path(rest), &mut need_lookup);
+        } else if let Some(caps) = line.strip_prefix("@@ -").and_then(|s| s.split_once(" @@")) {
+            let mut halves = caps.0.split(" +");
+            if let (Some(o), Some(n)) = (halves.next(), halves.next()) {
+                old_rem = o.split_once(',').map_or(1, |(_, c)| c.parse().unwrap_or(1));
+                new_rem = n.split_once(',').map_or(1, |(_, c)| c.parse().unwrap_or(1));
+                in_hunk = old_rem > 0 || new_rem > 0;
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("#[test]") || text.contains("#[cfg(test)]") || text.contains("::test]")
+
+    if need_lookup.is_empty() {
+        return flags;
+    }
+
+    let mut batch_queries: Vec<(String, String)> = Vec::new();
+    for path in &need_lookup {
+        flags.entry(path.clone()).or_insert(false);
+        if path.contains(['\n', '\r']) {
+            if rust_file_has_tests(root, head_sha, path)
+                || rust_file_has_tests(root, diff_base_sha, path)
+            {
+                flags.insert(path.clone(), true);
+            }
+        } else {
+            batch_queries.push((path.clone(), format!("{head_sha}:{path}")));
+            batch_queries.push((path.clone(), format!("{diff_base_sha}:{path}")));
+        }
+    }
+
+    if batch_queries.is_empty() {
+        return flags;
+    }
+
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return flags;
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return flags;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return flags;
+    };
+
+    let payload: String = batch_queries.iter().fold(String::new(), |mut acc, (_, s)| {
+        acc.push_str(s);
+        acc.push('\n');
+        acc
+    });
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    for (path, _) in &batch_queries {
+        header.clear();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = header.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            // `<spec> missing` or `<spec> ambiguous` emits no body.
+            continue;
+        }
+        let obj_type = parts[1];
+        let Ok(size) = parts[2].parse::<usize>() else {
+            break;
+        };
+        let mut body = vec![0u8; size];
+        if reader.read_exact(&mut body).is_err() {
+            break;
+        }
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
+        if obj_type == "blob" && text_contains_rust_tests(&String::from_utf8_lossy(&body)) {
+            flags.insert(path.clone(), true);
+        }
+    }
+
+    let _ = writer.join();
+    let _ = child.wait();
+    flags
 }
 
 fn normalize_rel_path(path: &str) -> String {
@@ -3113,8 +3359,8 @@ where
         deleted_tests: 0,
     };
 
-    let mut old_path: Option<String> = None;
-    let mut new_path: Option<String> = None;
+    let mut old_entry: Option<(String, FileClass)> = None;
+    let mut new_entry: Option<(String, FileClass)> = None;
     let mut in_hunk = false;
     let mut old_remaining: u64 = 0;
     let mut new_line: u64 = 0;
@@ -3130,8 +3376,8 @@ where
                 let line_no = new_line;
                 new_line += 1;
                 new_remaining = new_remaining.saturating_sub(1);
-                if let Some(ref file) = new_path {
-                    scanner.inspect_added_line(file, line_no, content);
+                if let Some((ref file, class)) = new_entry {
+                    scanner.inspect_added_line(file, class, line_no, content);
                 }
                 if old_remaining == 0 && new_remaining == 0 {
                     in_hunk = false;
@@ -3141,8 +3387,8 @@ where
             if let Some(raw_content) = line.strip_prefix('-') {
                 let content = raw_content.trim_end_matches('\r');
                 old_remaining = old_remaining.saturating_sub(1);
-                if let Some(ref file) = old_path {
-                    scanner.inspect_deleted_line(file, content);
+                if let Some((_, class)) = old_entry {
+                    scanner.inspect_deleted_line(class, content);
                 }
                 if old_remaining == 0 && new_remaining == 0 {
                     in_hunk = false;
@@ -3162,17 +3408,21 @@ where
         }
 
         if line.starts_with("diff --git ") {
-            old_path = None;
-            new_path = None;
+            old_entry = None;
+            new_entry = None;
             in_hunk = false;
         } else if line == "--- /dev/null" {
-            old_path = None;
+            old_entry = None;
         } else if let Some(rest) = line.strip_prefix("--- a/") {
-            old_path = Some(normalize_diff_header_path(rest));
+            let p = normalize_diff_header_path(rest);
+            let cls = scanner.classify_file(&p);
+            old_entry = Some((p, cls));
         } else if line == "+++ /dev/null" {
-            new_path = None;
+            new_entry = None;
         } else if let Some(rest) = line.strip_prefix("+++ b/") {
-            new_path = Some(normalize_diff_header_path(rest));
+            let p = normalize_diff_header_path(rest);
+            let cls = scanner.classify_file(&p);
+            new_entry = Some((p, cls));
         } else if let Some((old_count, new_start, new_count)) =
             parse_hunk_header(patterns.hunk_header(), line)
         {
@@ -3191,13 +3441,7 @@ where
 }
 
 fn validate_argv(value: &Value) -> bool {
-    value.as_array().is_some_and(|arr| {
-        !arr.is_empty()
-            && arr[0].as_str().is_some_and(|s| !s.is_empty())
-            && arr
-                .iter()
-                .all(|item| item.as_str().is_some_and(|s| !s.contains('\0')))
-    })
+    store::validate_argv_value(value, 1, "").is_ok()
 }
 
 fn truncate_snippet(line: &str) -> String {
@@ -3256,11 +3500,11 @@ fn resolve_pr_refs(root: &Path, pr_ref: &str) -> Result<(String, String)> {
         .map_err(|e| Error(2, format!("invalid gh pr view JSON: {e}")))?;
     let base_oid = meta["baseRefOid"]
         .as_str()
-        .filter(|s| is_hex_sha(s))
+        .filter(|s| is_hex_sha(s, true))
         .ok_or_else(|| Error(2, "gh pr view did not return a valid baseRefOid".into()))?;
     let head_oid = meta["headRefOid"]
         .as_str()
-        .filter(|s| is_hex_sha(s))
+        .filter(|s| is_hex_sha(s, true))
         .ok_or_else(|| Error(2, "gh pr view did not return a valid headRefOid".into()))?;
     for oid in [base_oid, head_oid] {
         if git_rev_parse_commit(root, oid, "pr_oid").is_err() {
@@ -3478,6 +3722,34 @@ fn sanitize_linear_text(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn format_override_parts(
+    audit: &Value,
+    policy_allowed: bool,
+    test_reduction_allowed: bool,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    for (allowed, key, label) in [
+        (policy_allowed, "policy_change", "policy_change"),
+        (test_reduction_allowed, "test_reduction", "test_reduction"),
+    ] {
+        if !allowed {
+            continue;
+        }
+        let section = &audit["overrides"][key];
+        let source = section["source"].as_str().unwrap_or("none");
+        let apps = section["approvers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let who = format_approvers_summary(apps);
+        if who.is_empty() {
+            parts.push(format!("{label} via {source}"));
+        } else {
+            parts.push(format!("{label} via {source}: {who}"));
+        }
+    }
+    parts
+}
+
 fn render_linear_risk_score_comment(audit: &Value) -> String {
     let head_sha = audit["head_sha"].as_str().unwrap_or("");
     let policy_tamper = audit["policy_tamper_detected"].as_bool().unwrap_or(false);
@@ -3500,9 +3772,6 @@ fn render_linear_risk_score_comment(audit: &Value) -> String {
     };
 
     let policy_source = audit["overrides"]["policy_change"]["source"]
-        .as_str()
-        .unwrap_or("none");
-    let test_source = audit["overrides"]["test_reduction"]["source"]
         .as_str()
         .unwrap_or("none");
     let override_active = policy_allowed || test_reduction_allowed;
@@ -3587,29 +3856,7 @@ fn render_linear_risk_score_comment(audit: &Value) -> String {
     }));
 
     if override_active {
-        let mut parts = Vec::new();
-        if policy_allowed {
-            let apps = audit["overrides"]["policy_change"]["approvers"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let who = format_approvers_summary(apps);
-            if who.is_empty() {
-                parts.push(format!("policy_change via {policy_source}"));
-            } else {
-                parts.push(format!("policy_change via {policy_source}: {who}"));
-            }
-        }
-        if test_reduction_allowed {
-            let apps = audit["overrides"]["test_reduction"]["approvers"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let who = format_approvers_summary(apps);
-            if who.is_empty() {
-                parts.push(format!("test_reduction via {test_source}"));
-            } else {
-                parts.push(format!("test_reduction via {test_source}: {who}"));
-            }
-        }
+        let parts = format_override_parts(audit, policy_allowed, test_reduction_allowed);
         areas.push(json!({
             "name": sanitize_linear_text("Maintainer Override", 60),
             "level": 2,
@@ -3634,22 +3881,6 @@ fn render_linear_risk_score_comment(audit: &Value) -> String {
     });
     let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     format!("<!-- linear:extension {serialized} -->")
-}
-
-#[allow(dead_code)]
-fn render_summary(audit: &Value) -> String {
-    render_summary_with_options(audit, &SummaryRenderOpts::default())
-}
-
-#[allow(dead_code)]
-fn render_summary_with_explanation(audit: &Value, advisory_explanation: Option<&str>) -> String {
-    render_summary_with_options(
-        audit,
-        &SummaryRenderOpts {
-            advisory_explanation,
-            ..Default::default()
-        },
-    )
 }
 
 fn render_summary_with_options(audit: &Value, render_opts: &SummaryRenderOpts<'_>) -> String {
@@ -3701,9 +3932,6 @@ fn render_summary_with_options(audit: &Value, render_opts: &SummaryRenderOpts<'_
     let test_source = audit["overrides"]["test_reduction"]["source"]
         .as_str()
         .unwrap_or("none");
-    let test_approvers = audit["overrides"]["test_reduction"]["approvers"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
 
     let policy_status = if policy_files.is_empty() {
         "Clean (0 protected files touched)".to_owned()
@@ -3784,23 +4012,8 @@ fn render_summary_with_options(audit: &Value, render_opts: &SummaryRenderOpts<'_
         md_cell(&policy_status)
     );
     if policy_allowed || test_reduction_allowed {
-        let mut override_parts = Vec::new();
-        if policy_allowed {
-            let who = format_approvers_summary(policy_approvers);
-            if who.is_empty() {
-                override_parts.push(format!("policy_change via {policy_source}"));
-            } else {
-                override_parts.push(format!("policy_change via {policy_source}: {who}"));
-            }
-        }
-        if test_reduction_allowed {
-            let who = format_approvers_summary(test_approvers);
-            if who.is_empty() {
-                override_parts.push(format!("test_reduction via {test_source}"));
-            } else {
-                override_parts.push(format!("test_reduction via {test_source}: {who}"));
-            }
-        }
+        let mut override_parts =
+            format_override_parts(audit, policy_allowed, test_reduction_allowed);
         if policy_source == "github_pr_review" || test_source == "github_pr_review" {
             override_parts.push(
                 "GitHub API reported PR review actor; does not prove human identity".to_owned(),
@@ -4052,66 +4265,8 @@ fn render_summary_with_options(audit: &Value, render_opts: &SummaryRenderOpts<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestFixture as Fixture;
     use std::fs;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.kineti/native-gate-tests")
-                .join(store::nonce().unwrap());
-            fs::create_dir_all(&path).unwrap();
-            Self(path.canonicalize().unwrap())
-        }
-
-        fn write(&self, rel: &str, content: &str) {
-            let full = self.0.join(rel);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(full, content).unwrap();
-        }
-
-        fn git(&self, args: &[&str]) -> String {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&self.0)
-                .args(args)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        }
-
-        fn commit(&self, message: &str) -> String {
-            self.git(&["add", "-A"]);
-            self.git(&[
-                "-c",
-                "user.name=Kineti Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                message,
-            ]);
-            self.git(&["rev-parse", "HEAD"])
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn validates_and_rejects_git_refs() {
@@ -5710,5 +5865,342 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
             .map(|a| a["name"].as_str().unwrap())
             .collect();
         assert!(area_names.contains(&"Maintainer Override"));
+    }
+
+    #[test]
+    fn preload_rust_test_flags_batch_handles_added_deleted_missing_and_attributes() {
+        let fx = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+        fx.write(
+            "src/removed_unit.rs",
+            "#[tokio::test]\nasync fn old_case() {}\n",
+        );
+        fx.write(
+            "src/hidden_attr.rs",
+            "pub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod t {}\n",
+        );
+        let base_sha = fx.commit("base");
+
+        fs::remove_file(fx.join("src/removed_unit.rs")).unwrap();
+        fx.write("src/lib.rs", "pub fn answer() -> u32 { 43 }\n");
+        fx.write(
+            "src/hidden_attr.rs",
+            "pub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod t {}\n",
+        );
+        fx.write(
+            "src/added_unit.rs",
+            "#[my_mod::test]\nfn new_case() { assert!(true); }\n",
+        );
+        let head_sha = fx.commit("head");
+        let diff = git_diff_unified_zero(&fx, &base_sha, &head_sha).unwrap();
+        let cache =
+            preload_rust_test_flags(&fx, &base_sha, &head_sha, &diff, &BasePolicy::default());
+        assert_eq!(cache.get("src/lib.rs").copied(), Some(false));
+        assert_eq!(cache.get("src/removed_unit.rs").copied(), Some(true));
+        assert_eq!(cache.get("src/hidden_attr.rs").copied(), Some(true));
+        assert_eq!(cache.get("src/added_unit.rs").copied(), Some(true));
+        assert!(!cache.contains_key("src/nonexistent.rs"));
+    }
+
+    #[test]
+    fn fail_fast_skips_checks_compare_base_and_require_ci_while_emitting_signed_audit() {
+        let fx = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write(
+            ".kineti/gate.json",
+            &serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {
+                    "unit": ["/bin/sh", "-c", "touch ran-marker && printf '1 pass\\n0 fail\\n'"]
+                },
+                "required_tests": { "unit": ["tests/"] },
+                "protected_paths": [".kineti/gate.json"],
+                "max_deleted_tests": 0
+            }))
+            .unwrap(),
+        );
+        fx.write(
+            "tests/test_app.py",
+            "def test_keep():\n    assert True\n\ndef test_drop():\n    assert True\n",
+        );
+        let base_sha = fx.commit("base");
+
+        fx.write("tests/test_app.py", "def test_keep():\n    assert True\n");
+        let head_sha = fx.commit("drop test");
+
+        let outcome = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: head_sha,
+                run_checks: true,
+                compare_base: true,
+                require_ci: true,
+                fail_fast: true,
+                audit_out: Some(PathBuf::from("audit.json")),
+                summary_out: Some(PathBuf::from("summary.md")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(outcome.blocked);
+        assert!(!fx.join("ran-marker").exists());
+        assert!(outcome.audit["evidence_checks"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(outcome.audit["evidence_failures"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let audit_doc: Value =
+            serde_json::from_str(&fs::read_to_string(fx.join("audit.json")).unwrap()).unwrap();
+        let pub_pem = audit_doc["issuer_key"].as_str().unwrap();
+        assert!(verify_audit_with_policy(&audit_doc, pub_pem, false));
+        assert!(!fs::read_to_string(fx.join("summary.md"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn require_explicit_tests_fails_closed_on_empty_checks_missing_tests_and_invalid_timeouts() {
+        for (name, gate_doc, expected_substr) in [
+            (
+                "empty-checks",
+                json!({
+                    "version": 1,
+                    "required_checks": [],
+                    "commands": {},
+                    "protected_paths": [".kineti/gate.json"]
+                }),
+                "required_checks",
+            ),
+            (
+                "missing-tests",
+                json!({
+                    "version": 1,
+                    "required_checks": ["unit"],
+                    "commands": { "unit": ["/bin/sh", "-c", "printf '1 pass\\n0 fail\\n'"] },
+                    "protected_paths": [".kineti/gate.json"]
+                }),
+                "required_tests",
+            ),
+            (
+                "invalid-timeout",
+                json!({
+                    "version": 1,
+                    "required_checks": ["unit"],
+                    "commands": { "unit": ["/bin/sh", "-c", "printf '1 pass\\n0 fail\\n'"] },
+                    "required_tests": { "unit": ["tests/"] },
+                    "timeouts": { "unit": 0 },
+                    "protected_paths": [".kineti/gate.json"]
+                }),
+                "invalid timeout",
+            ),
+        ] {
+            let fx = Fixture::new();
+            fx.git(&["init", "-b", "main"]);
+            fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+            fx.write(
+                ".kineti/gate.json",
+                &serde_json::to_string_pretty(&gate_doc).unwrap(),
+            );
+            fx.write("tests/test_app.py", "def test_ok():\n    assert True\n");
+            let base_sha = fx.commit("base");
+            fx.write("app.txt", "change\n");
+            let head_sha = fx.commit("head");
+
+            let out = run_detailed(
+                &fx,
+                PrCheckOpts {
+                    base_ref: base_sha,
+                    head_ref: head_sha,
+                    run_checks: true,
+                    require_explicit_tests: true,
+                    bootstrap_ci_state_goal: Some("CI test".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(out.blocked, "case {name} must block");
+            let failures = out.audit["evidence_failures"].to_string();
+            assert!(
+                failures.contains(expected_substr),
+                "case {name}: expected '{expected_substr}' in {failures}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_ci_state_goal_creates_only_state_preserves_existing_and_fails_on_orphan_records() {
+        let fx1 = Fixture::new();
+        crate::init::bootstrap_ci_state_only(&fx1, "CI verification goal").unwrap();
+        let st = store::state(&fx1).unwrap();
+        assert_eq!(st["root_goal"], "CI verification goal");
+        assert!(!fx1.join(".kineti/gate.json").exists());
+
+        // Preserves existing state.json even when goal differs.
+        crate::init::bootstrap_ci_state_only(&fx1, "Different goal").unwrap();
+        assert_eq!(
+            store::state(&fx1).unwrap()["root_goal"],
+            "CI verification goal"
+        );
+
+        // Fails closed if historical evidence.jsonl exists without state.json.
+        let fx2 = Fixture::new();
+        fx2.write(".kineti/evidence.jsonl", "{}\n");
+        let err = crate::init::bootstrap_ci_state_only(&fx2, "New goal").unwrap_err();
+        assert_eq!(err.0, 3);
+    }
+
+    #[test]
+    fn allow_ci_merge_checkout_allows_synthetic_merge_head_and_rejects_override_combo() {
+        let fx = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write(
+            ".kineti/gate.json",
+            &serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": { "unit": ["/bin/sh", "-c", "printf '1 pass\\n0 fail\\n'"] },
+                "required_tests": { "unit": ["tests/"] },
+                "protected_paths": [".kineti/gate.json"]
+            }))
+            .unwrap(),
+        );
+        fx.write("tests/test_app.py", "def test_ok():\n    assert True\n");
+        let base_sha = fx.commit("base");
+
+        fx.git(&["checkout", "-b", "pr"]);
+        fx.write("feature.txt", "pr change\n");
+        let pr_sha = fx.commit("pr");
+
+        fx.git(&["checkout", "main"]);
+        fx.write("main.txt", "main advance\n");
+        fx.commit("main advance");
+        fx.git(&[
+            "-c",
+            "user.name=Kineti Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "pr",
+            "-m",
+            "synthetic merge",
+        ]);
+        let merge_sha = fx.git(&["rev-parse", "HEAD"]);
+        assert_ne!(merge_sha, pr_sha);
+
+        // Without allow_ci_merge_checkout, HEAD != pr_sha must fail with exit 2.
+        let err = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: pr_sha.clone(),
+                run_checks: true,
+                bootstrap_ci_state_goal: Some("Merge test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+
+        // Combination with override_evidence_path is rejected with exit 2.
+        let combo_err = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: pr_sha.clone(),
+                run_checks: true,
+                allow_ci_merge_checkout: true,
+                override_evidence_path: Some(PathBuf::from("override.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(combo_err.0, 2);
+
+        // With allow_ci_merge_checkout, synthetic merge checkout succeeds.
+        let ok = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: pr_sha,
+                run_checks: true,
+                allow_ci_merge_checkout: true,
+                bootstrap_ci_state_goal: Some("Merge test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ok.blocked);
+    }
+
+    #[test]
+    fn baseline_out_writes_only_when_unblocked() {
+        let fx = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write(
+            ".kineti/gate.json",
+            &serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": { "unit": ["/bin/sh", "-c", "printf '2 passed in 0.01s\\n'"] },
+                "parsers": { "unit": "pytest" },
+                "required_tests": { "unit": ["tests/"] },
+                "protected_paths": [".kineti/gate.json"]
+            }))
+            .unwrap(),
+        );
+        fx.write(
+            "tests/test_app.py",
+            "def test_one():\n    assert True\n\ndef test_two():\n    assert True\n",
+        );
+        let base_sha = fx.commit("base");
+
+        // Unblocked PR writes baseline-ok.json.
+        fx.write("app.txt", "clean\n");
+        let ok_head = fx.commit("clean");
+        let ok = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: ok_head,
+                run_checks: true,
+                bootstrap_ci_state_goal: Some("Baseline test".into()),
+                baseline_out: Some(PathBuf::from("baseline-ok.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ok.blocked);
+        let loaded =
+            baseline::load_file_with_policy(&fx.join("baseline-ok.json"), None, false).unwrap();
+        assert_eq!(loaded.checks.get("unit").copied(), Some(2));
+
+        // Blocked PR does not write baseline-blocked.json.
+        fx.write("tests/test_app.py", "def test_one():\n    assert True\n");
+        let blocked_head = fx.commit("drop");
+        let blk = run_detailed(
+            &fx,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: blocked_head,
+                run_checks: true,
+                baseline_out: Some(PathBuf::from("baseline-blocked.json")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(blk.blocked);
+        assert!(!fx.join("baseline-blocked.json").exists());
     }
 }

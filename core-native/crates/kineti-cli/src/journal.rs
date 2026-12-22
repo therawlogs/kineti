@@ -4,7 +4,7 @@ use crate::{
     store::{self, Error, Result},
 };
 use serde_json::{Map, Value};
-use std::{fs, path::Path};
+use std::path::Path;
 
 // Original Number.toFixed(6), rounding the exact binary value, with ties upward
 // in magnitude. Rust's decimal formatter uses a different tie rule.
@@ -68,23 +68,25 @@ fn delimited(parts: &[&str]) -> String {
 pub fn read(root: &Path) -> Result<Vec<Value>> {
     let file = root.join(".kineti/journal.jsonl");
     let checkpoint = root.join(".kineti/journal.jsonl.checkpoint.json");
-    if checkpoint.exists() {
+    let rows = if checkpoint.exists() {
         let c = store::read(&checkpoint)?;
-        let bytes = fs::read(&file)
+        let (bytes, sha) = store::read_bytes_with_sha256(&file)
             .map_err(|_| Error(3, "initialized accounting journal missing".into()))?;
         if c["version"] != 1
             || c["bytes"].as_u64() != Some(bytes.len() as u64)
-            || c["sha256"] != digest(&bytes)
+            || c["sha256"] != sha
         {
             return store::fail(
                 3,
                 "accounting journal checkpoint differs; inspected recovery required",
             );
         }
+        store::parse_lines_bytes(&file, &bytes)?
     } else if root.join(".kineti/journal.jsonl.initialized").exists() {
         return store::fail(3, "initialized accounting journal checkpoint missing");
-    }
-    let rows = store::lines(&file)?;
+    } else {
+        store::lines(&file)?
+    };
     let mut previous = "GENESIS";
     for row in &rows {
         let id = row["id"].as_str().unwrap_or("unknown-record");
