@@ -16,6 +16,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core-native -> target"
+      - run: bash -n scripts/action-verify.sh && python3 -m py_compile scripts/ci_release.py scripts/accept-native-install.py
       - run: cargo fmt --manifest-path core-native/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path core-native/Cargo.toml --all-targets -- -D warnings
       - run: TZ=UTC cargo test --locked --manifest-path core-native/Cargo.toml
@@ -39,6 +43,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core-native -> target"
       - name: Run Kineti PR Verification Gate (self-dogfood)
         uses: ./
         with:

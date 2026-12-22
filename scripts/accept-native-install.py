@@ -13,6 +13,49 @@ import tarfile
 import urllib.parse
 import urllib.request
 
+_GENERIC_HOST_PATHS = frozenset({
+    "/", "/tmp", "/usr", "/opt", "/var", "/etc", "/bin", "/lib",
+    "/home", "/Users", "/private", "/private/tmp", "/private/var",
+})
+_FIXED_HOST_NEEDLES = (
+    b"/home/runner/",
+    b"/Users/runner/",
+    b"/.kineti/cargo-home",
+    b"/.kineti/ci-home",
+)
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int]:
+    """Parse X.Y.Z (ignoring optional prerelease suffix) into an integer tuple."""
+    core = version.split("-", 1)[0]
+    major, minor, patch = (int(part) for part in core.split("."))
+    return (major, minor, patch)
+
+
+def check_prebuilt_host_paths(binary_bytes: bytes, root: Path, env: dict[str, str]) -> None:
+    """Fail if build-host paths appear in a distributable prebuilt release binary."""
+    candidates = [
+        Path.home(),
+        root,
+        Path(env.get("CARGO_HOME") or str(Path.home() / ".cargo")),
+        Path(env.get("RUSTUP_HOME") or str(Path.home() / ".rustup")),
+    ]
+    needles = list(_FIXED_HOST_NEEDLES)
+    for path in candidates:
+        for variant in (str(path), str(path.resolve())):
+            cleaned = variant.rstrip("/") if variant != "/" else "/"
+            if len(cleaned) < 4 or cleaned in _GENERIC_HOST_PATHS:
+                continue
+            raw = os.fsencode(cleaned)
+            if raw not in needles:
+                needles.append(raw)
+    for needle in needles:
+        if needle in binary_bytes:
+            raise RuntimeError(
+                f"Absolute build-host path leaked into prebuilt release binary: {needle!r}"
+            )
+
+
 def fetch_published_archives(destination, version, cargo_sha256, npm_sha256):
     """Read fixed registries only and retain exact approved bytes before installs."""
     class RegistryRedirects(urllib.request.HTTPRedirectHandler):
@@ -210,6 +253,17 @@ with tarfile.open(archive) as packed:
     expected_binary_sha = hashlib.sha256(selected).hexdigest()
     assert expected_binary_sha == checksum_manifest["targets"][options.target]
     assert hashlib.sha256((npm_root / "bin/kineti").read_bytes()).hexdigest() == expected_binary_sha
+    if (not options.published_registry) or (parse_semver_tuple(VERSION) >= (1, 4, 0)):
+        check_prebuilt_host_paths(selected, root, env)
+        standalone = artifacts / f"kineti-v{VERSION}-{options.target}.tar.gz"
+        if standalone.is_file():
+            with tarfile.open(standalone) as standalone_tar:
+                member = standalone_tar.extractfile("kineti")
+                assert member is not None, "Standalone tarball missing kineti member"
+                assert hashlib.sha256(member.read()).hexdigest() == expected_binary_sha
+        report["prebuilt_binary_host_path_hygiene"] = True
+    else:
+        report["prebuilt_binary_host_path_hygiene"] = "skipped_pre_1_4_0"
     installed_package = npm_root / "lib/node_modules/kineti"
     for member in packed.getmembers():
         relative = PurePosixPath(member.name)

@@ -115,42 +115,7 @@ jobs:
             echo "ERROR: Neither crates.io OIDC nor CARGO_REGISTRY_TOKEN is available" >&2
             exit 1
           fi
-          python3 - <<'PYCHECK'
-          import json, os, urllib.error, urllib.request
-
-          ver = os.environ["VERSION"]
-          pub_crates = os.environ["PUBLISH_CRATES"] == "true"
-          pub_npm = os.environ["PUBLISH_NPM"] == "true"
-
-          if pub_npm and os.environ.get("NPM_TOKEN"):
-              token = os.environ["NPM_TOKEN"]
-              req = urllib.request.Request(
-                  "https://registry.npmjs.org/-/whoami",
-                  headers={"Authorization": f"Bearer {token}", "User-Agent": f"kineti-release/{ver}"},
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      body = json.loads(resp.read().decode())
-                      print(f"npm_whoami_ok=true user={body.get('username', '<ok>')}")
-              except urllib.error.HTTPError as e:
-                  raise SystemExit(f"ERROR: NPM_TOKEN failed authentication (HTTP {e.code})")
-
-          def exists(url):
-              r = urllib.request.Request(url, headers={"User-Agent": f"kineti-release/{ver}"})
-              try:
-                  with urllib.request.urlopen(r, timeout=30) as resp:
-                      return resp.status == 200
-              except urllib.error.HTTPError as e:
-                  if e.code == 404:
-                      return False
-                  raise
-
-          if pub_crates and exists(f"https://crates.io/api/v1/crates/kineti-cli/{ver}"):
-              raise SystemExit(f"ERROR: kineti-cli {ver} already exists on crates.io")
-          if pub_npm and exists(f"https://registry.npmjs.org/kineti/{ver}"):
-              raise SystemExit(f"ERROR: kineti@{ver} already exists on npm")
-          print("preflight_registries_unoccupied=true")
-          PYCHECK
+          python3 scripts/ci_release.py publish-preflight
 
       - name: Publish kineti-cli to crates.io
         if: inputs.publish_crates
@@ -161,27 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo publish --locked --manifest-path core-native/crates/kineti-cli/Cargo.toml
-          python3 - <<'PYCRATES'
-          import json, os, time, urllib.error, urllib.request
-          ver = os.environ["VERSION"]
-          url = f"https://crates.io/api/v1/crates/kineti-cli/{ver}"
-          last_err = None
-          for _ in range(1, 13):
-              try:
-                  req = urllib.request.Request(url, headers={"User-Agent": f"kineti-release/{ver}"})
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      data = json.loads(resp.read().decode())
-                  checksum = str(data["version"]["checksum"])
-                  print("published_crates_version=" + str(data["version"]["num"]))
-                  print("published_crates_sha256=" + checksum)
-                  print("crates_sha256_matches_reviewed=" + str(checksum == os.environ["EXPECTED_CARGO_SHA256"]).lower())
-                  break
-              except urllib.error.HTTPError as e:
-                  last_err = e
-                  time.sleep(10)
-          else:
-              raise SystemExit(f"ERROR: crates.io API did not return kineti-cli {ver} after publish: {last_err}")
-          PYCRATES
+          python3 scripts/ci_release.py wait-crates
 
       - name: Publish exact reviewed tarball to npm with provenance
         if: inputs.publish_npm
@@ -200,34 +145,7 @@ jobs:
             unset NPM_CONFIG_USERCONFIG
           fi
           npm publish ".kineti/release-pkgs/kineti-${VERSION}.tgz" --provenance --access public --registry https://registry.npmjs.org
-          python3 - <<'PYNPM'
-          import hashlib, json, os, time, urllib.error, urllib.request
-          ver = os.environ["VERSION"]
-          url = f"https://registry.npmjs.org/kineti/{ver}"
-          last_err = None
-          for attempt in range(1, 31):
-              try:
-                  req = urllib.request.Request(
-                      f"{url}?_t={int(time.time())}",
-                      headers={"User-Agent": f"kineti-release/{ver}", "Cache-Control": "no-cache"},
-                  )
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      meta = json.loads(resp.read().decode())
-                  tarball_url = meta["dist"]["tarball"]
-                  with urllib.request.urlopen(tarball_url, timeout=60) as resp:
-                      raw = resp.read()
-                  actual = hashlib.sha256(raw).hexdigest()
-                  print(f"published_npm_version={meta['version']} attempt={attempt}")
-                  print("published_npm_tarball=" + tarball_url)
-                  print("published_npm_sha256=" + actual)
-                  assert actual == os.environ["EXPECTED_NPM_SHA256"], "Published npm tarball SHA-256 differs from reviewed archive"
-                  break
-              except urllib.error.HTTPError as e:
-                  last_err = e
-                  time.sleep(10)
-          else:
-              raise SystemExit(f"ERROR: npm registry did not return kineti@{ver} after 5 minutes: {last_err}")
-          PYNPM
+          python3 scripts/ci_release.py wait-npm
 
       - name: Remove temporary npmrc
         if: always()
