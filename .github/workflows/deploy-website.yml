@@ -54,7 +54,7 @@ jobs:
           EXPECTED_VERSION="$(jq -r '.version' package.json)"
           for attempt in 1 2 3 4 5; do
             BODY="$(curl --proto '=https' --tlsv1.2 -fsSL "https://getkineti.com/?cb=$(date +%s)-${attempt}")"
-            DOCS_BODY="$(curl --proto '=https' --tlsv1.2 -fsSL "https://getkineti.com/docs.html?cb=$(date +%s)-${attempt}")"
+            DOCS_BODY="$(curl --proto '=https' --tlsv1.2 -fsSL "https://getkineti.com/docs?cb=$(date +%s)-${attempt}")"
             if printf '%s' "$BODY" | grep -Fq "$EXPECTED_VERSION" && printf '%s' "$DOCS_BODY" | grep -Fq "$EXPECTED_VERSION"; then
               echo "Verified getkineti.com serves version $EXPECTED_VERSION"
               exit 0
