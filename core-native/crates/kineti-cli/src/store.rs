@@ -1,5 +1,5 @@
 //! Project-local files, strict records, and interruption-visible locks.
-use crate::compat::{canonical, digest};
+use crate::compat::{canonical, digest, hex_encode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Gate failure with stable process exit meaning.
@@ -35,17 +35,162 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn fail<T>(code: i32, text: impl Into<String>) -> Result<T> {
     Err(Error(code, text.into()))
 }
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Current UTC Unix timestamp in signed nanoseconds.
+pub(crate) fn now_unix_nanos() -> i128 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+/// Strictly parse an ASCII RFC 3339 timestamp into signed Unix epoch nanoseconds.
+pub(crate) fn parse_rfc3339_unix_nanos(s: &str) -> Option<i128> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let digits = |start: usize, len: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for &c in b.get(start..start + len)? {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + u32::from(c - b'0');
+        }
+        Some(v)
+    };
+    let year = digits(0, 4)? as i64;
+    let month = digits(5, 2)?;
+    let day = digits(8, 2)?;
+    let hour = digits(11, 2)? as i64;
+    let min = digits(14, 2)? as i64;
+    let sec = digits(17, 2)? as i64;
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut idx = 19;
+    let mut nanos = 0i128;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let mut frac_len = 0usize;
+        let mut scale = 100_000_000i128;
+        while let Some(&c) = b.get(idx) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            if frac_len < 9 {
+                nanos += i128::from(c - b'0') * scale;
+                scale /= 10;
+            }
+            frac_len += 1;
+            idx += 1;
+        }
+        if frac_len == 0 {
+            return None;
+        }
+    }
+    let offset_sec = match b.get(idx) {
+        Some(b'Z' | b'z') => {
+            idx += 1;
+            0i64
+        }
+        Some(&sign @ (b'+' | b'-')) => {
+            let oh = digits(idx + 1, 2)? as i64;
+            if b.get(idx + 3) != Some(&b':') {
+                return None;
+            }
+            let om = digits(idx + 4, 2)? as i64;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            idx += 6;
+            let mag = oh * 3600 + om * 60;
+            if sign == b'+' {
+                mag
+            } else {
+                -mag
+            }
+        }
+        _ => return None,
+    };
+    if idx != b.len() {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec - offset_sec;
+    Some(i128::from(secs) * 1_000_000_000 + nanos)
+}
+
 /// UTC timestamp independent of the local timezone.
 pub fn now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap()
+    let total_ns = now_unix_nanos();
+    let secs = total_ns.div_euclid(1_000_000_000) as i64;
+    let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hour = tod / 3600;
+    let min = (tod % 3600) / 60;
+    let sec = tod % 60;
+    if nanos == 0 {
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    } else {
+        let mut frac = format!("{nanos:09}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
+    }
 }
 /// Random identifier from the supported operating systems.
 pub fn nonce() -> Result<String> {
     let mut b = [0u8; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+    Ok(hex_encode(&b))
 }
 /// Read raw bytes of a regular file without following leaf or Kineti-owned symlinks.
 pub fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
@@ -111,9 +256,8 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
         &(serde_json::to_string_pretty(value)? + "\n").into_bytes(),
     )
 }
-/// Stream-hash a regular file in 64 KiB chunks without following a trailing symlink.
-/// Refuses symlinks, directories, FIFOs, sockets, and device nodes with exit code 3.
-pub fn hash_file_nofollow(path: &Path) -> Result<String> {
+/// Stream-hash a regular file using a caller-supplied scratch buffer without following a trailing symlink.
+pub(crate) fn hash_file_nofollow_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
     #[cfg(unix)]
     let mut f = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -128,17 +272,21 @@ pub fn hash_file_nofollow(path: &Path) -> Result<String> {
         return fail(3, format!("non-regular file refused: {}", path.display()));
     }
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 65536];
     loop {
-        match f.read(&mut buf) {
+        match f.read(buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    let out = hasher.finalize();
-    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex_encode(&hasher.finalize()))
+}
+/// Stream-hash a regular file in 64 KiB chunks without following a trailing symlink.
+/// Refuses symlinks, directories, FIFOs, sockets, and device nodes with exit code 3.
+pub fn hash_file_nofollow(path: &Path) -> Result<String> {
+    let mut buf = vec![0u8; 65536];
+    hash_file_nofollow_with_buf(path, &mut buf)
 }
 /// Refuse symbolic links at the destination leaf and within Kineti-owned subtrees,
 /// while allowing canonical OS or user-root ancestor symlinks (such as `/tmp` or a
@@ -427,6 +575,7 @@ fn collect_gitignores(
     root: &Path,
     dir: &Path,
     depth: usize,
+    buf: &mut [u8],
     out: &mut Vec<(String, String)>,
 ) -> Result<()> {
     if depth >= MAX_INVENTORY_DEPTH {
@@ -452,7 +601,7 @@ fn collect_gitignores(
                     digest(format!("symlink:{}", fs::read_link(&p)?.display())),
                 ));
             } else if ft.is_file() {
-                out.push((rel, hash_file_nofollow(&p)?));
+                out.push((rel, hash_file_nofollow_with_buf(&p, buf)?));
             }
             continue;
         }
@@ -478,7 +627,7 @@ fn collect_gitignores(
                 continue;
             }
         }
-        collect_gitignores(root, &p, depth + 1, out)?;
+        collect_gitignores(root, &p, depth + 1, buf, out)?;
     }
     Ok(())
 }
@@ -510,7 +659,7 @@ fn git_exclude_file(root: &Path) -> PathBuf {
     root.join(".git/info/exclude")
 }
 
-fn inventory_git(root: &Path) -> Result<Vec<(String, String)>> {
+fn inventory_git(root: &Path, buf: &mut [u8]) -> Result<Vec<(String, String)>> {
     let out = Command::new("git")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -570,7 +719,7 @@ fn inventory_git(root: &Path) -> Result<Vec<(String, String)>> {
                 digest(format!("symlink:{}", fs::read_link(&full)?.display())),
             ));
         } else if meta.file_type().is_file() {
-            entries.push((rel.to_string(), hash_file_nofollow(&full)?));
+            entries.push((rel.to_string(), hash_file_nofollow_with_buf(&full, buf)?));
         } else if meta.file_type().is_dir() {
             // Submodule/gitlink directory entry.
             continue;
@@ -578,13 +727,13 @@ fn inventory_git(root: &Path) -> Result<Vec<(String, String)>> {
             return fail(3, format!("non-regular file in inventory refused: {rel}"));
         }
     }
-    collect_gitignores(root, root, 0, &mut entries)?;
+    collect_gitignores(root, root, 0, buf, &mut entries)?;
     let exclude_path = git_exclude_file(root);
     match fs::symlink_metadata(&exclude_path) {
         Ok(meta) if meta.file_type().is_file() => {
             entries.push((
                 ".git/info/exclude".to_string(),
-                hash_file_nofollow(&exclude_path)?,
+                hash_file_nofollow_with_buf(&exclude_path, buf)?,
             ));
         }
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -625,10 +774,13 @@ fn configured_excludes(root: &Path) -> Vec<String> {
 
 fn excluded_by_config(name: &str, rel: &str, excludes: &[String]) -> bool {
     excludes.iter().any(|excl| {
+        let prefix_match = rel
+            .strip_prefix(excl.as_str())
+            .is_some_and(|r| r.starts_with('/'));
         if excl.contains('/') {
-            rel == excl || rel.starts_with(&format!("{excl}/"))
+            rel == excl || prefix_match
         } else {
-            name == excl || rel == excl || rel.starts_with(&format!("{excl}/"))
+            name == excl || rel == excl || prefix_match
         }
     })
 }
@@ -638,6 +790,7 @@ fn inventory_walk(
     dir: &Path,
     depth: usize,
     excludes: &[String],
+    buf: &mut [u8],
     out: &mut Vec<(String, String)>,
 ) -> Result<()> {
     if depth >= MAX_INVENTORY_DEPTH {
@@ -669,9 +822,9 @@ fn inventory_walk(
                 digest(format!("symlink:{}", fs::read_link(&p)?.display())),
             ));
         } else if ft.is_dir() {
-            inventory_walk(root, &p, depth + 1, excludes, out)?;
+            inventory_walk(root, &p, depth + 1, excludes, buf, out)?;
         } else if ft.is_file() {
-            out.push((rel.to_string(), hash_file_nofollow(&p)?));
+            out.push((rel.to_string(), hash_file_nofollow_with_buf(&p, buf)?));
         } else {
             return fail(3, format!("non-regular file in inventory refused: {rel}"));
         }
@@ -682,12 +835,13 @@ fn inventory_walk(
 /// Native two-tier streaming inventory: Git-aware when `root` is a Git worktree root with
 /// `git` available on `PATH`, falling back to a bounded pure-Rust `O_NOFOLLOW` walker.
 pub fn inventory(root: &Path) -> Result<Value> {
+    let mut buf = vec![0u8; 65536];
     let mut entries = if is_git_worktree_root(root) {
-        inventory_git(root)?
+        inventory_git(root, &mut buf)?
     } else {
         let excludes = configured_excludes(root);
         let mut out = Vec::new();
-        inventory_walk(root, root, 0, &excludes, &mut out)?;
+        inventory_walk(root, root, 0, &excludes, &mut buf, &mut out)?;
         out
     };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1190,5 +1344,63 @@ mod freshness_tests {
             inventory_digest(&after_gitignore).unwrap(),
             inventory_digest(&after_exclude).unwrap()
         );
+    }
+
+    #[test]
+    fn rfc3339_parser_and_formatter_edge_cases() {
+        let formatted = now();
+        let parsed = parse_rfc3339_unix_nanos(&formatted).expect("now() must parse");
+        assert!(parsed > 0);
+        // Epoch & 1970-2099 round-trip checks
+        assert_eq!(parse_rfc3339_unix_nanos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_unix_nanos("1970-01-01t00:00:00z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_nanos("1970-01-01 00:00:00-00:00"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_nanos("1970-01-01T01:00:00+01:00"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_nanos("1969-12-31T23:59:00Z"),
+            Some(-60_000_000_000)
+        );
+        // Fractional nanos & extra digits
+        assert_eq!(
+            parse_rfc3339_unix_nanos("1970-01-01T00:00:00.5Z"),
+            Some(500_000_000)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_nanos("1970-01-01T00:00:00.123456789999Z"),
+            Some(123_456_789)
+        );
+        // Leap years & leap second
+        assert!(parse_rfc3339_unix_nanos("2000-02-29T12:00:00Z").is_some());
+        assert!(parse_rfc3339_unix_nanos("2024-02-29T12:00:00Z").is_some());
+        assert!(parse_rfc3339_unix_nanos("2026-12-31T23:59:60Z").is_some());
+        assert!(parse_rfc3339_unix_nanos("2099-12-31T23:59:59Z").is_some());
+        // Truncate-toward-zero parity for -60s boundary
+        let future_60_9 = parse_rfc3339_unix_nanos("1970-01-01T00:01:00.900000000Z").unwrap();
+        assert_eq!((0 - future_60_9) / 1_000_000_000, -60);
+        // Reject invalid inputs
+        for bad in [
+            "",
+            "1900-02-29T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:61Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00+00:60",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00Z ",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_unix_nanos(bad), None, "should reject {bad}");
+        }
     }
 }

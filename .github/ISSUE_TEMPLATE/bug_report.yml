@@ -42,8 +42,8 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Provide operating system, Bun version, and Rust version.
-      placeholder: "macOS 15 (ARM64) / Linux x86_64, Bun 1.2.0, Rust 1.80.0"
+      description: Provide operating system, architecture, Kineti version, and Rust version (if building from source).
+      placeholder: "macOS 15 (ARM64) / Linux x86_64, Kineti 1.3.0, Rust 1.100.0"
     validations:
       required: true
 

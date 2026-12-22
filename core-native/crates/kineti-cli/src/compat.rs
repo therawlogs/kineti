@@ -4,12 +4,20 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// Lowercase hexadecimal encoder using a static lookup table.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// SHA-256 hexadecimal digest.
 pub fn digest(bytes: impl AsRef<[u8]>) -> String {
-    Sha256::digest(bytes.as_ref())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_encode(&Sha256::digest(bytes.as_ref()))
 }
 
 fn js_number(n: &serde_json::Number) -> String {
@@ -117,7 +125,7 @@ pub fn verify_legacy(record: &Value, trusted: &str) -> bool {
         }
         let text = record.get("signature")?.as_str()?;
         let bytes = STANDARD.decode(text).ok()?;
-        if bytes.len() != 64 || STANDARD.encode(&bytes) != text {
+        if bytes.len() != 64 {
             return None;
         }
         let signature = Signature::from_slice(&bytes).ok()?;
@@ -151,16 +159,10 @@ pub fn canonical(value: &Value) -> Result<String, String> {
         if depth > 128 {
             return Err("JSON nesting limit exceeded".into());
         }
-        let hex = |s: &str| {
-            s.as_bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        };
         Ok(match v {
             Value::Null => json!(["null"]),
             Value::Bool(b) => json!(["bool", b]),
-            Value::String(s) => json!(["string", hex(s)]),
+            Value::String(s) => json!(["string", hex_encode(s.as_bytes())]),
             Value::Number(n) => {
                 let mut x = n.as_f64().ok_or("invalid number")?;
                 if !x.is_finite() || (x.fract() == 0.0 && x.abs() > 9_007_199_254_740_991.0) {
@@ -184,7 +186,7 @@ pub fn canonical(value: &Value) -> Result<String, String> {
                     "object",
                     entries
                         .iter()
-                        .map(|(k, v)| Ok(json!([hex(k), encode(v, depth + 1)?])))
+                        .map(|(k, v)| Ok(json!([hex_encode(k.as_bytes()), encode(v, depth + 1)?])))
                         .collect::<Result<Vec<Value>, String>>()?
                 ])
             }

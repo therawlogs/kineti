@@ -1,6 +1,6 @@
 //! Secret redaction and prompt-injection containment for untrusted PR evidence.
 
-use regex::Regex;
+use regex_lite::Regex;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 

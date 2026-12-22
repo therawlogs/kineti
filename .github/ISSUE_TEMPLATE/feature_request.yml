@@ -42,7 +42,7 @@ body:
     id: safety-and-spending
     attributes:
       label: Safety and Spending Considerations
-      description: How does this proposal interact with spend caps ($50 ceiling), undo safety (saga steps), or execution boundaries?
+      description: How does this proposal interact with spend caps ($75 ceiling), undo safety (saga steps), or execution boundaries?
       placeholder: Note any impacts on spending limits, file changes, or external network calls.
     validations:
       required: true

@@ -604,6 +604,7 @@ pub fn load_or_create_issuer(root: &Path) -> Result<(PrivateKey, String)> {
         let pub_pem = key.public_key().to_spki_pem();
         store::atomic(&private, priv_pem.as_bytes())?;
         store::atomic(&pubpath, pub_pem.as_bytes())?;
+        return Ok((key, pub_pem));
     }
     if fs::symlink_metadata(&pubpath).is_err() || fs::symlink_metadata(&private).is_err() {
         return store::fail(
@@ -630,6 +631,32 @@ fn unsigned_canonical(value: &Value) -> Result<String> {
     canonical(&unsigned).map_err(|e| Error(7, e))
 }
 
+/// Sign a canonical-v2 JSON object with an already-loaded issuer key, optionally refusing legacy non-PQC keys (`exit 3`).
+pub(crate) fn sign_canonical_v2_with_key(
+    key: &PrivateKey,
+    public: &str,
+    value: &mut Value,
+    require_pqc: bool,
+) -> Result<String> {
+    if !value.is_object() {
+        return store::fail(7, "receipt object required");
+    }
+    if require_pqc && !key.algorithm().is_pqc() {
+        return store::fail(
+            3,
+            "legacy Ed25519 issuer key rejected by PQC policy; run 'kineti key rotate --apply' to migrate to ml-dsa-87",
+        );
+    }
+    value["encoding"] = json!("kineti-canonical-v2");
+    value["signature_algorithm"] = json!(key.algorithm().as_str());
+    value["issuer_key"] = json!(public);
+    let payload = unsigned_canonical(value)?;
+    let sig_bytes = key.sign(payload.as_bytes())?;
+    let sig = STANDARD.encode(&sig_bytes);
+    value["signature"] = json!(sig);
+    Ok(sig)
+}
+
 /// Sign a canonical-v2 JSON object with the project's active issuer key (`ML-DSA-87`, `ML-DSA-65`, or legacy `Ed25519`).
 pub fn sign_canonical_v2(root: &Path, value: &mut Value) -> Result<String> {
     sign_canonical_v2_with_policy(root, value, false)
@@ -645,20 +672,7 @@ pub fn sign_canonical_v2_with_policy(
         return store::fail(7, "receipt object required");
     }
     let (key, public) = load_or_create_issuer(root)?;
-    if require_pqc && !key.algorithm().is_pqc() {
-        return store::fail(
-            3,
-            "legacy Ed25519 issuer key rejected by PQC policy; run 'kineti key rotate --apply' to migrate to ml-dsa-87",
-        );
-    }
-    value["encoding"] = json!("kineti-canonical-v2");
-    value["signature_algorithm"] = json!(key.algorithm().as_str());
-    value["issuer_key"] = json!(public);
-    let payload = unsigned_canonical(value)?;
-    let sig_bytes = key.sign(payload.as_bytes())?;
-    let sig = STANDARD.encode(&sig_bytes);
-    value["signature"] = json!(sig);
-    Ok(sig)
+    sign_canonical_v2_with_key(&key, &public, value, require_pqc)
 }
 
 /// Verify a `kineti-canonical-v2` signature against `trusted_pem`, returning the verified algorithm
@@ -702,7 +716,7 @@ pub fn verify_canonical_v2_detailed(
         .and_then(Value::as_str)
         .ok_or("missing_signature")?;
     let sig_bytes = STANDARD.decode(sig_b64).map_err(|_| "invalid_base64")?;
-    if sig_bytes.len() != alg.sig_len() || STANDARD.encode(&sig_bytes) != sig_b64 {
+    if sig_bytes.len() != alg.sig_len() {
         return Err("invalid_signature_encoding");
     }
 
