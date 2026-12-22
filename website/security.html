@@ -8,7 +8,7 @@
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
-<link rel="stylesheet" href="/styles.css?v=2">
+<link rel="stylesheet" href="/styles.css?v=3">
 <title>Kineti 1.3 — Security Policy</title>
 </head>
 <body>
@@ -50,7 +50,7 @@
 
     <h2>3. Trust Boundaries &amp; Execution Controls</h2>
     <ul>
-      <li><strong>Protected base-branch boundary:</strong> Kineti reads <code>.kineti/gate.json</code> strictly from the protected base commit (<code>git show &lt;base-ref&gt;:.kineti/gate.json</code>) on a protected CI runner. Same-account local runs cannot prevent an agent with local write access from editing files outside Kineti.</li>
+      <li><strong>Protected base-branch boundary:</strong> Kineti reads <code>.kineti/gate.json</code> strictly from the protected base commit (<code>git show &lt;base-ref&gt;:.kineti/gate.json</code>) on a protected Linux GitHub Actions runner (self-hosted status checks and artifacts, not a SaaS portal). Same-account local runs on macOS/Linux provide fast pre-push feedback only and cannot prevent an agent with local write access from editing files outside Kineti (Windows requires WSL2/Docker).</li>
       <li><strong>Scrubbed execution &amp; isolation:</strong> Test execution scrubs ambient credentials (<code>env_clear()</code> + safe allowlist), hashes workspace files with <code>O_NOFOLLOW</code>, requests <code>0600</code> permissions for runtime state and issuer keys, and optionally isolates PR-head checks with <code>--sandbox docker</code> using a digest-pinned <code>--network=none</code> container.</li>
       <li><strong>Strict allowlisting &amp; host scope:</strong> <code>kineti ci</code> fails closed on undeclared command labels. <code>kineti mcp</code> uses stdin/stdout JSON-RPC with no HTTP listener and exposes read-only investigation plus allowlisted evidence recording (<code>undo</code> and <code>saga</code> remain CLI-only). Local MCP has previously been tested only on specific macOS arm64 Codex versions; Cursor and Antigravity remain unverified.</li>
       <li><strong>Command-argument handling:</strong> Receipts and undo logs record exact command <code>argv</code> without automatic argument redaction. Pass secrets via CI secrets or environment variables—never on the command line or in fixture files.</li>

@@ -8,7 +8,7 @@
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
-<link rel="stylesheet" href="/styles.css?v=2">
+<link rel="stylesheet" href="/styles.css?v=3">
 <script src="/site.js?v=1" defer></script>
 <title>Kineti 1.3 Documentation — CLI, GitHub Action &amp; Audit Schema</title>
 </head>
@@ -37,6 +37,7 @@
 <div class="shell-docs docs-layout">
   <aside class="docs-toc" aria-label="Documentation sections">
     <p class="docs-toc-title">On this page</p>
+    <a href="#workflows">Local vs. CI workflows</a>
     <a href="#install">1. Install &amp; Setup</a>
     <a href="#policy">2. Base-branch gate.json</a>
     <a href="#tests">3. Supervised tests &amp; freshness</a>
@@ -52,11 +53,58 @@
   <main id="main" class="docs-main">
     <p class="section-label">Technical reference, Kineti 1.3.0 (MITNC-1.0 on main)</p>
     <h1>AI-PR verification &amp; anti-tampering gate.</h1>
-    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Everything you need to set up base-branch <code>.kineti/gate.json</code> policy with <code>kineti setup</code>, verify PRs with <code>kineti review</code> (locally or via digest-pinned <code class="nowrap">--sandbox docker</code>), wire commit-pinned <code>action.yml</code> on Linux GitHub Actions, and archive signed <code>kineti-pr-audit-v1</code> audit bundles.</p>
+    <p class="docs-lead"><strong>Fixed rules decide pass or fail. AI investigates and explains what’s blocking a safe merge.</strong> Run Kineti locally on macOS or Linux before pushing, or enforce protected base-branch <code>.kineti/gate.json</code> rules on Linux GitHub Actions with signed <code>kineti-pr-audit-v1</code> bundles.</p>
+
+    <section class="docs-section" id="workflows">
+      <h2>Choosing your workflow: Local (Dev) vs. CI (Team Lead / EM)</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Aspect</th>
+              <th>1. Local checks (Developers)</th>
+              <th>2. CI checks (Team leads &amp; EMs)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Primary entry points</strong></td>
+              <td><code>kineti review</code>, <code>--compare-base</code>, <code>--sandbox docker</code>, <code>kineti test run/check/baseline</code>, <code>kineti spend</code>, <code>kineti undo</code>, <code>kineti mcp</code></td>
+              <td>Commit-pinned <code>action.yml</code> running <code>kineti pr-check</code> and <code>kineti ci</code> against protected <code>main:.kineti/gate.json</code></td>
+            </tr>
+            <tr>
+              <td><strong>Verified platforms</strong></td>
+              <td>macOS &amp; Linux (<code>x86_64</code>, <code>arm64</code>). No native Windows binary yet (use WSL2 or Docker on Windows).</td>
+              <td>Linux GitHub Actions (<code>ubuntu-24.04</code>, <code>permissions: contents: read</code>). Other CI systems can invoke the CLI directly.</td>
+            </tr>
+            <tr>
+              <td><strong>Trust boundary</strong></td>
+              <td>Pre-push developer feedback only. Same-account runs cannot stop edits outside Kineti (<code>automatic_interception: false</code>).</td>
+              <td>Protected enforcement boundary reading <code>.kineti/gate.json</code> strictly from the protected base commit (<code>ci_runner_trust_boundary: true</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>Outputs</strong></td>
+              <td>Terminal verdict, signed local receipts, cached merge-base baseline, redacted <code>kineti-investigation-packet-v1</code>.</td>
+              <td>Required status check, GitHub Step Summary, opt-in offline Linear <code>riskScore</code> (levels 2–4), and <code>ML-DSA-87</code> signed <code>kineti-pr-audit-v1</code> JSON bundle.</td>
+            </tr>
+            <tr>
+              <td><strong>Honest limits</strong></td>
+              <td>Does not block local editor edits; MCP tested only on specific macOS arm64 Codex versions (Cursor/Antigravity unverified).</td>
+              <td>Self-hosted status checks and artifacts—no hosted SaaS dashboard; never proves test assertion quality (<code>independent_assertion_quality_proven: false</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>Deep dive</strong></td>
+              <td><a href="#tests">§3 Tests</a>, <a href="#pr-check">§4 Review</a>, <a href="#other">§8 Spend/Undo/MCP</a></td>
+              <td><a href="#ci">§5 Action &amp; overrides</a>, <a href="#audit">§7 Audit schema</a>, <a href="#limits">§9 Limits</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="docs-section" id="install">
       <h2>1. Install &amp; one-command setup (<code>kineti setup</code> / <code>kineti init</code>)</h2>
-      <p>Kineti ships as a single offline Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations. It requires zero outbound network calls and neither Node.js nor Bun at runtime. The active repository source (<code>main</code>, upcoming <code>1.4.0</code>) is licensed under the source-available <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a>; published <code>1.3.0</code> and earlier archives retain their original MIT License terms.</p>
+      <p>Kineti ships as a single offline Rust executable (<code>kineti</code>) targeting Linux CI runners (<code>x86_64</code> and <code>aarch64</code>) and macOS/Linux POSIX workstations (no native Windows binary yet; Windows users should run inside WSL2 or Docker). It requires zero outbound network calls and neither Node.js nor Bun at runtime. The active repository source (<code>main</code>, upcoming <code>1.4.0</code>) is licensed under the source-available <a href="#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a>; published <code>1.3.0</code> and earlier archives retain their original MIT License terms.</p>
 
       <div class="code-wrap">
         <div class="code-head">
@@ -540,7 +588,7 @@ jobs:
     <section class="docs-section" id="limits">
       <h2>9. Honest limits &amp; Founding Team Pilot</h2>
       <ul>
-        <li><strong>CI vs. local boundary:</strong> A protected CI runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary. Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti.</li>
+        <li><strong>CI vs. local boundary:</strong> A protected Linux GitHub Actions runner reading base-branch <code>.kineti/gate.json</code> is the enforcement boundary (self-hosted status checks and signed artifacts, not a hosted SaaS dashboard). Optional <code>--sandbox docker</code> isolates PR-head checks in a digest-pinned <code>--network=none</code> container with explicit cleanup tracking; local macOS/Linux non-sandboxed runs cannot stop an agent with local write access from modifying files outside Kineti (Windows requires WSL2/Docker).</li>
         <li><strong>Signatures are not assertion quality:</strong> Artifact signatures (<code>ML-DSA-87</code> by default, with read-only legacy <code>Ed25519</code> verification) prove record integrity relative to the signing key—never that tests contain meaningful assertions or did not fabricate output (<code>"independent_assertion_quality_proven": false</code>). Passing reports <code>Configured checks passed</code>, never “READY TO MERGE”.</li>
         <li><strong>Baseline trust &amp; parser transparency:</strong> In published <code>1.3.0</code>, count-aware verification applies to <code>cargo test</code>, multi-suite <code>bun test</code>, <code>pytest</code>, <code>jest</code>, <code>vitest</code>, <code>go-test</code>, Maven Surefire/Failsafe stdout (<code>--parser maven</code>), and JUnit XML stdout or disk files (<code>--parser junit</code> / <code>junit_reports</code>, which snapshot pre-run XML identity to exclude stale leftovers). <code>--parser exit-code</code> runners explicitly set <code>"executed": null</code> and <code>"count_observed": false</code>. Without <code>--trusted-baseline-key</code>, CI baseline artifacts validate schema and refuse PR-modified in-repo files while recording <code>"baseline_signature_verified": false</code>.</li>
         <li><strong>No hidden interception or guaranteed MCP invocation:</strong> No automatic command interception, no protected writes, no atomic authorization of later writes, and no automatic redaction of credentials placed inside command arguments. Generating host configs or <code>.agents/skills/</code> does not verify host integration or guarantee that an agent invokes MCP tools (<code>mcp_invocation_guaranteed: false</code>).</li>
