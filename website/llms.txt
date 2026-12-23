@@ -14,7 +14,7 @@ License: MIT + NO CLAUDE (`LicenseRef-MITNC-1.0`). Anthropic/Claude bots and int
 ## Versions
 
 - **Published live release:** `1.3.0` (`npm install -g kineti@1.3.0`, `cargo install kineti-cli@1.3.0`, `scripts/install.sh` default `1.3.0`).
-- **Upcoming source candidate:** `1.4.0` (not yet published; adds MCP v2, `kineti schema`, `kineti doctor`, `kineti review --diff-only`, `kineti hooks status|install|uninstall`, `kineti setup --host`, `--ci-auto`, `--sarif-out`, `kineti audit verify`, `kineti report`, `kineti policy check`, nonce-delimited investigation packets, and structured `error_code` / `blockers[]` / `remediation` envelopes).
+- **Upcoming source candidate:** `1.4.0` (not yet published; adds MCP v2, `kineti schema`, `kineti doctor`, `kineti review --diff-only`, `kineti hooks status|install|uninstall`, `kineti setup --host`, `--ci-auto`, `--sarif-out`, `kineti audit verify`, `kineti report`, `kineti policy check`, nonce-delimited investigation packets, structured `error_code` / `blockers[]` / `remediation` envelopes, and native `windows-x64` support via `scripts/install.ps1` / `cargo install kineti-cli`).
 
 ## Quickstart (Published 1.3.0)
 

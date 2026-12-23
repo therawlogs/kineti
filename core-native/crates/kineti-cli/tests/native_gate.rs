@@ -31,7 +31,8 @@ impl Project {
             .unwrap()
     }
     fn record(&self) -> Output {
-        self.run(&[
+        #[cfg(unix)]
+        let args = [
             "test",
             "run",
             "--label",
@@ -42,11 +43,26 @@ impl Project {
             "/bin/sh",
             "-c",
             "printf '1 pass\\n0 fail\\n'",
-        ])
+        ];
+        #[cfg(windows)]
+        let args = [
+            "test",
+            "run",
+            "--label",
+            "release",
+            "--required-test",
+            "test.txt",
+            "--",
+            "cmd",
+            "/C",
+            "echo 1 pass&echo 0 fail",
+        ];
+        self.run(&args)
     }
     fn check(&self) -> Output {
         self.run(&["test", "check", "--label", "release"])
     }
+    #[cfg(unix)]
     fn git(&self, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
@@ -63,11 +79,13 @@ impl Project {
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
+    #[cfg(unix)]
     fn init_git_repo(&self) {
         self.git(&["init", "-b", "main"]);
         self.git(&["config", "user.name", "Kineti Test"]);
         self.git(&["config", "user.email", "test@kineti.invalid"]);
     }
+    #[cfg(unix)]
     fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kineti"));
         cmd.args(args)
@@ -101,6 +119,7 @@ fn native_self_test_demonstrates_all_four_outcomes() {
     assert_eq!(r["invalid_signature_rejected"], true);
     assert_eq!(r["fabricated_output_accepted"], true);
 }
+#[cfg(unix)]
 #[test]
 fn malformed_options_do_not_write() {
     let p = Project::new();
@@ -128,6 +147,7 @@ fn fresh_then_changed_inputs_block() {
     fs::write(p.0.join("test.txt"), "changed").unwrap();
     assert_eq!(p.check().status.code(), Some(4));
 }
+#[cfg(unix)]
 #[test]
 fn exact_empty_and_spaced_arguments_are_preserved() {
     let p = Project::new();
@@ -150,6 +170,7 @@ fn exact_empty_and_spaced_arguments_are_preserved() {
     assert_eq!(value(&o)["result"]["manifest"]["command"][4], "");
     assert_eq!(value(&o)["result"]["manifest"]["command"][5], "two words");
 }
+#[cfg(unix)]
 #[test]
 fn environment_changes_invalidate() {
     let p = Project::new();
@@ -198,6 +219,7 @@ fn missing_checks_and_corrupt_history_fail_closed() {
     fs::write(p.0.join(".kineti/evidence.jsonl"), "{broken}\n").unwrap();
     assert!(!p.check().status.success());
 }
+#[cfg(unix)]
 #[test]
 fn exact_ci_command_map_rejects_substitution() {
     let p = Project::new();
@@ -301,6 +323,7 @@ fn corrupt_accounting_and_unresolved_reservations_block() {
         "{bad}"
     );
 }
+#[cfg(unix)]
 #[test]
 fn undo_runs_newest_first_and_continues_definite_failure() {
     let p = Project::new();
@@ -472,6 +495,7 @@ fn legacy_receipts_verify_but_do_not_gain_native_authority() {
         Some(6)
     );
 }
+#[cfg(unix)]
 #[test]
 fn execution_detects_input_mutation_and_missing_summary() {
     let p = Project::new();
@@ -769,6 +793,7 @@ fn journal_unknown_costs_remain_blocking() {
         .unwrap()
         .contains("accounting journal integrity failed at rr-malformed"));
 }
+#[cfg(unix)]
 #[test]
 fn verify_missing_or_untrusted_command_preserves_exit_nine() {
     let p = Project::new();
@@ -781,6 +806,7 @@ fn verify_missing_or_untrusted_command_preserves_exit_nine() {
     assert_eq!(p.run(&["verify"]).status.code(), Some(9));
     assert!(p.run(&["verify", "--status"]).status.success());
 }
+#[cfg(unix)]
 #[test]
 fn named_saga_begin_and_commit_are_preserved() {
     let p = Project::new();
@@ -854,6 +880,7 @@ fn dependency_and_runtime_identity_changes_are_stale() {
     assert_eq!(p.check().status.code(), Some(4));
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_state_has_repair_instruction_and_symlink_inputs_are_rejected() {
     use std::os::unix::fs::symlink;
@@ -881,6 +908,7 @@ fn missing_state_has_repair_instruction_and_symlink_inputs_are_rejected() {
         .contains("init --goal"));
 }
 
+#[cfg(unix)]
 #[test]
 fn skipped_summary_cannot_authorize_release() {
     let p = Project::new();
@@ -917,6 +945,7 @@ fn excessive_token_integer_is_rejected_before_accounting_writes() {
     assert!(!p.0.join(".kineti/spend.native.jsonl").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn undo_guard_inspection_preserves_exact_interrupted_bytes() {
     let p = Project::new();
@@ -1022,6 +1051,7 @@ fn legacy_snapshot_only_reservation_cannot_pass_or_write() {
     assert!(!p.0.join(".kineti/spend.native.jsonl").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn equals_options_and_empty_delimiter_validate_before_writes() {
     let p = Project::new();
@@ -1054,6 +1084,7 @@ fn equals_options_and_empty_delimiter_validate_before_writes() {
     assert!(!p.0.join(".kineti/spend.native.jsonl").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn operational_evidence_remains_distinct_from_test_authority() {
     for kind in ["check", "package"] {
@@ -1094,6 +1125,7 @@ fn operational_evidence_remains_distinct_from_test_authority() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn completion_persistence_failure_does_not_replay_undo_effect() {
     let p = Project::new();
@@ -1217,6 +1249,7 @@ fn main_legacy_accounting_matches_original_decisions_without_rewrites() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ci_requires_complete_exact_current_and_legacy_command_declarations() {
     let command = json!(["/bin/sh", "-c", "printf '1 pass\\n0 fail\\n'"]);
@@ -1282,6 +1315,7 @@ fn ci_requires_complete_exact_current_and_legacy_command_declarations() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn operational_label_mapping_and_explicit_override_preserve_exact_argv() {
     for kind in ["check", "package"] {
@@ -1453,6 +1487,7 @@ fn native_receipt_encoding_and_session_cannot_be_substituted() {
     assert!(!kineti_cli::receipt::signature(&altered, &key));
 }
 
+#[cfg(unix)]
 #[test]
 fn verify_declaration_is_independent_from_required_ci_labels() {
     let p = Project::new();
@@ -1476,6 +1511,7 @@ fn verify_declaration_is_independent_from_required_ci_labels() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn positional_inverse_equals_and_literal_tail_arguments_are_preserved() {
     let p = Project::new();
@@ -1602,6 +1638,7 @@ fn verify_missing_and_malformed_declarations_keep_exit_nine() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn shared_runner_callers_preserve_definite_results_and_truncation() {
     use std::os::unix::fs::PermissionsExt;
@@ -1664,6 +1701,7 @@ fn shared_runner_callers_preserve_definite_results_and_truncation() {
         .any(|r| r["kind"] == "completion" && r["exit_code"] == 0));
 }
 
+#[cfg(unix)]
 #[test]
 fn undo_pipe_holder_fixture() {
     use std::os::fd::AsRawFd;
@@ -1709,6 +1747,7 @@ fn undo_pipe_holder_fixture() {
     std::process::exit(0);
 }
 
+#[cfg(unix)]
 #[test]
 fn incomplete_capture_keeps_undo_intent_and_blocks_repeated_effect() {
     use std::{
@@ -1787,6 +1826,7 @@ fn incomplete_capture_keeps_undo_intent_and_blocks_repeated_effect() {
     assert_eq!(fs::read(p.0.join(".kineti/undo-effect")).unwrap(), b"x");
 }
 
+#[cfg(unix)]
 #[test]
 fn signal_undo_preserves_intent_and_blocks_replay() {
     let p = Project::new();
@@ -1816,6 +1856,7 @@ fn signal_undo_preserves_intent_and_blocks_replay() {
     assert_eq!(fs::read(p.0.join(".kineti/effect")).unwrap(), b"x");
 }
 
+#[cfg(unix)]
 #[test]
 fn incomplete_capture_cannot_record_passed_receipt() {
     let p = Project::new();
@@ -1847,6 +1888,7 @@ fn incomplete_capture_cannot_record_passed_receipt() {
         .success());
 }
 
+#[cfg(unix)]
 #[test]
 fn pa01_mcp_allowlist_saga_removal_and_jsonrpc_hardening() {
     use std::io::Write;
@@ -1997,6 +2039,7 @@ fn pa03_mirror_json_ceiling_override_is_ignored() {
     assert_eq!(value(&status)["result"]["global_microcents"], 50_000_000);
 }
 
+#[cfg(unix)]
 #[test]
 fn pa04_relative_executable_resolution_and_symlinked_roots() {
     use std::{
@@ -2095,6 +2138,7 @@ fn pa04_relative_executable_resolution_and_symlinked_roots() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn pa05_two_tier_freshness_legacy_drift_and_constant_size_receipts() {
     let p = Project::new();
@@ -2140,6 +2184,7 @@ fn pa05_two_tier_freshness_legacy_drift_and_constant_size_receipts() {
     assert_eq!(p.check().status.code(), Some(4));
 }
 
+#[cfg(unix)]
 #[test]
 fn pa06_two_tier_parsers_multi_suite_bun_cargo_ignore_and_exit_code() {
     let p = Project::new();
@@ -2249,6 +2294,7 @@ fn pa06_two_tier_parsers_multi_suite_bun_cargo_ignore_and_exit_code() {
     assert!(ci_ok.status.success(), "{}", value(&ci_ok));
 }
 
+#[cfg(unix)]
 #[test]
 fn pa07_pa08_pa09_pr_check_cli_end_to_end_and_audit_verification() {
     let p = Project::new();
@@ -2389,6 +2435,7 @@ fn pa10_subcommand_help_and_status_project_only() {
     assert_eq!(value(&po)["result"]["state"]["root_goal"], "Fixture only");
 }
 
+#[cfg(unix)]
 #[test]
 fn v1_0_version_and_signature_only_trusted_key_nofollow() {
     let p = Project::new();
@@ -2436,6 +2483,7 @@ fn v1_0_version_and_signature_only_trusted_key_nofollow() {
     assert_eq!(blocked.status.code(), Some(3));
 }
 
+#[cfg(unix)]
 #[test]
 fn pr_review_agent_scrubs_credentials_enforces_five_part_reuse_redacts_secrets_and_keeps_verdict_immutable(
 ) {
@@ -2608,6 +2656,7 @@ fn pr_review_agent_scrubs_credentials_enforces_five_part_reuse_redacts_secrets_a
     assert_eq!(mcp_out["audit"]["verdict"], "blocked");
 }
 
+#[cfg(unix)]
 #[test]
 fn pr_flag_resolves_via_gh_and_fetches_missing_commits() {
     use std::os::unix::fs::PermissionsExt;
@@ -2933,6 +2982,7 @@ fn setup_preview_is_read_only_never_guesses_policy_and_apply_writes_verified_wor
     assert!(p.0.join(".kineti/gate.json").is_file());
 }
 
+#[cfg(unix)]
 #[test]
 fn setup_fails_closed_on_missing_state_with_historical_records_and_symlink_destinations() {
     // 1. Missing state.json alongside spend.json fails closed with exit 3 (G09).
@@ -2961,6 +3011,7 @@ fn setup_fails_closed_on_missing_state_with_historical_records_and_symlink_desti
     assert_eq!(sym_blocked.status.code(), Some(3));
 }
 
+#[cfg(unix)]
 #[test]
 fn one_step_review_defaults_bootstrap_guidance_blocked_json_and_setup_raw_argv() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3104,6 +3155,7 @@ fn one_step_review_defaults_bootstrap_guidance_blocked_json_and_setup_raw_argv()
     assert!(summary_blocked.contains("What's Blocking a Safe Merge"));
 }
 
+#[cfg(unix)]
 #[test]
 fn sandbox_docker_review_enforces_exact_tree_digest_pin_zero_init_isolation_and_g09() {
     use std::os::unix::fs::PermissionsExt;
@@ -3482,6 +3534,7 @@ exit 0
         .contains("missing state alongside historical records"));
 }
 
+#[cfg(unix)]
 fn run_git_checked(dir: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
@@ -3501,6 +3554,7 @@ fn run_git_checked(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+#[cfg(unix)]
 #[test]
 fn java_disabled_and_ignore_pr_is_blocked_with_file_and_line() {
     let p = Project::new();
@@ -3618,6 +3672,7 @@ fn java_disabled_and_ignore_pr_is_blocked_with_file_and_line() {
         .any(|f| f["rule"] == "added_weakening_test_flag" && f["file"] == "pom.xml"));
 }
 
+#[cfg(unix)]
 #[test]
 fn junit_disk_reports_stale_exclusion_and_baseline_export_end_to_end() {
     let p = Project::new();
@@ -3716,6 +3771,7 @@ fn junit_disk_reports_stale_exclusion_and_baseline_export_end_to_end() {
     assert_eq!(bad_export.status.code(), Some(1), "{}", value(&bad_export));
 }
 
+#[cfg(unix)]
 #[test]
 fn baseline_count_drop_blocks_ci_and_pr_check_with_trusted_key_and_override() {
     let p = Project::new();
@@ -3968,6 +4024,7 @@ fn baseline_count_drop_blocks_ci_and_pr_check_with_trusted_key_and_override() {
     assert_eq!(forged_out.status.code(), Some(7), "{}", value(&forged_out));
 }
 
+#[cfg(unix)]
 #[test]
 fn review_compare_base_measures_caches_and_blocks_count_drop() {
     let p = Project::new();
@@ -4144,6 +4201,7 @@ fn setup_maven_and_junit_report_cli_and_help_checks() {
     assert!(k_text.contains("rotate"), "{k_text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn pqc_ml_dsa_87_default_end_to_end_across_cli_commands() {
     let p = Project::new();
@@ -4306,6 +4364,7 @@ fn pqc_ml_dsa_87_default_end_to_end_across_cli_commands() {
     assert!(st.status.success(), "{}", value(&st));
 }
 
+#[cfg(unix)]
 #[test]
 fn legacy_ed25519_repo_warns_rejects_under_pqc_policy_and_rotates_cleanly() {
     use std::os::unix::fs::PermissionsExt;
@@ -4610,6 +4669,7 @@ fn legacy_ed25519_repo_warns_rejects_under_pqc_policy_and_rotates_cleanly() {
         .success());
 }
 
+#[cfg(unix)]
 #[test]
 fn pqc_algorithm_downgrade_forged_sig_and_gate_json_policy_enforced() {
     let p = Project::new();
@@ -4729,6 +4789,7 @@ fn init_m1_git_repo(p: &Project, gate_obj: &Value) {
     git(&["commit", "-m", "base"]);
 }
 
+#[cfg(unix)]
 fn mcp_roundtrip(cwd: &std::path::Path, requests: &[Value]) -> Vec<Value> {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_kineti"))
@@ -4752,6 +4813,7 @@ fn mcp_roundtrip(cwd: &std::path::Path, requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn m1_mcp_v2_tools_resources_prompts_and_structured_content() {
     let p = Project::new();
@@ -4908,6 +4970,7 @@ fn m1_mcp_v2_tools_resources_prompts_and_structured_content() {
     assert_eq!(wt_scan["blockers"][0]["error_code"], "TEST_SKIP_ADDED");
 }
 
+#[cfg(unix)]
 #[test]
 fn m1_investigation_packet_blockers_budget_and_nonce_containment() {
     // 1. Direct delimiter escaping test
@@ -5010,6 +5073,7 @@ fn m1_investigation_packet_blockers_budget_and_nonce_containment() {
     assert_ne!(n1, n2, "delimiter_nonce must be fresh per packet");
 }
 
+#[cfg(unix)]
 #[test]
 fn m1_cli_schema_and_structured_error_envelopes() {
     let p = Project::new();
@@ -5163,6 +5227,7 @@ fn m1_doctor_read_only_diagnostics() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
 #[test]
 fn m2_review_diff_only_working_tree_and_commit_range() {
     let p = Project::new();
@@ -5250,6 +5315,7 @@ fn m2_review_diff_only_working_tree_and_commit_range() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn m2_hooks_install_preview_preserve_user_hooks_symlinks_and_live_git_commit() {
     use std::os::unix::fs::PermissionsExt;
@@ -5546,6 +5612,7 @@ fn m2_setup_multi_host_safe_merge_honest_matrix_and_uninstall() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_pr_check_ci_auto_and_sarif_out_end_to_end() {
     let p = Project::new();
@@ -5644,6 +5711,7 @@ fn m3_pr_check_ci_auto_and_sarif_out_end_to_end() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_audit_verify_single_batch_tamper_and_pqc_policy() {
     let p = Project::new();
@@ -5716,6 +5784,7 @@ fn m3_audit_verify_single_batch_tamper_and_pqc_policy() {
     assert_eq!(sym_out.status.code(), Some(3));
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_report_html_json_md_and_tamper_rejection() {
     let p = Project::new();
@@ -5839,6 +5908,7 @@ fn m3_report_html_json_md_and_tamper_rejection() {
     assert!(!refused_out.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_policy_check_and_gitlab_override_helper_end_to_end() {
     let p = Project::new();
@@ -5980,4 +6050,85 @@ fn m3_policy_check_and_gitlab_override_helper_end_to_end() {
     ]);
     assert!(pr_out.status.success(), "{}", value(&pr_out));
     assert_eq!(value(&pr_out)["result"]["policy_change_allowed"], true);
+}
+
+#[cfg(windows)]
+#[test]
+fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["cmd", "/C", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    let self_out = p.run(&["self-test"]);
+    assert!(self_out.status.success(), "{}", value(&self_out));
+    assert_eq!(value(&self_out)["result"]["fresh_release_passed"], true);
+    assert_eq!(
+        value(&self_out)["result"]["invalid_signature_rejected"],
+        true
+    );
+
+    let doc_out = p.run(&["doctor"]);
+    assert!(doc_out.status.success(), "{}", value(&doc_out));
+    let env_doc = &value(&doc_out)["result"]["checks"]["environment"];
+    assert_eq!(env_doc["os"], "windows");
+    assert_eq!(
+        env_doc["security_model"],
+        "windows_owner_dacl_and_reparse_refusal"
+    );
+
+    let aux = Project::new();
+    let audit_path = aux.0.join("win-audit.json");
+    let sarif_path = aux.0.join("win-gate.sarif");
+    let pr_out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--run",
+        "--audit-out",
+        audit_path.to_str().unwrap(),
+        "--sarif-out",
+        sarif_path.to_str().unwrap(),
+    ]);
+    assert!(pr_out.status.success(), "{}", value(&pr_out));
+    let sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+
+    let pub_key = p.0.join(".kineti/evidence-issuer.pem");
+    let ver_out = p.run(&[
+        "audit",
+        "verify",
+        audit_path.to_str().unwrap(),
+        "--trusted-key",
+        pub_key.to_str().unwrap(),
+        "--require-pqc-signatures",
+    ]);
+    assert!(ver_out.status.success(), "{}", value(&ver_out));
+    assert_eq!(value(&ver_out)["result"]["all_valid"], true);
+
+    // NTFS directory junction pointing to an audit file directory must be refused (exit 3).
+    let real_audits = aux.0.join("real-audits");
+    let junc_audits = aux.0.join("junc-audits");
+    fs::create_dir_all(&real_audits).unwrap();
+    fs::copy(&audit_path, real_audits.join("a.json")).unwrap();
+    let real_s = real_audits.to_string_lossy();
+    let real_arg = real_s.strip_prefix(r"\\?\").unwrap_or(&real_s);
+    let junc_s = junc_audits.to_string_lossy();
+    let junc_arg = junc_s.strip_prefix(r"\\?\").unwrap_or(&junc_s);
+    let mk = Command::new("cmd")
+        .args(["/C", "mklink", "/J", junc_arg, real_arg])
+        .status()
+        .unwrap();
+    assert!(mk.success(), "mklink /J failed");
+    let junc_out = p.run(&["audit", "verify", junc_audits.to_str().unwrap()]);
+    assert_eq!(junc_out.status.code(), Some(3), "{}", value(&junc_out));
 }

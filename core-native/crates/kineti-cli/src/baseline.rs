@@ -551,6 +551,7 @@ mod tests {
         assert_eq!(parse_inline_arg("unit=abc").unwrap_err().0, 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn exports_signs_loads_and_verifies_baseline_from_receipts() {
         let fx = Fixture::new();
@@ -595,6 +596,7 @@ mod tests {
         assert_eq!(err.0, 7);
     }
 
+    #[cfg(unix)]
     #[test]
     fn export_fails_closed_for_exit_code_receipt() {
         let fx = Fixture::new();

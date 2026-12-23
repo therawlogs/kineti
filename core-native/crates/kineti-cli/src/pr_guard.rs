@@ -2270,9 +2270,9 @@ fn resolve_unmodified_pr_input(
     noun: &str,
     origin_hint: &str,
 ) -> Result<PathBuf> {
-    use std::{os::unix::ffi::OsStrExt, path::Component};
+    use std::path::Component;
     let raw = path.as_os_str();
-    if raw.is_empty() || raw.as_bytes().contains(&0) {
+    if raw.is_empty() || crate::platform::os_str_contains_nul(raw) {
         return store::fail(2, format!("{flag} path must be nonempty without NUL bytes"));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -2288,7 +2288,7 @@ fn resolve_unmodified_pr_input(
     };
     let meta = fs::symlink_metadata(&candidate)
         .map_err(|_| Error(1, format!("{noun} file not found: {}", path.display())))?;
-    if meta.file_type().is_symlink() {
+    if crate::platform::is_symlink_or_reparse(&meta) {
         return store::fail(3, format!("symbolic-link {noun} file refused"));
     }
     if !meta.file_type().is_file() {
@@ -5055,6 +5055,7 @@ diff --git a/tests/auth_test.rs b/tests/auth_test.rs
         assert_eq!(err.0, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn red_team_bypasses_are_blocked() {
         use std::os::unix::fs::symlink;
@@ -5381,6 +5382,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         assert!(!is_default_test_path("src/main/java/Testament.java"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn compare_base_blocks_executed_count_drop_caches_baseline_and_blocks_tampered_file() {
         let fx = Fixture::new();
@@ -5495,6 +5497,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         assert!(err.1.contains("modified by this PR"));
     }
 
+    #[cfg(unix)]
     fn write_override_evidence(
         ext: &Fixture,
         name: &str,
@@ -5514,6 +5517,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         ext.0.join(name)
     }
 
+    #[cfg(unix)]
     fn extract_linear_risk_score_json(summary_md: &str) -> Value {
         let marker = "<!-- linear:extension ";
         let first = summary_md
@@ -5533,6 +5537,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         serde_json::from_str(payload).expect("valid linear:extension JSON")
     }
 
+    #[cfg(unix)]
     fn assert_valid_linear_risk_score(summary_md: &str, expected_level: u64, expected_sha: &str) {
         let doc = extract_linear_risk_score_json(summary_md);
         let root_keys: std::collections::BTreeSet<&str> = doc
@@ -5596,6 +5601,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn pr_scoped_overrides_enforce_commit_binding_maintainers_revocation_and_self_approval() {
         let fx = Fixture::new();
@@ -5898,6 +5904,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn pr_scoped_overrides_enforce_min_approvals_allow_test_reduction_block_skips_and_refuse_tampered_files(
     ) {
@@ -6106,6 +6113,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
             .is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linear_risk_score_comment_is_opt_in_strictly_bounded_and_never_emits_level_one() {
         let fx = Fixture::new();
@@ -6278,6 +6286,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         assert!(!cache.contains_key("src/nonexistent.rs"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn fail_fast_skips_checks_compare_base_and_require_ci_while_emitting_signed_audit() {
         let fx = Fixture::new();
@@ -6340,6 +6349,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
             .is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn require_explicit_tests_fails_closed_on_empty_checks_missing_tests_and_invalid_timeouts() {
         for (name, gate_doc, expected_substr) in [
@@ -6431,6 +6441,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         assert_eq!(err.0, 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn allow_ci_merge_checkout_allows_synthetic_merge_head_and_rejects_override_combo() {
         let fx = Fixture::new();
@@ -6518,6 +6529,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         assert!(!ok.blocked);
     }
 
+    #[cfg(unix)]
     #[test]
     fn baseline_out_writes_only_when_unblocked() {
         let fx = Fixture::new();

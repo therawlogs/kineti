@@ -17,10 +17,17 @@ pub fn run(root: &Path) -> Result<Value> {
             true,
             false,
         )?;
+        #[cfg(unix)]
         let argv = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
             "printf '1 pass\\n0 fail\\n'".to_string(),
+        ];
+        #[cfg(windows)]
+        let argv = vec![
+            "cmd".to_string(),
+            "/C".to_string(),
+            "echo 1 pass&echo 0 fail".to_string(),
         ];
         store::write(
             &dir.join(".kineti/gate.json"),

@@ -9,10 +9,13 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
     sync::OnceLock,
+};
+#[cfg(unix)]
+use std::{
+    io::Read,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -116,7 +119,7 @@ pub fn signature_with_policy(v: &Value, trusted: &str, require_pqc: bool) -> boo
     verify_object_signature_with_policy(v, trusted, require_pqc)
 }
 fn resolve(root: &Path, command: &str) -> Result<PathBuf> {
-    if command.contains('/') {
+    if crate::platform::is_path_like_command(command) {
         let candidate = if Path::new(command).is_absolute() {
             PathBuf::from(command)
         } else {
@@ -124,11 +127,8 @@ fn resolve(root: &Path, command: &str) -> Result<PathBuf> {
         };
         return Ok(candidate.canonicalize()?);
     }
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let p = dir.join(command);
-        if p.is_file() {
-            return Ok(p.canonicalize()?);
-        }
+    if let Some(p) = crate::platform::resolve_in_path(command) {
+        return Ok(p);
     }
     store::fail(2, format!("executable missing: {command}"))
 }
@@ -846,9 +846,8 @@ pub(crate) struct JunitReportEval {
 const MAX_JUNIT_WALK_DEPTH: usize = 64;
 const MAX_JUNIT_XML_BYTES: u64 = 16 * 1024 * 1024;
 fn stamp_junit_file(path: &Path) -> Result<JunitFileStamp> {
-    use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if crate::platform::is_symlink_or_reparse(&meta) {
         return store::fail(3, "symbolic-link JUnit report path refused");
     }
     if !meta.file_type().is_file() {
@@ -857,14 +856,16 @@ fn stamp_junit_file(path: &Path) -> Result<JunitFileStamp> {
     if meta.len() > MAX_JUNIT_XML_BYTES {
         return store::fail(3, "JUnit XML report exceeds 16 MiB safety limit");
     }
+    let (ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) =
+        crate::platform::file_stamp_meta(path, &meta)?;
     let sha256 = store::hash_file_nofollow(path)?;
     Ok(JunitFileStamp {
-        ino: meta.ino(),
+        ino,
         len: meta.len(),
-        mtime_secs: meta.mtime(),
-        mtime_nanos: meta.mtime_nsec(),
-        ctime_secs: meta.ctime(),
-        ctime_nanos: meta.ctime_nsec(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
         sha256,
     })
 }
@@ -874,7 +875,7 @@ fn check_no_symlink_components(root: &Path, rel: &str) -> Result<PathBuf> {
         if let Component::Normal(seg) = comp {
             cur.push(seg);
             if let Ok(meta) = fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() {
+                if crate::platform::is_symlink_or_reparse(&meta) {
                     return store::fail(3, "symbolic-link JUnit report path refused");
                 }
             }
@@ -1089,6 +1090,7 @@ fn configured_parser(root: &Path, label: &str) -> Result<Option<String>> {
 }
 // Keep the direct child waitable until capture is complete. Reaping earlier would
 // release its numeric identity while descendants can still hold the output pipes.
+#[cfg(unix)]
 struct Execution {
     child: std::process::Child,
     out: Option<std::process::ChildStdout>,
@@ -1096,6 +1098,7 @@ struct Execution {
     owned: bool,
     deadline: Instant,
 }
+#[cfg(unix)]
 impl Execution {
     fn status_ready(&mut self) -> std::io::Result<bool> {
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
@@ -1202,6 +1205,7 @@ impl Execution {
         )))
     }
 }
+#[cfg(unix)]
 impl Drop for Execution {
     fn drop(&mut self) {
         if self.owned {
@@ -1209,12 +1213,14 @@ impl Drop for Execution {
         }
     }
 }
+#[cfg(unix)]
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
     truncated: bool,
     eof: bool,
 }
+#[cfg(unix)]
 fn drain(stream: &mut impl Read, capture: &mut Capture) -> std::io::Result<()> {
     // Both descriptors get bounded service before status/deadline checks. Keep
     // draining after retention is full so a noisy child cannot block on a pipe.
@@ -1241,6 +1247,7 @@ fn drain(stream: &mut impl Read, capture: &mut Capture) -> std::io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn nonblocking(fd: std::os::fd::RawFd, deadline: Instant) -> std::io::Result<()> {
     #[cfg(test)]
     let fd = fault_proof::setup_fd(fd);
@@ -1257,6 +1264,7 @@ fn nonblocking(fd: std::os::fd::RawFd, deadline: Instant) -> std::io::Result<()>
         }
     }
 }
+#[cfg(unix)]
 fn poll_outputs(
     out: i32,
     err: i32,
@@ -1305,6 +1313,7 @@ fn poll_outputs(
     }
     Ok(())
 }
+#[cfg(unix)]
 fn wait_control_supported() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return store::fail(
@@ -1394,8 +1403,31 @@ pub fn execute(root: &Path, argv: &[String], timeout: u64) -> Result<(Option<i32
     execute_scrubbed(root, argv, timeout, &[])
 }
 
-/// Execute exact argv with credential scrubbing (`env_clear` + allowlist) and Unix resource limits.
+/// Execute exact argv with credential scrubbing (`env_clear` + allowlist) and OS resource/process-tree controls.
 pub fn execute_scrubbed(
+    root: &Path,
+    argv: &[String],
+    timeout: u64,
+    extra_env_keys: &[String],
+) -> Result<(Option<i32>, String, bool)> {
+    #[cfg(windows)]
+    {
+        return crate::platform::execute_scrubbed_windows(
+            root,
+            argv,
+            timeout,
+            SAFE_CHILD_ENV_KEYS,
+            extra_env_keys,
+        );
+    }
+    #[cfg(unix)]
+    {
+        execute_scrubbed_unix(root, argv, timeout, extra_env_keys)
+    }
+}
+
+#[cfg(unix)]
+fn execute_scrubbed_unix(
     root: &Path,
     argv: &[String],
     timeout: u64,
@@ -2522,7 +2554,7 @@ pub(crate) fn check_with_context(
 // Test-only, thread-local syscall argument seams. None of this module or its
 // call sites exist in the installed native executable. Tests label these as
 // controlled altered-argument faults with real kernel returns, not natural faults.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fault_proof {
     use super::*;
     use std::{cell::RefCell, os::fd::AsRawFd, sync::mpsc::SyncSender};
@@ -2707,7 +2739,7 @@ mod fault_proof {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod supervision_tests {
     use super::*;
     use std::{io::Write, os::fd::AsRawFd, sync::mpsc};
@@ -2731,6 +2763,7 @@ mod supervision_tests {
     }
     // This is a test executable fixture, never a production CLI flag. Two
     // project-local FIFOs supply readiness/release and an independent watchdog.
+    #[cfg(unix)]
     #[test]
     fn controlled_holder_fixture() {
         let root = std::env::current_dir().unwrap();
@@ -2915,6 +2948,7 @@ mod supervision_tests {
         assert!(output.contains("err"));
         assert!(start.elapsed() < Duration::from_millis(2300));
     }
+    #[cfg(unix)]
     #[test]
     fn cleanup_reaps_direct_child_and_lost_ownership_never_signals() {
         use std::os::unix::process::CommandExt;
@@ -2969,6 +3003,7 @@ mod supervision_tests {
         assert_eq!(error.0, 3);
         assert!(error.1.contains("cleanup unconfirmed"));
     }
+    #[cfg(unix)]
     #[test]
     fn pending_interrupted_and_failed_reads_are_not_eof() {
         struct Reads(Vec<std::io::Result<usize>>);
@@ -2999,6 +3034,7 @@ mod supervision_tests {
         drain(&mut reader, &mut capture).unwrap();
         assert!(!capture.eof);
     }
+    #[cfg(unix)]
     #[test]
     fn invalid_poll_descriptor_is_a_capture_error() {
         let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
@@ -3015,6 +3051,7 @@ mod supervision_tests {
         assert!(error.to_string().contains("invalid output descriptor"));
     }
     extern "C" fn interrupt_handler(_: i32) {}
+    #[cfg(unix)]
     #[test]
     fn live_fault_supervision_fixture() {
         use std::{
@@ -3225,6 +3262,7 @@ mod supervision_tests {
         isolated_proof("poll-again-deadline");
     }
 
+    #[cfg(unix)]
     #[test]
     fn group_loss_leader_fixture() {
         let root = std::env::current_dir().unwrap();
@@ -3253,6 +3291,7 @@ mod supervision_tests {
         }
         std::process::exit(0);
     }
+    #[cfg(unix)]
     #[test]
     fn real_group_loss_cleanup_fixture() {
         use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
@@ -3368,6 +3407,7 @@ mod supervision_tests {
     }
 
     extern "C" fn child_signal_handler(_: i32) {}
+    #[cfg(unix)]
     #[test]
     fn unsupported_sigchld_fixture() {
         let root = std::env::current_dir().unwrap();
@@ -3502,6 +3542,7 @@ mod parser_and_signing_tests {
         assert!(!verify_object_signature(&audit, "untrusted-key"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_uses_project_root_for_relative_executable() {
         let f = Fixture::new();
@@ -3513,6 +3554,7 @@ mod parser_and_signing_tests {
         assert_eq!(resolved, script.canonicalize().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn two_tier_parsers_and_constant_size_receipts_enforce_policy() {
         let f = Fixture::new();
@@ -3640,6 +3682,7 @@ mod parser_and_signing_tests {
         assert!(check(&f.0, "pytest-exit", 60, None).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn summary_parses_junit_xml_suites_and_rejects_malformed() {
         let single = r#"<testsuite name="pytest" tests="5" errors="0" failures="0" skipped="0"></testsuite>"#;
@@ -3735,6 +3778,7 @@ mod parser_and_signing_tests {
         assert_eq!(summary(per_class_only, "maven"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn junit_disk_reports_parse_fresh_exclude_stale_and_refuse_symlinks() {
         use std::os::unix::fs::symlink;
@@ -3844,6 +3888,7 @@ mod parser_and_signing_tests {
         assert_eq!(receipt_executed_count(&exit_only), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn summary_parses_pytest_jest_vitest_and_go_test_with_strict_guards() {
         // pytest: standard, decorated banner, mixed outcomes, ANSI colors, multi-run, no-tests-ran, invalid prose.
@@ -4029,6 +4074,7 @@ FAIL\texample.com/pkg\t0.02s\n";
         assert_eq!(xml_attr_u64(r#"name="x""#, "tests"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn check_context_detects_symlink_gitignored_fallback_and_mutation_after_reload() {
         let f = Fixture::new();

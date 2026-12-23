@@ -9,6 +9,7 @@
 
 use crate::{
     compat::digest,
+    platform,
     store::{self, Error, Result},
 };
 use serde_json::{json, Value};
@@ -16,38 +17,22 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{symlink, PermissionsExt},
-        process::CommandExt,
-    },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Once,
+        Arc,
     },
     time::{Duration, Instant},
 };
 
 const MAX_SANDBOX_OUTPUT_BYTES: usize = 1024 * 1024;
 static SIGNAL_CANCELLED: AtomicBool = AtomicBool::new(false);
-static SIGNAL_INSTALL_ONCE: Once = Once::new();
 
-extern "C" fn handle_cancel_signal(_sig: libc::c_int) {
-    SIGNAL_CANCELLED.store(true, Ordering::SeqCst);
-}
-
-/// Register async-signal-safe `SIGINT`/`SIGTERM` handlers for CLI sandbox sessions
+/// Register cancellation handlers (`SIGINT`/`SIGTERM` on Unix, console control events on Windows)
 /// so container kill/remove and staging cleanup run explicitly on user interruption.
 pub fn install_signal_handlers() {
-    SIGNAL_INSTALL_ONCE.call_once(|| unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_cancel_signal as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-    });
+    platform::install_cancel_signal_handler(&SIGNAL_CANCELLED);
 }
 
 /// Configuration for running PR checks inside a digest-pinned Docker container.
@@ -411,11 +396,22 @@ pub fn materialize_verified_tree(
                 let target = std::str::from_utf8(&buf)
                     .map_err(|_| Error(3, format!("non-UTF-8 symlink target at {}", entry.path)))?;
                 validate_symlink_target_within_root(&rel, target)?;
-                symlink(target, &dest)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &dest)?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(target, &dest).map_err(|e| {
+                    Error(
+                        3,
+                        format!(
+                            "failed to materialize symlink '{}' on Windows (enable Developer Mode or symlink privilege): {e}",
+                            entry.path
+                        ),
+                    )
+                })?;
             } else {
                 fs::write(&dest, &buf)?;
                 let mode = if entry.mode == "100755" { 0o755 } else { 0o644 };
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
+                platform::set_file_mode_if_unix(&dest, mode)?;
                 // Verify written bytes match the exact streamed blob digest.
                 let actual_sha = store::hash_file_nofollow(&dest)?;
                 if actual_sha != content_sha {
@@ -603,11 +599,34 @@ pub fn run_command_in_docker(
 
     let run_id = store::nonce()?;
     let container_name = format!("kineti-sbx-{run_id}");
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
-    let user_spec = format!("{uid}:{gid}");
-    let staging_str = tree.dir.to_string_lossy();
-    if staging_str.contains(':') {
+    #[cfg(unix)]
+    let user_spec = {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        format!("{uid}:{gid}")
+    };
+    let staging_raw = tree.dir.to_string_lossy();
+    let staging_str = if cfg!(windows) {
+        staging_raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(staging_raw.as_ref())
+    } else {
+        staging_raw.as_ref()
+    };
+    let has_forbidden_colon = if cfg!(windows) {
+        let rest = if staging_str.len() >= 2
+            && staging_str.as_bytes()[0].is_ascii_alphabetic()
+            && staging_str.as_bytes()[1] == b':'
+        {
+            &staging_str[2..]
+        } else {
+            staging_str
+        };
+        rest.contains(':')
+    } else {
+        staging_str.contains(':')
+    };
+    if has_forbidden_colon {
         return store::fail(
             3,
             "sandbox staging directory path contains ':' which cannot be safely bind-mounted with --volume",
@@ -645,8 +664,10 @@ pub fn run_command_in_docker(
         &cfg.pids_limit.to_string(),
         "--memory",
         &cfg.memory,
-        "--user",
-        &user_spec,
+    ]);
+    #[cfg(unix)]
+    cmd.args(["--user", &user_spec]);
+    cmd.args([
         "--volume",
         &mount_spec,
         "--workdir",
@@ -669,9 +690,13 @@ pub fn run_command_in_docker(
     ])
     .args(argv)
     .current_dir(root)
-    .process_group(0)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
         Error(
@@ -694,7 +719,10 @@ pub fn run_command_in_docker(
         {
             cancelled = true;
             docker_kill_container(docker_bin, &container_name);
+            #[cfg(unix)]
             let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            #[cfg(not(unix))]
+            let _ = child.kill();
             let _ = child.wait();
             break None;
         }
@@ -704,7 +732,10 @@ pub fn run_command_in_docker(
                 if Instant::now() >= deadline {
                     timed_out = true;
                     docker_kill_container(docker_bin, &container_name);
+                    #[cfg(unix)]
                     let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    #[cfg(not(unix))]
+                    let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
@@ -884,8 +915,10 @@ mod tests {
         assert_eq!(tree.file_count, 3);
     }
 
+    #[cfg(unix)]
     #[test]
     fn sandbox_timeout_cancellation_and_cleanup_failure_are_handled_explicitly() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = TestFixture::with_kineti_dir();
         let staging = dir.join(".kineti/fake-tree");
         fs::create_dir_all(&staging).unwrap();
@@ -975,8 +1008,10 @@ mod tests {
         assert!(log_raw.contains("\"cleaned\":false"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn materialize_refuses_escaping_and_absolute_symlinks_and_reports_staging_cleanup_failure() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = temp_repo();
         dir.git(&["init", "-b", "main"]);
         dir.git(&["config", "user.name", "Kineti Test"]);

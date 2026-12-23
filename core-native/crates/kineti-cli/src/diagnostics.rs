@@ -486,7 +486,7 @@ fn check_state(root: &Path, rem: &mut Vec<String>) -> Value {
                 json!({"status": "info", "present": false, "has_historical_records": false, "detail": "not initialized"})
             }
         }
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if crate::platform::is_symlink_or_reparse(&meta) => {
             rem.push("Replace .kineti/state.json symlink with a regular file".to_owned());
             json!({"status": "error", "present": true, "detail": ".kineti/state.json must not be a symlink"})
         }
@@ -513,7 +513,7 @@ fn check_gate_policy(root: &Path, rem: &mut Vec<String>) -> (Value, bool) {
                 false,
             )
         }
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if crate::platform::is_symlink_or_reparse(&meta) => {
             rem.push("Replace .kineti/gate.json symlink with a regular file".to_owned());
             (
                 json!({"status": "error", "present": true, "detail": ".kineti/gate.json must not be a symlink"}),
@@ -686,12 +686,13 @@ fn check_environment(root: &Path) -> Value {
         });
     let codex_config = std::env::var_os("CODEX_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".codex")))
+        .or_else(|| crate::platform::home_dir().map(|h| h.join(".codex")))
         .is_some_and(|p| p.join("config.toml").is_file());
     json!({
         "status": "ok",
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "security_model": crate::platform::security_model(),
         "wsl2_detected": wsl2_detected,
         "hosts": {
             "codex_config_present": codex_config,

@@ -264,7 +264,7 @@ pub fn render_sarif(audit: &Value) -> Value {
 fn collect_audit_files(target: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let meta = fs::symlink_metadata(target)
         .map_err(|_| Error(3, format!("audit input not found: {}", target.display())))?;
-    if meta.file_type().is_symlink() {
+    if crate::platform::is_symlink_or_reparse(&meta) {
         return store::fail(3, "symbolic-link audit input refused");
     }
     if meta.is_file() {
@@ -282,7 +282,7 @@ fn collect_audit_files(target: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     entries.sort();
     for entry in entries {
         let emeta = fs::symlink_metadata(&entry)?;
-        if emeta.file_type().is_symlink() {
+        if crate::platform::is_symlink_or_reparse(&emeta) {
             return store::fail(3, "symbolic-link audit input refused");
         }
         if emeta.is_dir() {

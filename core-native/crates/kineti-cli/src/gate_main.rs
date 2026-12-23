@@ -1212,7 +1212,13 @@ fn resolve_codex_home(explicit: Option<&str>) -> Option<PathBuf> {
         if detected {
             std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
+                .or_else(|| {
+                    #[cfg(windows)]
+                    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+                    #[cfg(not(windows))]
+                    let home = std::env::var_os("HOME");
+                    home.map(|p| PathBuf::from(p).join(".codex"))
+                })
         } else {
             None
         }

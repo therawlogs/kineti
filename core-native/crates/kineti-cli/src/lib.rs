@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod init;
 mod journal;
 pub mod mcp;
+pub(crate) mod platform;
 pub mod pr_guard;
 pub mod receipt;
 pub mod sandbox;
