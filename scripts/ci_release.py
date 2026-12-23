@@ -22,6 +22,8 @@ _FIXED_HOST_NEEDLES = (
     b"/Users/runner/",
     b"/.kineti/cargo-home",
     b"/.kineti/ci-home",
+    b"C:\\Users\\runneradmin\\",
+    b"D:\\a\\kineti\\",
 )
 
 
@@ -29,7 +31,8 @@ def build_release_encoded_rustflags(
     target: str, root: Path, orig_home: Path, env: dict[str, str]
 ) -> str:
     """Build CARGO_ENCODED_RUSTFLAGS strictly for release binary compilation."""
-    flags = ["-C", "force-unwind-tables=no"]
+    is_windows = "-windows-" in target
+    flags = [] if is_windows else ["-C", "force-unwind-tables=no"]
     if target.endswith(("-linux-musl", "-linux-gnu")):
         flags.extend(["-C", "link-arg=-Wl,--gc-sections"])
     elif target.endswith("-apple-darwin"):
@@ -102,7 +105,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
 
     artifacts = root / ".kineti/native-artifacts"
     artifacts.mkdir(parents=True)
-    identity = json.loads(subprocess.check_output(["python3", "scripts/native-runner-identity.py"], text=True))
+    identity = json.loads(subprocess.check_output([sys.executable, "scripts/native-runner-identity.py"], text=True))
     identity.update(
         runner_label=os.environ["RUNNER_LABEL"],
         candidate_kind="unpublished development validation",
@@ -114,6 +117,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
     env = dict(os.environ)
     env.update(
         HOME=str(root / ".kineti/ci-home"),
+        USERPROFILE=str(root / ".kineti/ci-home"),
         CODEX_HOME=str(root / ".kineti/ci-codex"),
         CARGO_HOME=str(root / ".kineti/cargo-home"),
         CARGO_TARGET_DIR=str(root / "core-native/target"),
@@ -123,7 +127,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
     for name in ["HOME", "CODEX_HOME", "CARGO_HOME", "CARGO_TARGET_DIR"]:
         Path(env[name]).mkdir(parents=True, exist_ok=True)
     with open(os.environ["GITHUB_ENV"], "a") as shared:
-        for name in ["HOME", "CODEX_HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTUP_HOME"]:
+        for name in ["HOME", "USERPROFILE", "CODEX_HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTUP_HOME"]:
             shared.write(name + "=" + env[name] + "\n")
 
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
@@ -153,7 +157,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
             "exit": result.returncode,
             "elapsed_seconds": time.monotonic() - start,
             "environment": {
-                k: current[k]
+                k: current.get(k, "")
                 for k in ["TZ", "HOME", "CODEX_HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTUP_HOME", "PATH"]
             },
             "stdout_sha256": hashlib.sha256(result.stdout).hexdigest(),
@@ -177,7 +181,8 @@ def cmd_validate(_args: argparse.Namespace) -> None:
         ["cargo", "build", "--release", "--locked", "--manifest-path", "core-native/Cargo.toml", "--target", target],
         extra_env={"CARGO_ENCODED_RUSTFLAGS": release_flags},
     )
-    gate_path = root / "core-native/target" / target / "release/kineti"
+    exe_suffix = ".exe" if "-windows-" in target else ""
+    gate_path = root / "core-native/target" / target / "release" / ("kineti" + exe_suffix)
     gate_bytes = gate_path.read_bytes()
     binary_sha = hashlib.sha256(gate_bytes).hexdigest()
     check_binary_host_paths(
@@ -208,6 +213,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
             "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER",
             "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
         ]:
             command += ["--env-name", name]
         for path in ["core-native/Cargo.toml", "core-native/Cargo.lock", "core-native/crates/kineti-cli/Cargo.toml"]:
@@ -218,7 +224,7 @@ def cmd_validate(_args: argparse.Namespace) -> None:
         assert checked["status"] == "fresh"
     run("self-test", [gate, "self-test"])
 
-    shutil.copyfile(gate, artifacts / ("kineti-" + key))
+    shutil.copyfile(gate, artifacts / ("kineti-" + key + exe_suffix))
     for name in ["evidence.jsonl", "evidence-issuer.pem"]:
         shutil.copyfile(root / ".kineti" / name, artifacts / name)
     assert all(

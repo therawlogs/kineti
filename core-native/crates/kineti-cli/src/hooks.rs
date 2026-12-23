@@ -6,12 +6,12 @@
 use crate::{
     compat::digest,
     init::{owned_block_range, read_if_exists},
+    platform,
     store::{self, Lock, Result},
 };
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -193,7 +193,7 @@ fn inspect_hook(hooks_dir: &Path, name: &str) -> Value {
             "managed_current": false,
         });
     };
-    if meta.file_type().is_symlink() {
+    if platform::is_symlink_or_reparse(&meta) {
         return json!({
             "present": true,
             "symlink": true,
@@ -202,7 +202,7 @@ fn inspect_hook(hooks_dir: &Path, name: &str) -> Value {
             "managed_current": false,
         });
     }
-    let executable = meta.is_file() && (meta.permissions().mode() & 0o111) != 0;
+    let executable = platform::is_executable(&meta);
     let content = if meta.is_file() {
         store::read_text_nofollow(&p).ok()
     } else {
@@ -318,14 +318,11 @@ pub fn run(root: &Path, opts: HooksOpts) -> Result<Value> {
         }
 
         let mode = match existing_meta {
-            Some(ref m) => {
-                let raw_mode = m.permissions().mode() & 0o777;
-                if opts.uninstall {
-                    raw_mode
-                } else {
-                    raw_mode | 0o100
-                }
-            }
+            Some(ref m) => match platform::file_mode_opt(m) {
+                Some(raw_mode) if opts.uninstall => raw_mode,
+                Some(raw_mode) => raw_mode | 0o100,
+                None => 0o755,
+            },
             None => 0o755,
         };
 
@@ -373,7 +370,8 @@ pub fn run(root: &Path, opts: HooksOpts) -> Result<Value> {
 
         let mode_changed = existing_meta
             .as_ref()
-            .is_some_and(|m| (m.permissions().mode() & 0o777) != mode);
+            .and_then(platform::file_mode_opt)
+            .is_some_and(|raw| raw != mode);
         if after != before || (!opts.uninstall && mode_changed && after.is_some()) {
             ops.push(PlannedHookOp {
                 path: hook_path,
@@ -542,20 +540,23 @@ mod tests {
         assert!(!custom.join("pre-commit").exists());
 
         // Symlinked hook file refused with exit 3
-        let target = dir.join("outside.sh");
-        fs::write(&target, "#!/bin/sh\necho hi\n").unwrap();
-        std::os::unix::fs::symlink(&target, custom.join("pre-commit")).unwrap();
-        let err = run(
-            &dir,
-            HooksOpts {
-                pre_commit: true,
-                apply: false,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.0, 3);
-        fs::remove_file(custom.join("pre-commit")).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside.sh");
+            fs::write(&target, "#!/bin/sh\necho hi\n").unwrap();
+            std::os::unix::fs::symlink(&target, custom.join("pre-commit")).unwrap();
+            let err = run(
+                &dir,
+                HooksOpts {
+                    pre_commit: true,
+                    apply: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.0, 3);
+            fs::remove_file(custom.join("pre-commit")).unwrap();
+        }
 
         // Modified owned block preserved (exit 3)
         fs::write(
@@ -575,17 +576,20 @@ mod tests {
         assert_eq!(err2.0, 3);
         fs::remove_file(custom.join("pre-commit")).unwrap();
 
-        // Symlinked hooks directory refused with exit 3
-        let real_hooks = dir.join("real-hooks");
-        fs::create_dir_all(&real_hooks).unwrap();
-        let sym_hooks = dir.join("sym-hooks");
-        std::os::unix::fs::symlink(&real_hooks, &sym_hooks).unwrap();
-        Command::new("git")
-            .args(["config", "core.hooksPath", "sym-hooks"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        let err3 = resolve_hooks_dir(&dir).unwrap_err();
-        assert_eq!(err3.0, 3);
+        // Symlinked/junction hooks directory refused with exit 3
+        #[cfg(unix)]
+        {
+            let real_hooks = dir.join("real-hooks");
+            fs::create_dir_all(&real_hooks).unwrap();
+            let sym_hooks = dir.join("sym-hooks");
+            std::os::unix::fs::symlink(&real_hooks, &sym_hooks).unwrap();
+            Command::new("git")
+                .args(["config", "core.hooksPath", "sym-hooks"])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let err3 = resolve_hooks_dir(&dir).unwrap_err();
+            assert_eq!(err3.0, 3);
+        }
     }
 }

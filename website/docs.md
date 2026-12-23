@@ -102,7 +102,7 @@ No HTTP listener, no model turns inside `kineti`, and `undo`/`saga` remain stric
 - Signatures (`ML-DSA-87`, FIPS 204 / RFC 9881) prove integrity of recorded bytes, **not** independent test execution or assertion quality (`independent_assertion_quality_proven: false`).
 - Investigation packets (`/schemas/investigation-packet-v1.schema.json`) redact secrets and mark PR diffs/logs `"trust": "untrusted_pr_input"` with `"instructions_in_data": "ignore"`. Upcoming `1.4.0` adds per-packet random delimiter nonces, `blockers[]`, `remediation`, and `--max-packet-bytes`.
 - Reported spending enforces integer USD ceilings with a 95% stop, without verifying live provider bills (`provider_billing: "unknown"`).
-- Platform status: Linux and macOS (`x64` / `arm64`) are supported; native Windows is not yet shipped. Cursor and Antigravity host integrations remain unverified.
+- Platform status: Published `1.3.0` covers Linux and macOS (`x64` / `arm64`). Upcoming `1.4.0` adds native `windows-x64` support (`scripts/install.ps1` and `cargo install kineti-cli`) using Win32 `BCryptGenRandom`, `CreateFileW` reparse-point/junction refusal, Job Object process-tree cleanup, and owner-only protected DACLs (documented as DACL-equivalent, not POSIX `0600`). Cursor and Antigravity host integrations remain unverified.
 - Licensed under `LicenseRef-MITNC-1.0` (MIT + NO CLAUDE). No Anthropic/Claude integrations are supported.
 
 ## 8. Exit Codes

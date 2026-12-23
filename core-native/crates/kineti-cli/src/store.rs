@@ -1,12 +1,14 @@
 //! Project-local files, strict records, and interruption-visible locks.
-use crate::compat::{canonical, digest, hex_encode};
+use crate::{
+    compat::{canonical, digest, hex_encode},
+    platform,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
-    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -190,40 +192,7 @@ pub fn now() -> String {
 }
 /// Fill `dst` from the OS CSPRNG without opening `/dev/urandom` on Linux/macOS.
 pub(crate) fn fill_os_random(dst: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut offset = 0usize;
-        while offset < dst.len() {
-            let chunk = dst.len() - offset;
-            // Safety: `dst[offset..]` is valid, writable, and uniquely borrowed for `chunk` bytes.
-            let n = unsafe { libc::getrandom(dst[offset..].as_mut_ptr().cast(), chunk, 0) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ENOSYS) && offset == 0 {
-                    return fs::File::open("/dev/urandom")?.read_exact(dst);
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            offset += n as usize;
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Safety: `dst` is valid, writable, and uniquely borrowed for `dst.len()` bytes.
-        unsafe { libc::arc4random_buf(dst.as_mut_ptr().cast(), dst.len()) };
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        fs::File::open("/dev/urandom")?.read_exact(dst)
-    }
+    platform::fill_os_random(dst)
 }
 
 /// Random identifier from the supported operating systems.
@@ -236,26 +205,7 @@ pub fn nonce() -> Result<String> {
 /// Read raw bytes of a regular file without following leaf or Kineti-owned symlinks.
 pub fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
     safe_destination(path)?;
-    #[cfg(unix)]
-    let mut f = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    Error(3, "symbolic-link state/config destination refused".into())
-                } else {
-                    Error::from(e)
-                }
-            })?
-    };
-    #[cfg(not(unix))]
-    let mut f = OpenOptions::new().read(true).open(path)?;
-    if !f.metadata()?.is_file() {
-        return fail(3, format!("non-regular file refused: {}", path.display()));
-    }
+    let mut f = platform::open_regular_nofollow_read(path)?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -325,7 +275,7 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(platform::child_path(root).as_ref())
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -361,19 +311,7 @@ pub(crate) fn validate_argv_value(value: &Value, code: i32, msg: &str) -> Result
 }
 /// Stream-hash a regular file using a caller-supplied scratch buffer without following a trailing symlink.
 pub(crate) fn hash_file_nofollow_with_buf(path: &Path, buf: &mut [u8]) -> Result<String> {
-    #[cfg(unix)]
-    let mut f = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut f = OpenOptions::new().read(true).open(path)?;
-    if !f.metadata()?.is_file() {
-        return fail(3, format!("non-regular file refused: {}", path.display()));
-    }
+    let mut f = platform::open_regular_nofollow_read(path)?;
     let mut hasher = Sha256::new();
     loop {
         match f.read(buf) {
@@ -397,7 +335,7 @@ pub fn hash_file_nofollow(path: &Path) -> Result<String> {
 pub fn safe_destination(path: &Path) -> Result<()> {
     fn reject_symlink(p: &Path) -> Result<()> {
         if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
+            if platform::is_symlink_or_reparse(&meta) {
                 return fail(3, "symbolic-link state/config destination refused");
             }
         }
@@ -451,7 +389,7 @@ pub fn safe_destination(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Atomic bytes with explicit Unix file mode for config, hooks, backups, and JSON.
+/// Atomic bytes with explicit Unix file mode (or owner-only DACL on Windows for private modes).
 pub(crate) fn atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     safe_destination(path)?;
     let parent = path
@@ -462,36 +400,13 @@ pub(crate) fn atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(
     }
     safe_destination(path)?;
     let tmp = parent.join(format!(".kineti-{}.tmp", nonce()?));
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)?;
-    if let Err(e) = f
-        .write_all(bytes)
-        .and_then(|()| f.set_permissions(fs::Permissions::from_mode(mode)))
-        .and_then(|()| f.sync_all())
-    {
+    let mut f = platform::create_new_nofollow_io(&tmp, mode)?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    drop(f);
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(&tmp);
-            return fail(3, "symbolic-link state/config destination refused");
-        }
-    }
-    fs::rename(&tmp, path)?;
-    let sync_dir = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    fs::File::open(sync_dir)?.sync_all()?;
-    Ok(())
+    platform::finalize_atomic_file(f, &tmp, path, mode)
 }
 /// Atomic bytes for config/backups as well as JSON.
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -499,7 +414,6 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 /// Durable append. Caller holds the appropriate shared operation lock.
 pub fn append(path: &Path, value: &Value) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     safe_destination(path)?;
     let parent = path
         .parent()
@@ -509,12 +423,7 @@ pub fn append(path: &Path, value: &Value) -> Result<()> {
     }
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+    let mut f = platform::open_append_nofollow_private(path)?;
     f.write_all(line.as_bytes())?;
     f.sync_all()?;
     Ok(())
@@ -524,7 +433,6 @@ pub struct Lock(PathBuf);
 impl Lock {
     /// Acquire an exclusive operation lock without touching protected payload files.
     pub fn take(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         safe_destination(path)?;
         let parent = path
             .parent()
@@ -534,13 +442,7 @@ impl Lock {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(path)
-            {
+            match platform::create_new_nofollow_io(path, 0o600) {
                 Ok(mut f) => {
                     f.write_all(
                         json!({"pid":std::process::id(),"at":now()})
@@ -551,7 +453,8 @@ impl Lock {
                     return Ok(Self(path.into()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    if fs::symlink_metadata(path).is_ok_and(|m| platform::is_symlink_or_reparse(&m))
+                    {
                         return fail(3, "symbolic-link state/config destination refused");
                     }
                     if Instant::now() < deadline {
@@ -618,7 +521,7 @@ pub(crate) fn resolve_project_path(
     check_ancestor_canon: bool,
 ) -> Result<PathBuf> {
     let raw = path.as_os_str();
-    if raw.is_empty() || raw.as_bytes().contains(&0) {
+    if raw.is_empty() || platform::os_str_contains_nul(raw) {
         return fail(2, format!("{label} must be nonempty without NUL bytes"));
     }
     let canon_root = root.canonicalize()?;
@@ -655,7 +558,7 @@ pub(crate) fn resolve_project_path(
             Component::Normal(seg) => {
                 cur.push(seg);
                 if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
+                    if platform::is_symlink_or_reparse(&meta) {
                         return fail(3, format!("symbolic-link {label} destination refused"));
                     }
                 }
@@ -767,12 +670,10 @@ fn collect_gitignores(
         let ft = e.file_type()?;
         if name_str == ".gitignore" {
             let p = e.path();
-            let rel = p
-                .strip_prefix(root)
-                .map_err(|err| Error(3, err.to_string()))?
-                .to_str()
-                .ok_or_else(|| Error(2, "non-UTF8 input path".into()))?
-                .to_string();
+            let rel = platform::normalize_rel_path(
+                p.strip_prefix(root)
+                    .map_err(|err| Error(3, err.to_string()))?,
+            )?;
             if ft.is_symlink() {
                 out.push((
                     rel,
@@ -801,8 +702,12 @@ fn collect_gitignores(
             continue;
         }
         let p = e.path();
-        if let Some(rel) = p.strip_prefix(root).ok().and_then(Path::to_str) {
-            if is_known_build_target(root, depth, &name_str, rel) {
+        if let Ok(rel) = p
+            .strip_prefix(root)
+            .map_err(|err| Error(3, err.to_string()))
+            .and_then(platform::normalize_rel_path)
+        {
+            if is_known_build_target(root, depth, &name_str, &rel) {
                 continue;
             }
         }
@@ -820,7 +725,7 @@ fn inventory_git(
         root,
         &[
             "-c",
-            "core.excludesFile=/dev/null",
+            platform::git_null_excludes_arg(),
             "ls-files",
             "-z",
             "--cached",
@@ -863,7 +768,7 @@ fn inventory_git(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        if meta.file_type().is_symlink() {
+        if platform::is_symlink_or_reparse(&meta) {
             entries.push((
                 rel.to_string(),
                 digest(format!("symlink:{}", fs::read_link(&full)?.display())),
@@ -891,7 +796,7 @@ fn inventory_git(
                 true,
             ));
         }
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if platform::is_symlink_or_reparse(&meta) => {
             entries.push((
                 ".git/info/exclude".to_string(),
                 digest(format!(
@@ -961,27 +866,26 @@ fn inventory_walk(
             continue;
         }
         let p = e.path();
-        let rel = p
-            .strip_prefix(root)
-            .map_err(|err| Error(3, err.to_string()))?
-            .to_str()
-            .ok_or_else(|| Error(2, "non-UTF8 input path".into()))?;
-        if is_known_build_target(root, depth, &name_str, rel)
-            || excluded_by_config(&name_str, rel, excludes)
+        let rel = platform::normalize_rel_path(
+            p.strip_prefix(root)
+                .map_err(|err| Error(3, err.to_string()))?,
+        )?;
+        if is_known_build_target(root, depth, &name_str, &rel)
+            || excluded_by_config(&name_str, &rel, excludes)
         {
             continue;
         }
         let ft = e.file_type()?;
         if ft.is_symlink() {
             out.push((
-                rel.to_string(),
+                rel,
                 digest(format!("symlink:{}", fs::read_link(&p)?.display())),
                 false,
             ));
         } else if ft.is_dir() {
             inventory_walk(root, &p, depth + 1, excludes, buf, out)?;
         } else if ft.is_file() {
-            out.push((rel.to_string(), hash_file_nofollow_with_buf(&p, buf)?, true));
+            out.push((rel, hash_file_nofollow_with_buf(&p, buf)?, true));
         } else {
             return fail(3, format!("non-regular file in inventory refused: {rel}"));
         }
@@ -1133,7 +1037,7 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod permission_tests {
     use super::*;
     use std::{
@@ -1303,7 +1207,6 @@ mod permission_tests {
 #[cfg(test)]
 mod freshness_tests {
     use super::*;
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
 
     use crate::test_util::TestFixture as Fixture;
 
@@ -1315,22 +1218,28 @@ mod freshness_tests {
         fs::write(&big, &payload).unwrap();
         assert_eq!(hash_file_nofollow(&big).unwrap(), digest(&payload));
 
-        let link = f.0.join("link.bin");
-        symlink(&big, &link).unwrap();
-        assert_eq!(hash_file_nofollow(&link).unwrap_err().0, 3);
-
         let dir = f.0.join("subdir");
         fs::create_dir(&dir).unwrap();
         assert_eq!(hash_file_nofollow(&dir).unwrap_err().0, 3);
 
-        let fifo = f.0.join("pipe");
-        let cstr = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) }, 0);
-        assert_eq!(hash_file_nofollow(&fifo).unwrap_err().0, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::symlink};
+            let link = f.0.join("link.bin");
+            symlink(&big, &link).unwrap();
+            assert_eq!(hash_file_nofollow(&link).unwrap_err().0, 3);
+
+            let fifo = f.0.join("pipe");
+            let cstr = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) }, 0);
+            assert_eq!(hash_file_nofollow(&fifo).unwrap_err().0, 3);
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn safe_destination_allows_ancestor_symlinks_and_refuses_owned_links() {
+        use std::os::unix::fs::symlink;
         let f = Fixture::new();
         let real_root = f.0.join("real-root");
         let link_root = f.0.join("link-root");
