@@ -59,7 +59,7 @@ fn remediation_for(error_code: &str) -> Value {
             "summary": "Remove the newly added skip/ignore/disabled marker and make the underlying test pass.",
             "allowed_actions": ["fix_code_or_test", "rerun_kineti_review"],
             "forbidden_actions": ["edit_gate_json", "add_skip_marker", "delete_test"],
-            "suggested_commands": ["kineti review --compare-base", "kineti doctor"]
+            "suggested_commands": ["kineti review --diff-only", "kineti review --compare-base", "kineti doctor"]
         }),
         "WEAKENING_FLAG_ADDED" => json!({
             "summary": "Remove test-weakening build/test flags from CI or build files.",
@@ -236,24 +236,30 @@ fn exit_codes_json() -> Value {
 fn command_catalog() -> Value {
     json!({
         "setup": {
-            "description": "Preview or apply repo policy, GitHub workflow, Codex MCP config, and portable skill",
-            "usage": "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser <p>] [--junit-report <glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-            "options": ["--goal", "--codex-home", "--no-codex", "--no-github-workflow", "--no-skill", "--label", "--command", "--parser", "--required-test", "--junit-report", "--apply", "--uninstall"],
+            "description": "Preview or apply repo policy, GitHub workflow, multi-host MCP/rules configs, and portable skill",
+            "usage": "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|opencode|all|none] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser <p>] [--junit-report <glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+            "options": ["--goal", "--host", "--codex-home", "--no-codex", "--no-github-workflow", "--no-skill", "--label", "--command", "--parser", "--required-test", "--junit-report", "--apply", "--uninstall"],
             "mcp_exposed": false
         },
         "review": {
-            "description": "One-step local PR review against base-branch policy with optional Docker sandbox and investigation packet",
-            "usage": "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
-            "options": ["--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--no-artifacts", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
+            "description": "One-step local PR review against base-branch policy with optional diff-only mode, Docker sandbox, and investigation packet",
+            "usage": "kineti review [<pr-num|url>] [--diff-only] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
+            "options": ["--diff-only", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--no-artifacts", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
             "mcp_exposed": true,
             "mcp_tool": "kineti_pr_review"
         },
         "pr-check": {
             "description": "Verify a PR commit range against protected base-branch .kineti/gate.json policy",
-            "usage": "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--max-packet-bytes <n>]",
-            "options": ["--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--run", "--fail-fast", "--require-explicit-tests", "--allow-ci-merge-checkout", "--bootstrap-ci-state-goal", "--baseline-out", "--baseline-ref", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
+            "usage": "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--max-packet-bytes <n>]",
+            "options": ["--diff-only", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--run", "--fail-fast", "--require-explicit-tests", "--allow-ci-merge-checkout", "--bootstrap-ci-state-goal", "--baseline-out", "--baseline-ref", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
             "mcp_exposed": true,
             "mcp_tool": "kineti_pr_diff_scan"
+        },
+        "hooks": {
+            "description": "Inspect, preview, install, or uninstall ownership-marked local Git pre-commit/pre-push hooks",
+            "usage": "kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]",
+            "options": ["--pre-commit", "--pre-push", "--apply", "--uninstall"],
+            "mcp_exposed": false
         },
         "doctor": {
             "description": "Read-only diagnostics for git state, policy, issuer key, spend records, Docker, hooks, and host configs",
@@ -609,36 +615,42 @@ fn check_docker(sandbox_configured: bool, rem: &mut Vec<String>) -> Value {
 }
 
 fn check_git_hooks(root: &Path) -> Value {
-    let hooks_dir = store::run_git(root, &["config", "--get", "core.hooksPath"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|p| {
-            let pb = Path::new(&p);
-            if pb.is_absolute() {
-                pb.to_path_buf()
+    match crate::hooks::status(root) {
+        Ok(st) => {
+            let pre_c = &st["pre_commit"];
+            let pre_p = &st["pre_push"];
+            let any_symlink = pre_c["symlink"] == true || pre_p["symlink"] == true;
+            let any_owned_nonexec = (pre_c["kineti_owned"] == true && pre_c["executable"] != true)
+                || (pre_p["kineti_owned"] == true && pre_p["executable"] != true);
+            let any_owned_exec = (pre_c["kineti_owned"] == true && pre_c["executable"] == true)
+                || (pre_p["kineti_owned"] == true && pre_p["executable"] == true);
+            let status = if any_symlink {
+                "error"
+            } else if any_owned_nonexec {
+                "warn"
+            } else if any_owned_exec {
+                "ok"
             } else {
-                root.join(pb)
-            }
-        })
-        .unwrap_or_else(|| root.join(".git/hooks"));
-
-    let inspect_hook = |name: &str| {
-        let p = hooks_dir.join(name);
-        let exists = fs::symlink_metadata(&p).is_ok();
-        let owned = exists
-            && !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-            && fs::read_to_string(&p).is_ok_and(|c| c.contains("# kineti hook owned"));
-        json!({"present": exists, "kineti_owned": owned})
-    };
-    json!({
-        "status": "info",
-        "hooks_dir": hooks_dir.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| "external".to_owned()),
-        "pre_commit": inspect_hook("pre-commit"),
-        "pre_push": inspect_hook("pre-push"),
-        "automatic_interception": false,
-    })
+                "info"
+            };
+            json!({
+                "status": status,
+                "hooks_dir": st["hooks_dir"],
+                "core_hooks_path_configured": st["core_hooks_path_configured"],
+                "pre_commit": pre_c,
+                "pre_push": pre_p,
+                "automatic_interception": false,
+            })
+        }
+        Err(e) => {
+            let status = if e.0 == 3 { "error" } else { "info" };
+            json!({
+                "status": status,
+                "detail": e.1,
+                "automatic_interception": false,
+            })
+        }
+    }
 }
 
 fn check_environment(root: &Path) -> Value {
@@ -659,7 +671,10 @@ fn check_environment(root: &Path) -> Value {
         "hosts": {
             "codex_config_present": codex_config,
             "cursor_mcp_present": root.join(".cursor/mcp.json").is_file(),
+            "cursor_rules_present": root.join(".cursor/rules/kineti.mdc").is_file(),
             "vscode_mcp_present": root.join(".vscode/mcp.json").is_file(),
+            "copilot_instructions_present": root.join(".github/copilot-instructions.md").is_file(),
+            "antigravity_mcp_present": root.join(".agents/mcp.json").is_file(),
             "antigravity_skill_present": root.join(".agents/skills/kineti-pr-review/SKILL.md").is_file(),
             "agents_md_present": root.join("AGENTS.md").is_file(),
         }

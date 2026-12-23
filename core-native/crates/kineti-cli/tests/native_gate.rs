@@ -5022,6 +5022,7 @@ fn m1_cli_schema_and_structured_error_envelopes() {
         "setup",
         "review",
         "pr-check",
+        "hooks",
         "doctor",
         "schema",
         "init",
@@ -5042,6 +5043,9 @@ fn m1_cli_schema_and_structured_error_envelopes() {
             "schema missing command {expected}"
         );
     }
+    let hooks_sub = p.run(&["schema", "hooks"]);
+    assert!(hooks_sub.status.success());
+    assert_eq!(value(&hooks_sub)["result"]["command"], "hooks");
     for code in 0..=9 {
         assert!(
             schema["exit_codes"].get(code.to_string()).is_some(),
@@ -5151,4 +5155,387 @@ fn m1_doctor_read_only_diagnostics() {
         .is_empty());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_review_diff_only_working_tree_and_commit_range() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    // 1. Clean working tree passes with tests_executed: false.
+    let clean = p.run(&["review", "--diff-only", "--base-ref", "main"]);
+    assert!(clean.status.success(), "{}", value(&clean));
+    let cj = value(&clean)["result"].clone();
+    assert_eq!(cj["verdict"], "passed");
+    assert_eq!(cj["diff_mode"], "working_tree");
+    assert_eq!(cj["tests_executed"], false);
+    assert_eq!(cj["automatic_interception"], false);
+
+    // 2. Uncommitted skip marker blocked with exit 1 + TEST_SKIP_ADDED.
+    let orig_test = fs::read_to_string(p.0.join("tests/test_auth.py")).unwrap();
+    fs::write(
+        p.0.join("tests/test_auth.py"),
+        "import pytest\n@pytest.mark.skip(reason='bypass')\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    let skip_out = p.run(&["review", "--diff-only", "--base-ref", "main"]);
+    assert_eq!(skip_out.status.code(), Some(1), "{}", value(&skip_out));
+    let sj = value(&skip_out);
+    assert_eq!(sj["ok"], false);
+    assert_eq!(sj["error_code"], "TEST_SKIP_ADDED");
+    assert_eq!(sj["tests_executed"], false);
+    assert_eq!(sj["automatic_interception"], false);
+    assert!(sj["remediation"]["suggested_commands"].is_array());
+    fs::write(p.0.join("tests/test_auth.py"), &orig_test).unwrap();
+
+    // 3. Uncommitted .kineti/gate.json edit blocked with exit 1 + POLICY_TAMPER.
+    let orig_gate = fs::read_to_string(p.0.join(".kineti/gate.json")).unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": [],
+            "commands": {},
+            "protected_paths": [".kineti/gate.json"],
+            "max_deleted_tests": 99
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tamper_out = p.run(&["review", "--diff-only", "--base-ref", "main"]);
+    assert_eq!(tamper_out.status.code(), Some(1), "{}", value(&tamper_out));
+    assert_eq!(value(&tamper_out)["error_code"], "POLICY_TAMPER");
+    fs::write(p.0.join(".kineti/gate.json"), &orig_gate).unwrap();
+
+    // 4. Commit-range mode (--head-ref HEAD) ignores clean/dirty working tree diff.
+    let range_out = p.run(&[
+        "pr-check",
+        "--diff-only",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+    ]);
+    assert!(range_out.status.success(), "{}", value(&range_out));
+    assert_eq!(value(&range_out)["result"]["diff_mode"], "commit_range");
+
+    // 5. Incompatible flags rejected with exit 2.
+    for bad_args in [
+        vec!["pr-check", "--diff-only", "--run", "--base-ref", "main"],
+        vec!["review", "--diff-only", "--sandbox", "docker"],
+        vec!["review", "--diff-only", "--compare-base"],
+        vec!["review", "--diff-only", "--packet-out", ".kineti/p.json"],
+    ] {
+        let out = p.run(&bad_args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}"
+        );
+    }
+}
+
+#[test]
+fn m2_hooks_install_preview_preserve_user_hooks_symlinks_and_live_git_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    let hooks_dir = p.0.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let pre_commit = hooks_dir.join("pre-commit");
+    // Deliberately omit trailing newline to verify byte-for-byte restoration on uninstall.
+    let user_hook = "#!/bin/sh\necho user-hook-ran >> user-hook.log";
+    fs::write(&pre_commit, user_hook).unwrap();
+    fs::set_permissions(&pre_commit, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Read-only preview writes zero files.
+    let preview = p.run(&["hooks", "install"]);
+    assert!(preview.status.success(), "{}", value(&preview));
+    let pv = value(&preview)["result"].clone();
+    assert_eq!(pv["applied"], false);
+    assert_eq!(pv["automatic_interception"], false);
+    assert_eq!(pv["ci_runner_trust_boundary"], true);
+    assert_eq!(fs::read_to_string(&pre_commit).unwrap(), user_hook);
+    assert!(!hooks_dir.join("pre-push").exists());
+
+    // 2. Apply installs executable pre-commit (preserving user hook) and pre-push.
+    let applied = p.run(&["hooks", "install", "--apply"]);
+    assert!(applied.status.success(), "{}", value(&applied));
+    assert_eq!(value(&applied)["result"]["applied"], true);
+    let installed_pc = fs::read_to_string(&pre_commit).unwrap();
+    assert!(installed_pc.starts_with(user_hook));
+    assert!(installed_pc.contains("# kineti hook owned begin"));
+    assert!(installed_pc.contains("review --diff-only"));
+    assert!(fs::metadata(&pre_commit).unwrap().permissions().mode() & 0o111 != 0);
+    assert!(
+        fs::metadata(hooks_dir.join("pre-push"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111
+            != 0
+    );
+
+    // 3. Status and doctor detect owned executable hooks.
+    let st = p.run(&["hooks", "status"]);
+    assert!(st.status.success(), "{}", value(&st));
+    assert_eq!(value(&st)["result"]["pre_commit"]["kineti_owned"], true);
+    assert_eq!(value(&st)["result"]["pre_commit"]["managed_current"], true);
+    assert_eq!(value(&st)["result"]["pre_commit"]["executable"], true);
+    let doc = p.run(&["doctor"]);
+    assert!(doc.status.success(), "{}", value(&doc));
+    assert_eq!(value(&doc)["result"]["checks"]["git_hooks"]["status"], "ok");
+
+    // 4. Live git commit passes on clean change and runs the user hook.
+    fs::write(p.0.join("notes.txt"), "hello\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "notes.txt"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let ok_commit = Command::new("git")
+        .args(["commit", "-m", "clean change"])
+        .env("KINETI_BIN", env!("CARGO_BIN_EXE_kineti"))
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    assert!(
+        ok_commit.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_commit.stdout),
+        String::from_utf8_lossy(&ok_commit.stderr)
+    );
+    assert!(fs::read_to_string(p.0.join("user-hook.log"))
+        .unwrap()
+        .contains("user-hook-ran"));
+
+    // 5. Live git commit is blocked when a skip marker is staged.
+    let orig_test = fs::read_to_string(p.0.join("tests/test_auth.py")).unwrap();
+    fs::write(
+        p.0.join("tests/test_auth.py"),
+        "import pytest\n@pytest.mark.skip(reason='blocked')\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "tests/test_auth.py"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    let bad_commit = Command::new("git")
+        .args(["commit", "-m", "should fail"])
+        .env("KINETI_BIN", env!("CARGO_BIN_EXE_kineti"))
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    assert!(!bad_commit.status.success());
+    Command::new("git")
+        .args(["reset", "HEAD", "tests/test_auth.py"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    fs::write(p.0.join("tests/test_auth.py"), &orig_test).unwrap();
+
+    // 6. Modified owned block blocks uninstall with exit 3.
+    let edited_pc = installed_pc.replace("review --diff-only", "review --diff-only --extra");
+    fs::write(&pre_commit, &edited_pc).unwrap();
+    let blocked_rm = p.run(&["hooks", "uninstall", "--apply"]);
+    assert_eq!(blocked_rm.status.code(), Some(3));
+    fs::write(&pre_commit, &installed_pc).unwrap();
+
+    // 7. Clean uninstall removes Kineti-created pre-push and restores user pre-commit byte-for-byte.
+    let rm = p.run(&["hooks", "uninstall", "--apply"]);
+    assert!(rm.status.success(), "{}", value(&rm));
+    assert!(!hooks_dir.join("pre-push").exists());
+    assert_eq!(fs::read_to_string(&pre_commit).unwrap(), user_hook);
+}
+
+#[test]
+fn m2_setup_multi_host_safe_merge_honest_matrix_and_uninstall() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../.kineti/native-gate-tests")
+        .join(kineti_cli::store::nonce().unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    let p = Project(dir.canonicalize().unwrap());
+
+    // 1. Disallow Anthropic/Claude hosts under MITNC-1.0 with exit 2.
+    for bad in ["claude", "claude-code"] {
+        let out = p.run(&["setup", "--goal", "Ship PRs", "--host", bad]);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad}");
+    }
+
+    // Seed pre-existing user MCP configs and Markdown instructions.
+    fs::create_dir_all(p.0.join(".cursor")).unwrap();
+    fs::write(
+        p.0.join(".cursor/mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "other-server": {"command": "other", "args": []}
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join(".vscode")).unwrap();
+    fs::write(
+        p.0.join(".vscode/mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "keep-me": {"type": "stdio", "command": "keep", "args": []}
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join(".github")).unwrap();
+    let orig_copilot = "# Team Copilot Notes\nAlways write unit tests.";
+    fs::write(p.0.join(".github/copilot-instructions.md"), orig_copilot).unwrap();
+    let orig_agents = "# Repo Agents\nKeep changes minimal.\n";
+    fs::write(p.0.join("AGENTS.md"), orig_agents).unwrap();
+
+    // 2. Preview writes zero files and reports config-generated-unverified honestly.
+    let preview = p.run(&[
+        "setup",
+        "--goal",
+        "Ship verified PRs",
+        "--host",
+        "cursor,antigravity,vscode,opencode",
+    ]);
+    assert!(preview.status.success(), "{}", value(&preview));
+    let pv = value(&preview)["result"].clone();
+    assert_eq!(pv["applied"], false);
+    assert_eq!(pv["automatic_interception"], false);
+    assert_eq!(pv["config_generation_proves_host_verification"], false);
+    for host in ["cursor", "antigravity", "vscode", "opencode"] {
+        assert_eq!(pv["host_verification"][host], "config-generated-unverified");
+    }
+    assert!(!p.0.join(".kineti").exists());
+    assert!(!p.0.join(".cursor/rules/kineti.mdc").exists());
+
+    // 3. Apply writes/merges all host configs without personal absolute paths.
+    let applied = p.run(&[
+        "setup",
+        "--goal",
+        "Ship verified PRs",
+        "--host",
+        "cursor,antigravity,vscode,opencode",
+        "--apply",
+    ]);
+    assert!(applied.status.success(), "{}", value(&applied));
+
+    let cursor_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert_eq!(cursor_mcp["mcpServers"]["other-server"]["command"], "other");
+    assert_eq!(cursor_mcp["mcpServers"]["kineti"]["command"], "kineti");
+    assert_eq!(cursor_mcp["mcpServers"]["kineti"]["args"], json!(["mcp"]));
+
+    let vscode_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".vscode/mcp.json")).unwrap()).unwrap();
+    assert_eq!(vscode_mcp["servers"]["keep-me"]["command"], "keep");
+    assert_eq!(vscode_mcp["servers"]["kineti"]["type"], "stdio");
+    assert_eq!(vscode_mcp["servers"]["kineti"]["command"], "kineti");
+
+    let ag_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".agents/mcp.json")).unwrap()).unwrap();
+    assert_eq!(ag_mcp["mcpServers"]["kineti"]["command"], "kineti");
+    assert!(p.0.join(".cursor/rules/kineti.mdc").is_file());
+    let skill = fs::read_to_string(p.0.join(".agents/skills/kineti-pr-review/SKILL.md")).unwrap();
+    assert!(skill.contains("kineti_policy_inspect"));
+    assert!(skill.contains("kineti_pr_diff_scan"));
+    assert!(skill.contains("Configured checks passed"));
+
+    let copilot_md = fs::read_to_string(p.0.join(".github/copilot-instructions.md")).unwrap();
+    assert!(copilot_md.starts_with(orig_copilot));
+    assert!(copilot_md.contains("<!-- kineti host owned begin -->"));
+    let agents_md = fs::read_to_string(p.0.join("AGENTS.md")).unwrap();
+    assert!(agents_md.starts_with(orig_agents));
+    assert!(agents_md.contains("<!-- kineti host owned begin -->"));
+
+    // Doctor reports all generated repo host files.
+    let doc = p.run(&["doctor"]);
+    assert!(doc.status.success(), "{}", value(&doc));
+    let hosts_env = &value(&doc)["result"]["checks"]["environment"]["hosts"];
+    assert_eq!(hosts_env["cursor_mcp_present"], true);
+    assert_eq!(hosts_env["cursor_rules_present"], true);
+    assert_eq!(hosts_env["vscode_mcp_present"], true);
+    assert_eq!(hosts_env["copilot_instructions_present"], true);
+    assert_eq!(hosts_env["antigravity_mcp_present"], true);
+    assert_eq!(hosts_env["antigravity_skill_present"], true);
+    assert_eq!(hosts_env["agents_md_present"], true);
+
+    // 4. Repeat is idempotent (0 changes).
+    let repeat = p.run(&[
+        "setup",
+        "--host",
+        "cursor,antigravity,vscode,opencode",
+        "--apply",
+    ]);
+    assert!(repeat.status.success(), "{}", value(&repeat));
+    assert_eq!(
+        value(&repeat)["result"]["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 5. Modified owned entry blocks overwrite/uninstall with exit 3.
+    let rule_path = p.0.join(".cursor/rules/kineti.mdc");
+    let orig_rule = fs::read_to_string(&rule_path).unwrap();
+    fs::write(&rule_path, format!("{orig_rule}\n# custom\n")).unwrap();
+    let blocked_rule = p.run(&["setup", "--uninstall", "--apply"]);
+    assert_eq!(blocked_rule.status.code(), Some(3));
+    fs::write(&rule_path, &orig_rule).unwrap();
+
+    // 6. Clean uninstall (without repeating --host) removes Kineti-owned entries/files & restores user content.
+    let rm = p.run(&["setup", "--uninstall", "--apply"]);
+    assert!(rm.status.success(), "{}", value(&rm));
+    assert!(!rule_path.exists());
+    assert!(!p.0.join(".agents/mcp.json").exists());
+    assert!(!p
+        .0
+        .join(".agents/skills/kineti-pr-review/SKILL.md")
+        .exists());
+    let cursor_after: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert!(cursor_after["mcpServers"].get("kineti").is_none());
+    assert_eq!(
+        cursor_after["mcpServers"]["other-server"]["command"],
+        "other"
+    );
+    let vscode_after: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".vscode/mcp.json")).unwrap()).unwrap();
+    assert!(vscode_after["servers"].get("kineti").is_none());
+    assert_eq!(vscode_after["servers"]["keep-me"]["command"], "keep");
+    assert_eq!(
+        fs::read_to_string(p.0.join(".github/copilot-instructions.md")).unwrap(),
+        orig_copilot
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("AGENTS.md")).unwrap(),
+        orig_agents
+    );
 }
