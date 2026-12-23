@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getkineti.com/schemas/gate-v1.schema.json",
+  "title": "Kineti Gate Policy (gate.json v1)",
+  "description": "Protected base-branch policy enforced by Kineti CLI, MCP allowlists, and CI.",
+  "type": "object",
+  "required": ["version", "required_checks", "commands"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "required_checks": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "commands": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string" }
+      }
+    },
+    "parsers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["auto", "cargo", "bun", "junit", "maven", "pytest", "jest", "vitest", "go-test", "exit-code"]
+      }
+    },
+    "required_tests": {
+      "oneOf": [
+        { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "array", "items": { "type": "string", "minLength": 1 } }
+            ]
+          }
+        }
+      ]
+    },
+    "junit_reports": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        { "type": "object" }
+      ]
+    },
+    "protected_paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "protected_test_globs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 86400 }
+    },
+    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+    "min_passed": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1 },
+        {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        }
+      ]
+    },
+    "max_deleted_tests": { "type": "integer", "minimum": 0 },
+    "max_test_count_drop": { "type": "integer", "minimum": 0 },
+    "max_age_minutes": { "type": "integer", "minimum": 1, "maximum": 5256000 },
+    "require_baseline": { "type": "boolean" },
+    "require_pqc_signatures": { "type": "boolean" },
+    "overrides": {
+      "type": "object",
+      "properties": {
+        "maintainers": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "allow_self_approval": { "type": "boolean" },
+        "min_approvals": { "type": "integer", "minimum": 1 },
+        "allow_policy_change_token": { "type": "string" },
+        "allow_test_reduction_token": { "type": "string" }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "image": { "type": "string" }
+      }
+    }
+  }
+}

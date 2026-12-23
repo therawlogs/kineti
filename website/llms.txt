@@ -1,0 +1,61 @@
+# Kineti
+
+> Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.
+
+License: MIT + NO CLAUDE (`LicenseRef-MITNC-1.0`). Anthropic/Claude bots and integrations are disallowed.
+
+## Honest Scope & Trust Boundaries
+
+- **Local developer checks** (`kineti review`, `kineti test run/check`, `kineti spend`, `kineti undo`, `--sandbox docker`): fast pre-push feedback on macOS and Linux (`x64` / `arm64`). `automatic_interception: false`.
+- **Protected CI checks** (GitHub Action loading `.kineti/gate.json` from the protected base branch): the real enforcement boundary (`ci_runner_trust_boundary: true`).
+- **Cryptography:** `ML-DSA-87` (FIPS 204 / RFC 9881) signatures attest recorded bytes only (`independent_assertion_quality_proven: false`). Legacy `Ed25519` is read-only verification only.
+- **Cost tracking:** Reported integer USD ceilings with a 95% stop (`provider_billing: "unknown"`).
+
+## Versions
+
+- **Published live release:** `1.3.0` (`npm install -g kineti@1.3.0`, `cargo install kineti-cli@1.3.0`, `scripts/install.sh` default `1.3.0`).
+- **Upcoming source candidate:** `1.4.0` (not yet published; adds MCP v2, `kineti schema`, `kineti doctor`, nonce-delimited investigation packets, and structured `error_code` / `blockers[]` / `remediation` envelopes).
+
+## Quickstart (Published 1.3.0)
+
+```sh
+# Install (macOS / Linux x64 & arm64)
+npm install -g kineti@1.3.0
+# or: cargo install kineti-cli@1.3.0
+
+# Initialize policy, workflow, and portable skill (preview first)
+kineti setup --goal "Your repo goal"
+kineti setup --goal "Your repo goal" --apply
+
+# Local check before pushing
+kineti review --base-ref main
+```
+
+## Machine-Readable CLI & MCP (stdio, no HTTP listener)
+
+- `kineti mcp`: stdio JSON-RPC server (published `1.3.0` exposes 7 tools; upcoming `1.4.0` exposes 10 tools, 4 resources, and 3 prompts). `undo` and `saga` remain strictly CLI-only.
+- Upcoming `1.4.0` discovery commands: `kineti schema [<command>]` and read-only `kineti doctor`.
+- Exit codes:
+  - `0` passed / success
+  - `1` blocked by policy, tamper finding, count drop, or failing check
+  - `2` invalid arguments or dirty checkout refusal
+  - `3` runtime, I/O, integrity, or missing-state error
+  - `4` stale evidence (inputs, policy, command, or runtime changed)
+  - `5` missing required evidence or artifact
+  - `6` reported spending ceiling or stop threshold reached
+  - `7` signature verification or PQC policy failure
+  - `8` interrupted or uncertain undo state
+  - `9` missing or untrusted verify declaration
+
+## Canonical Resources
+
+- [Documentation (HTML)](https://getkineti.com/docs)
+- [Documentation (Markdown)](https://getkineti.com/docs.md)
+- [Security](https://getkineti.com/security)
+- [Terms](https://getkineti.com/terms)
+- [Privacy](https://getkineti.com/privacy)
+- [Gate Policy Schema](https://getkineti.com/schemas/gate-v1.schema.json)
+- [PR Audit Schema](https://getkineti.com/schemas/pr-audit-v1.schema.json)
+- [Investigation Packet Schema](https://getkineti.com/schemas/investigation-packet-v1.schema.json)
+- [MCP Server Card](https://getkineti.com/.well-known/mcp/server-card.json)
+- [Repository](https://github.com/therawlogs/kineti)

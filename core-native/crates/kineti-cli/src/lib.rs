@@ -2,6 +2,7 @@
 pub mod baseline;
 pub mod compat;
 pub mod crypto;
+pub mod diagnostics;
 pub mod gate;
 pub mod init;
 mod journal;
