@@ -13,7 +13,7 @@ use crate::store::{self, Error, Result};
 use std::{
     ffi::{c_void, OsStr},
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     os::windows::{
         ffi::OsStrExt,
         fs::MetadataExt,
@@ -40,8 +40,7 @@ const BCRYPT_USE_SYSTEM_PREFERRED_RNG: Dword = 0x0000_0002;
 
 const FILE_GENERIC_READ: Dword = 0x0012_0089;
 const FILE_GENERIC_WRITE: Dword = 0x0012_0116;
-const FILE_APPEND_DATA: Dword = 0x0000_0004;
-const SYNCHRONIZE: Dword = 0x0010_0000;
+const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
 const READ_CONTROL: Dword = 0x0002_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
 
@@ -538,7 +537,7 @@ pub(crate) fn open_append_nofollow_private(path: &Path) -> Result<fs::File> {
     let created = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_APPEND_DATA | SYNCHRONIZE | WRITE_DAC,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null_mut(),
             CREATE_NEW,
@@ -561,7 +560,7 @@ pub(crate) fn open_append_nofollow_private(path: &Path) -> Result<fs::File> {
     let existing = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_APPEND_DATA | SYNCHRONIZE,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null_mut(),
             OPEN_EXISTING,
@@ -572,8 +571,9 @@ pub(crate) fn open_append_nofollow_private(path: &Path) -> Result<fs::File> {
     if existing == INVALID_HANDLE_VALUE {
         return Err(Error::from(io::Error::last_os_error()));
     }
-    let file = unsafe { fs::File::from_raw_handle(existing) };
+    let mut file = unsafe { fs::File::from_raw_handle(existing) };
     verify_disk_regular_handle(path, file.as_raw_handle())?;
+    file.seek(SeekFrom::End(0))?;
     Ok(file)
 }
 
@@ -1064,5 +1064,17 @@ mod tests {
             0,
             "expected SE_DACL_PROTECTED bit set on owner-only state file"
         );
+    }
+
+    #[test]
+    fn windows_append_creates_hardens_appends_and_flushes_multiple_rows() {
+        let tmp = TestFixture::new();
+        let log = tmp.0.join(".kineti/append-test.jsonl");
+        store::append(&log, &serde_json::json!({"seq": 1})).unwrap();
+        store::append(&log, &serde_json::json!({"seq": 2})).unwrap();
+        let rows = store::lines(&log).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["seq"], 1);
+        assert_eq!(rows[1]["seq"], 2);
     }
 }
