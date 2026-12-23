@@ -1412,13 +1412,13 @@ pub fn execute_scrubbed(
 ) -> Result<(Option<i32>, String, bool)> {
     #[cfg(windows)]
     {
-        return crate::platform::execute_scrubbed_windows(
+        crate::platform::execute_scrubbed_windows(
             root,
             argv,
             timeout,
             SAFE_CHILD_ENV_KEYS,
             extra_env_keys,
-        );
+        )
     }
     #[cfg(unix)]
     {

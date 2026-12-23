@@ -6,6 +6,19 @@ use std::{
     process::{Command, Output},
 };
 
+fn clean_canonical(p: PathBuf) -> PathBuf {
+    let c = p.canonicalize().unwrap();
+    #[cfg(windows)]
+    if let Some(s) = c.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    c
+}
+
 struct Project(PathBuf);
 impl Project {
     fn new() -> Self {
@@ -13,7 +26,7 @@ impl Project {
             .join("../../../.kineti/native-gate-tests")
             .join(kineti_cli::store::nonce().unwrap());
         fs::create_dir_all(&p).unwrap();
-        let s = Self(p.canonicalize().unwrap());
+        let s = Self(clean_canonical(p));
         assert!(s
             .run(&["init", "--goal", "Fixture only", "--apply"])
             .status
@@ -25,6 +38,7 @@ impl Project {
         Command::new(env!("CARGO_BIN_EXE_kineti"))
             .args(args)
             .env("HOME", self.0.join("home"))
+            .env("USERPROFILE", self.0.join("home"))
             .env("CODEX_HOME", self.0.join(".kineti/codex-home"))
             .current_dir(&self.0)
             .output()
@@ -2803,7 +2817,7 @@ fn setup_preview_is_read_only_never_guesses_policy_and_apply_writes_verified_wor
         .join("../../../.kineti/native-gate-tests")
         .join(kineti_cli::store::nonce().unwrap());
     fs::create_dir_all(&dir).unwrap();
-    let p = Project(dir.canonicalize().unwrap());
+    let p = Project(clean_canonical(dir));
 
     // Place repo markers; preview must only emit advisory suggestions and never guess policy.
     fs::write(p.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
@@ -4147,7 +4161,7 @@ fn setup_maven_and_junit_report_cli_and_help_checks() {
         .join("../../../.kineti/native-gate-tests")
         .join(kineti_cli::store::nonce().unwrap());
     fs::create_dir_all(&dir).unwrap();
-    let p = Project(dir.canonicalize().unwrap());
+    let p = Project(clean_canonical(dir));
     fs::create_dir_all(p.0.join("src/test/java")).unwrap();
     fs::write(
         p.0.join("pom.xml"),
@@ -5449,7 +5463,7 @@ fn m2_setup_multi_host_safe_merge_honest_matrix_and_uninstall() {
         .join("../../../.kineti/native-gate-tests")
         .join(kineti_cli::store::nonce().unwrap());
     fs::create_dir_all(&dir).unwrap();
-    let p = Project(dir.canonicalize().unwrap());
+    let p = Project(clean_canonical(dir));
 
     // 1. Disallow Anthropic/Claude hosts under MITNC-1.0 with exit 2.
     for bad in ["claude", "claude-code"] {

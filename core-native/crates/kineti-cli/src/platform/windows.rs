@@ -796,20 +796,22 @@ pub(crate) fn execute_scrubbed_windows(
     safe_keys: &[&str],
     extra_env_keys: &[String],
 ) -> Result<(Option<i32>, String, bool)> {
+    let cwd = super::child_path(root);
     let program = if super::is_path_like_command(&argv[0]) {
         if Path::new(&argv[0]).is_absolute() {
             PathBuf::from(&argv[0])
         } else {
-            let base = if root.is_absolute() {
-                root.to_path_buf()
+            let base = if cwd.is_absolute() {
+                cwd.to_path_buf()
             } else {
-                std::env::current_dir()?.join(root)
+                std::env::current_dir()?.join(&*cwd)
             };
             base.join(&argv[0])
         }
     } else {
         resolve_in_path(&argv[0]).unwrap_or_else(|| PathBuf::from(&argv[0]))
     };
+    let program = super::child_path(&program);
 
     let job = create_kill_on_close_job().map_err(|e| {
         Error(
@@ -818,9 +820,9 @@ pub(crate) fn execute_scrubbed_windows(
         )
     })?;
 
-    let mut cmd = Command::new(&program);
+    let mut cmd = Command::new(&*program);
     cmd.args(&argv[1..])
-        .current_dir(root)
+        .current_dir(&*cwd)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

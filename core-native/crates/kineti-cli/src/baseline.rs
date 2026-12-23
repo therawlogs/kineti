@@ -524,9 +524,12 @@ pub fn evaluate_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_util::TestFixture;
 
+    #[cfg(unix)]
     struct Fixture(TestFixture);
+    #[cfg(unix)]
     impl Fixture {
         fn new() -> Self {
             let fx = TestFixture::with_state("Baseline test");
@@ -534,6 +537,7 @@ mod tests {
             Self(fx)
         }
     }
+    #[cfg(unix)]
     impl std::ops::Deref for Fixture {
         type Target = Path;
         fn deref(&self) -> &Self::Target {

@@ -1,5 +1,6 @@
 //! Shared RAII disposable test fixture for unit tests inside `kineti-cli`.
 use crate::store;
+#[cfg(unix)]
 use serde_json::json;
 use std::{
     fs,
@@ -18,7 +19,7 @@ impl TestFixture {
             .join(bucket)
             .join(name);
         fs::create_dir_all(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(crate::platform::child_path(&path.canonicalize().unwrap()).into_owned())
     }
 
     pub(crate) fn new() -> Self {
@@ -31,6 +32,7 @@ impl TestFixture {
         fx
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_state(goal: &str) -> Self {
         let fx = Self::with_kineti_dir();
         store::write(

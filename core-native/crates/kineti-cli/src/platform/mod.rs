@@ -1,7 +1,10 @@
 //! Cross-platform OS primitives (Unix POSIX and native Windows Win32 FFI).
 
 use crate::store::{Error, Result};
+use std::borrow::Cow;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 mod unix;
@@ -25,6 +28,25 @@ pub(crate) fn normalize_rel_path(path: &Path) -> Result<String> {
     #[cfg(not(windows))]
     {
         Ok(s.to_owned())
+    }
+}
+
+/// Strip the Win32 `\\?\` verbatim drive prefix (preserving `\\?\UNC\`) before passing paths to child tools like `cmd.exe` or `git -C`.
+pub(crate) fn child_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with("UNC\\") {
+                    return Cow::Owned(PathBuf::from(rest));
+                }
+            }
+        }
+        Cow::Borrowed(path)
+    }
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(path)
     }
 }
 

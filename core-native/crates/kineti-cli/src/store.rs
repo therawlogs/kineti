@@ -275,7 +275,7 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(platform::child_path(root).as_ref())
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
