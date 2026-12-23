@@ -56,3 +56,43 @@ jobs:
           require-pqc-signatures: "true"
           linear-risk-score: "true"
           write-step-summary: "true"
+
+  test-windows:
+    if: github.event_name != 'pull_request_review'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "core-native -> target"
+      - name: Check scripts/install.ps1 PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/install.ps1"), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "install.ps1 syntax OK"
+      - run: cargo fmt --manifest-path core-native/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path core-native/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path core-native/Cargo.toml
+      - run: cargo build --release --locked --manifest-path core-native/Cargo.toml
+      - name: Smoke test Windows release binary and report size
+        shell: pwsh
+        run: |
+          $bin = "core-native/target/release/kineti.exe"
+          $len = (Get-Item $bin).Length
+          Write-Host "windows-x64 release binary bytes: $len"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

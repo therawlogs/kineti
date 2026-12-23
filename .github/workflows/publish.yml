@@ -87,7 +87,7 @@ jobs:
             ".kineti/release-pkgs/kineti-${VERSION}.tgz"
             ".kineti/release-pkgs/SHA256SUMS.json"
           )
-          for extra in .kineti/release-pkgs/kineti-v"${VERSION}"-*.tar.gz .kineti/release-pkgs/SHA256SUMS.txt; do
+          for extra in .kineti/release-pkgs/kineti-v"${VERSION}"-*.tar.gz .kineti/release-pkgs/kineti-v"${VERSION}"-*.zip .kineti/release-pkgs/SHA256SUMS.txt; do
             if [ -f "$extra" ]; then
               FILES+=("$extra")
             fi

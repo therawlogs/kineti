@@ -32,6 +32,7 @@ jobs:
           - {runner: ubuntu-24.04-arm, key: linux-arm64, triple: aarch64-unknown-linux-musl, os: Linux, machine: aarch64}
           - {runner: macos-15-intel, key: darwin-x64, triple: x86_64-apple-darwin, os: Darwin, machine: x86_64}
           - {runner: macos-15, key: darwin-arm64, triple: aarch64-apple-darwin, os: Darwin, machine: arm64}
+          - {runner: windows-latest, key: windows-x64, triple: x86_64-pc-windows-msvc, os: Windows, machine: AMD64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,6 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-musl
       - name: Check actual host and record repaired-source native evidence
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.triple }}
           KEY: ${{ matrix.key }}
@@ -51,6 +53,16 @@ jobs:
           EXPECTED_MACHINE: ${{ matrix.machine }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: python3 scripts/ci_release.py validate
+      - name: Check actual host and record repaired-source native evidence (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.triple }}
+          KEY: ${{ matrix.key }}
+          EXPECTED_OS: ${{ matrix.os }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: python scripts/ci_release.py validate
       - name: Package development crate without publishing
         if: inputs.candidate_packages && matrix.key == 'linux-x64'
         run: |
@@ -73,7 +85,7 @@ jobs:
             .kineti/native-artifacts/*.stderr
             .kineti/native-artifacts/evidence.jsonl
             .kineti/native-artifacts/evidence-issuer.pem
-            .kineti/native-artifacts/kineti-${{ matrix.key }}
+            .kineti/native-artifacts/kineti-${{ matrix.key }}*
             .kineti/native-artifacts/*.crate
           if-no-files-found: error
           include-hidden-files: true
@@ -107,7 +119,21 @@ jobs:
             cp LICENSE README.md "$STAGE/"
             tar -czf ".kineti/packages/kineti-v${VERSION}-${target}.tar.gz" -C "$STAGE" kineti LICENSE README.md
           done
-          (cd .kineti/packages && sha256sum kineti-v"${VERSION}"-*.tar.gz > SHA256SUMS.txt)
+          if [ -f ".kineti/native-artifacts/kineti-windows-x64.exe" ]; then
+            STAGE=".kineti/standalone-windows-x64"
+            mkdir -p "$STAGE"
+            cp ".kineti/native-artifacts/kineti-windows-x64.exe" "$STAGE/kineti.exe"
+            cp LICENSE README.md "$STAGE/"
+            python3 -c 'import pathlib, sys, zipfile; stage, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); zf = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED); [zf.write(stage / name, arcname=name) for name in ("kineti.exe", "LICENSE", "README.md")]; zf.close()' "$STAGE" ".kineti/packages/kineti-v${VERSION}-windows-x64.zip"
+          fi
+          (
+            cd .kineti/packages
+            FILES=(kineti-v"${VERSION}"-*.tar.gz)
+            if [ -f "kineti-v${VERSION}-windows-x64.zip" ]; then
+              FILES+=("kineti-v${VERSION}-windows-x64.zip")
+            fi
+            sha256sum "${FILES[@]}" > SHA256SUMS.txt
+          )
           python3 scripts/ci_release.py candidate-kind
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
