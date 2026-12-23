@@ -1,7 +1,7 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    baseline, crypto, diagnostics, gate, hooks, init, mcp, pr_guard, receipt, sanitize, self_test,
-    setup, spend,
+    baseline, crypto, diagnostics, gate, governance, hooks, init, mcp, pr_guard, receipt, sanitize,
+    self_test, setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -113,12 +113,15 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","hooks","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","audit","report","policy","hooks","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
         "setup" => "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|opencode|all|none] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--diff-only] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "review" => "kineti review [<pr-num|url>] [--diff-only] [--ci-auto] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>] [--max-packet-bytes <n>]",
+        "audit" => "kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]",
+        "report" => "kineti report --in <audit-dir-or-file> --out <path> [--format html|json|md] [--trusted-key <pem>] [--require-pqc-signatures]",
+        "policy" => "kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]",
         "hooks" => "kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]",
         "doctor" => "kineti doctor",
         "schema" => "kineti schema [<command>]",
@@ -126,7 +129,7 @@ fn subcommand_help(cmd: &str) -> Option<Value> {
         "key" => "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "pr-check" => "kineti pr-check (--ci-auto | --base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>] [--max-packet-bytes <n>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -170,6 +173,186 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             let a = Args::parse(rest, &[], &[])?;
             a.clean()?;
             Ok(CliOutput::Json(diagnostics::doctor(root)?))
+        }
+        "audit" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("");
+            if sub != "verify" {
+                return store::fail(
+                    2,
+                    "audit supports: verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]",
+                );
+            }
+            let a = Args::parse(
+                &rest[1..],
+                &["--trusted-key"],
+                &["--require-pqc-signatures"],
+            )?;
+            if a.separator || a.position.len() != 1 {
+                return store::fail(2, "usage: kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]");
+            }
+            let target_raw = PathBuf::from(&a.position[0]);
+            let target = if target_raw.is_absolute() {
+                target_raw
+            } else {
+                root.join(target_raw)
+            };
+            let trusted_pem = a
+                .one("--trusted-key")?
+                .map(|k| {
+                    let kp = Path::new(k);
+                    let p = if kp.is_absolute() {
+                        kp.to_path_buf()
+                    } else {
+                        root.join(kp)
+                    };
+                    store::read_text_nofollow(&p)
+                })
+                .transpose()?;
+            let res = governance::verify_audits(
+                root,
+                &target,
+                trusted_pem.as_deref(),
+                a.yes("--require-pqc-signatures"),
+            )?;
+            if res["all_valid"].as_bool() == Some(true) {
+                Ok(CliOutput::Json(res))
+            } else {
+                let err_code = if res["pqc_violation_detected"].as_bool() == Some(true) {
+                    "PQC_KEY_REQUIRED"
+                } else {
+                    "SIGNATURE_INVALID"
+                };
+                let msg = format!(
+                    "audit verification failed: {} invalid out of {} bundle(s)",
+                    res["invalid_count"].as_u64().unwrap_or(0),
+                    res["total"].as_u64().unwrap_or(0)
+                );
+                let (_, _, rem) = diagnostics::classify_error(
+                    7,
+                    if err_code == "PQC_KEY_REQUIRED" {
+                        "PQC policy"
+                    } else {
+                        &msg
+                    },
+                );
+                Ok(CliOutput::BlockedJson {
+                    code: 7,
+                    payload: json!({
+                        "schema": "kineti-cli-v1",
+                        "ok": false,
+                        "code": 7,
+                        "error_code": err_code,
+                        "retryable": false,
+                        "error": msg,
+                        "remediation": rem,
+                        "details": res,
+                    }),
+                })
+            }
+        }
+        "report" => {
+            let a = Args::parse(
+                rest,
+                &["--in", "--out", "--format", "--trusted-key"],
+                &["--require-pqc-signatures"],
+            )?;
+            a.clean()?;
+            let input_raw = PathBuf::from(
+                a.one("--in")?
+                    .ok_or_else(|| Error(2, "report requires --in <audit-dir-or-file>".into()))?,
+            );
+            let out_raw = PathBuf::from(
+                a.one("--out")?
+                    .ok_or_else(|| Error(2, "report requires --out <path>".into()))?,
+            );
+            let input = if input_raw.is_absolute() {
+                input_raw
+            } else {
+                root.join(input_raw)
+            };
+            let out = if out_raw.is_absolute() {
+                out_raw
+            } else {
+                root.join(out_raw)
+            };
+            let trusted_pem = a
+                .one("--trusted-key")?
+                .map(|k| {
+                    let kp = Path::new(k);
+                    let p = if kp.is_absolute() {
+                        kp.to_path_buf()
+                    } else {
+                        root.join(kp)
+                    };
+                    store::read_text_nofollow(&p)
+                })
+                .transpose()?;
+            Ok(CliOutput::Json(governance::generate_report(
+                root,
+                &input,
+                &out,
+                a.one("--format")?,
+                trusted_pem.as_deref(),
+                a.yes("--require-pqc-signatures"),
+            )?))
+        }
+        "policy" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("check");
+            let p_args = if rest.is_empty() { rest } else { &rest[1..] };
+            if sub != "check" {
+                return store::fail(2, "policy supports: check [--file <path>] [--template <org-gate.json>] [--strict]");
+            }
+            let a = Args::parse(p_args, &["--file", "--template"], &["--strict"])?;
+            a.clean()?;
+            let file_path = a.one("--file")?.map(|p| {
+                let pb = Path::new(p);
+                if pb.is_absolute() {
+                    pb.to_path_buf()
+                } else {
+                    root.join(pb)
+                }
+            });
+            let tpl_path = a.one("--template")?.map(|p| {
+                let pb = Path::new(p);
+                if pb.is_absolute() {
+                    pb.to_path_buf()
+                } else {
+                    root.join(pb)
+                }
+            });
+            let res = governance::check_policy(
+                root,
+                file_path.as_deref(),
+                tpl_path.as_deref(),
+                a.yes("--strict"),
+            )?;
+            if res["passed"].as_bool() == Some(true) {
+                Ok(CliOutput::Json(res))
+            } else {
+                let msg = format!(
+                    "policy check failed: {} error(s), {} warning(s)",
+                    res["error_count"].as_u64().unwrap_or(0),
+                    res["warning_count"].as_u64().unwrap_or(0)
+                );
+                Ok(CliOutput::BlockedJson {
+                    code: 1,
+                    payload: json!({
+                        "schema": "kineti-cli-v1",
+                        "ok": false,
+                        "code": 1,
+                        "error_code": "POLICY_LINT_FAILED",
+                        "retryable": false,
+                        "error": msg,
+                        "remediation": json!({
+                            "summary": "Static policy lint or org golden-template drift check reported blocking issues in .kineti/gate.json.",
+                            "allowed_actions": ["fix_policy_findings", "align_with_org_template"],
+                            "forbidden_actions": ["disable_protected_paths", "allow_self_approval_bypass"],
+                            "suggested_commands": ["kineti policy check", "kineti doctor"]
+                        }),
+                        "details": res,
+                    }),
+                })
+            }
         }
         "hooks" => {
             let sub = rest.first().map(String::as_str).unwrap_or("status");
@@ -386,6 +569,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--audit-out",
                     "--summary-out",
                     "--packet-out",
+                    "--sarif-out",
                     "--explainer",
                     "--trusted-producer-key",
                     "--execution-profile",
@@ -402,6 +586,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 ],
                 &[
                     "--diff-only",
+                    "--ci-auto",
                     "--run",
                     "--no-artifacts",
                     "--allow-policy-change",
@@ -443,14 +628,28 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             if baseline_ref.is_some() && baseline_out.is_none() {
                 return store::fail(2, "--baseline-ref requires --baseline-out");
             }
-            let base_ref = a
-                .one("--base-ref")?
-                .or(a.one("--base-sha")?)
-                .unwrap_or("")
-                .to_owned();
-            let head_ref = a
-                .one("--head-ref")?
-                .or(a.one("--head-sha")?)
+            let ci_auto = if a.yes("--ci-auto") {
+                Some(governance::detect_ci_env().ok_or_else(|| {
+                    Error(
+                        2,
+                        "--ci-auto found no recognized CI environment (supported: GitHub Actions, GitLab CI, Buildkite, CircleCI, Bitbucket Pipelines, Azure DevOps)"
+                            .into(),
+                    )
+                })?)
+            } else {
+                None
+            };
+            let explicit_base = a.one("--base-ref")?.or(a.one("--base-sha")?);
+            let explicit_head = a.one("--head-ref")?.or(a.one("--head-sha")?);
+            let base_ref = match explicit_base {
+                Some(b) => b.to_owned(),
+                None => match ci_auto.as_ref().and_then(|c| c.base_ref.as_deref()) {
+                    Some(raw) => governance::resolve_ci_base_ref(root, raw),
+                    None => String::new(),
+                },
+            };
+            let head_ref = explicit_head
+                .or_else(|| ci_auto.as_ref().and_then(|c| c.head_ref.as_deref()))
                 .unwrap_or("HEAD")
                 .to_owned();
             let pr_ref = if let Some(pos) = a.position.first() {
@@ -480,6 +679,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     || a.one("--audit-out")?.is_some()
                     || a.one("--summary-out")?.is_some()
                     || a.one("--packet-out")?.is_some()
+                    || a.one("--sarif-out")?.is_some()
                     || a.one("--max-packet-bytes")?.is_some()
                     || a.yes("--linear-risk-score")
                     || a.yes("--fail-fast")
@@ -493,8 +693,9 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                         "--diff-only cannot be combined with execution, sandbox, PR fetch, baseline, artifact output, or CI override flags",
                     );
                 }
-                let base_ref_opt = a.one("--base-ref")?.or(a.one("--base-sha")?);
-                let head_ref_opt = a.one("--head-ref")?.or(a.one("--head-sha")?);
+                let base_ref_opt = (!base_ref.is_empty()).then_some(base_ref.as_str());
+                let head_ref_opt =
+                    explicit_head.or_else(|| ci_auto.as_ref().and_then(|c| c.head_ref.as_deref()));
                 let scan =
                     pr_guard::diff_scan(root, base_ref_opt, head_ref_opt, head_ref_opt.is_none())?;
                 let blocked = scan["blocked"].as_bool() == Some(true);
@@ -582,7 +783,13 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             let packet_out = a.one("--packet-out")?.map(PathBuf::from).or_else(|| {
                 default_artifacts.then(|| PathBuf::from(".kineti/pr-investigation.json"))
             });
-            let auto_base_ref = cmd == "review" && base_ref.is_empty() && pr_ref.is_none();
+            let sarif_out = a.one("--sarif-out")?.map(PathBuf::from);
+            let execution_profile = a
+                .one("--execution-profile")?
+                .map(str::to_owned)
+                .or_else(|| ci_auto.as_ref().map(|c| c.execution_profile.to_owned()));
+            let auto_base_ref =
+                (cmd == "review" || ci_auto.is_some()) && base_ref.is_empty() && pr_ref.is_none();
             let sandbox = a.one("--sandbox")?.map(str::to_owned);
             if sandbox.is_some() {
                 kineti_cli::sandbox::install_signal_handlers();
@@ -605,6 +812,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     audit_out: audit_out.clone(),
                     summary_out: summary_out.clone(),
                     packet_out: packet_out.clone(),
+                    sarif_out: sarif_out.clone(),
                     require_evidence: a.list("--require-evidence"),
                     require_ci: a.yes("--require-ci"),
                     max_age: a.number("--max-age-min", 0)?,
@@ -612,7 +820,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     allow_local_reuse: a.yes("--allow-local-reuse"),
                     trusted_producer_keys: trusted_keys,
                     explainer_cmd: a.one("--explainer")?.map(str::to_owned),
-                    execution_profile: a.one("--execution-profile")?.map(str::to_owned),
+                    execution_profile,
                     auto_base_ref,
                     sandbox,
                     sandbox_image: a.one("--sandbox-image")?.map(str::to_owned),
@@ -642,6 +850,9 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 }
                 if let Some(p) = &packet_out {
                     println!("Packet       : {}", p.display());
+                }
+                if let Some(p) = &sarif_out {
+                    println!("SARIF        : {}", p.display());
                 }
                 Ok(CliOutput::AlreadyPrinted(i32::from(outcome.blocked)))
             } else if outcome.blocked {

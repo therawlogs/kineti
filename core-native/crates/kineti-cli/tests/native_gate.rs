@@ -5022,6 +5022,9 @@ fn m1_cli_schema_and_structured_error_envelopes() {
         "setup",
         "review",
         "pr-check",
+        "audit",
+        "report",
+        "policy",
         "hooks",
         "doctor",
         "schema",
@@ -5043,6 +5046,9 @@ fn m1_cli_schema_and_structured_error_envelopes() {
             "schema missing command {expected}"
         );
     }
+    let audit_sub = p.run(&["schema", "audit"]);
+    assert!(audit_sub.status.success());
+    assert_eq!(value(&audit_sub)["result"]["command"], "audit");
     let hooks_sub = p.run(&["schema", "hooks"]);
     assert!(hooks_sub.status.success());
     assert_eq!(value(&hooks_sub)["result"]["command"], "hooks");
@@ -5538,4 +5544,440 @@ fn m2_setup_multi_host_safe_merge_honest_matrix_and_uninstall() {
         fs::read_to_string(p.0.join("AGENTS.md")).unwrap(),
         orig_agents
     );
+}
+
+#[test]
+fn m3_pr_check_ci_auto_and_sarif_out_end_to_end() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    // 1. --ci-auto with no CI environment fails closed with exit 2.
+    let no_ci = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .args(["pr-check", "--ci-auto"])
+        .current_dir(&p.0)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI")
+        .env_remove("BUILDKITE")
+        .env_remove("CIRCLECI")
+        .env_remove("BITBUCKET_BUILD_NUMBER")
+        .env_remove("TF_BUILD")
+        .output()
+        .unwrap();
+    assert_eq!(no_ci.status.code(), Some(2));
+
+    // Create a feature branch with a Python skip marker to verify SARIF finding mapping.
+    Command::new("git")
+        .args(["checkout", "-b", "m3-sarif-branch"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    fs::write(
+        p.0.join("tests/test_auth.py"),
+        "import pytest\n@pytest.mark.skip(reason='sarif-check')\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "tests/test_auth.py"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "skip marker"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&p.0)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // 2. --ci-auto detects GitLab CI env vars and emits SARIF 2.1.0 + signed audit.
+    let out = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .args([
+            "pr-check",
+            "--ci-auto",
+            "--audit-out",
+            ".kineti/m3-audit.json",
+            "--sarif-out",
+            ".kineti/m3.sarif",
+        ])
+        .current_dir(&p.0)
+        .env_remove("GITHUB_ACTIONS")
+        .env("GITLAB_CI", "true")
+        .env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
+        .env("CI_COMMIT_SHA", &head_sha)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", value(&out));
+    let sarif: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(".kineti/m3.sarif")).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "TEST_SKIP_ADDED");
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+            ["uri"],
+        "tests/test_auth.py"
+    );
+    assert_eq!(
+        sarif["runs"][0]["invocations"][0]["properties"]["independent_assertion_quality_proven"],
+        false
+    );
+
+    // 3. --diff-only rejects --sarif-out with exit 2.
+    let bad = p.run(&["review", "--diff-only", "--sarif-out", ".kineti/bad.sarif"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn m3_audit_verify_single_batch_tamper_and_pqc_policy() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    let audits_dir = p.0.join("audits");
+    fs::create_dir_all(&audits_dir).unwrap();
+    let a1 = audits_dir.join("01-pass.json");
+    let run_out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--run",
+        "--audit-out",
+        a1.to_str().unwrap(),
+    ]);
+    assert!(run_out.status.success(), "{}", value(&run_out));
+
+    // Verify single file with explicit trusted key and PQC requirement.
+    let pub_key = p.0.join(".kineti/evidence-issuer.pem");
+    let ok_single = p.run(&[
+        "audit",
+        "verify",
+        a1.to_str().unwrap(),
+        "--trusted-key",
+        pub_key.to_str().unwrap(),
+        "--require-pqc-signatures",
+    ]);
+    assert!(ok_single.status.success(), "{}", value(&ok_single));
+    let sj = value(&ok_single)["result"].clone();
+    assert_eq!(sj["all_valid"], true);
+    assert_eq!(sj["pqc_count"], 1);
+    assert_eq!(sj["trusted_key_pinned"], true);
+    assert_eq!(sj["independent_assertion_quality_proven"], false);
+
+    // Tamper a copy in the same directory -> batch verify fails with exit 7.
+    let mut tampered: Value = serde_json::from_str(&fs::read_to_string(&a1).unwrap()).unwrap();
+    tampered["verdict"] = json!("blocked");
+    let a2 = audits_dir.join("02-tampered.json");
+    fs::write(&a2, serde_json::to_string_pretty(&tampered).unwrap()).unwrap();
+    let bad_batch = p.run(&[
+        "audit",
+        "verify",
+        audits_dir.to_str().unwrap(),
+        "--trusted-key",
+        pub_key.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_batch.status.code(), Some(7));
+    let bj = value(&bad_batch);
+    assert_eq!(bj["error_code"], "SIGNATURE_INVALID");
+    assert_eq!(bj["details"]["valid_count"], 1);
+    assert_eq!(bj["details"]["invalid_count"], 1);
+    fs::remove_file(&a2).unwrap();
+
+    // Symlinked audit input is refused with exit 3.
+    let sym = audits_dir.join("sym.json");
+    std::os::unix::fs::symlink(&a1, &sym).unwrap();
+    let sym_out = p.run(&["audit", "verify", sym.to_str().unwrap()]);
+    assert_eq!(sym_out.status.code(), Some(3));
+}
+
+#[test]
+fn m3_report_html_json_md_and_tamper_rejection() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json"],
+        "max_deleted_tests": 0
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    let audits_dir = p.0.join("rep-audits");
+    fs::create_dir_all(&audits_dir).unwrap();
+    let a_pass = audits_dir.join("01-pass.json");
+    assert!(p
+        .run(&[
+            "pr-check",
+            "--base-ref",
+            "main",
+            "--head-ref",
+            "HEAD",
+            "--run",
+            "--audit-out",
+            a_pass.to_str().unwrap(),
+        ])
+        .status
+        .success());
+
+    Command::new("git")
+        .args(["checkout", "-b", "blocked-branch"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    fs::write(
+        p.0.join("tests/test_auth.py"),
+        "import pytest\n@pytest.mark.skip(reason='rep')\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "tests/test_auth.py"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "blocked"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    let a_block = audits_dir.join("02-block.json");
+    assert_eq!(
+        p.run(&[
+            "pr-check",
+            "--base-ref",
+            "main",
+            "--head-ref",
+            "HEAD",
+            "--audit-out",
+            a_block.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+
+    let pub_key = p.0.join(".kineti/evidence-issuer.pem");
+    let out_json = p.0.join("out/report.json");
+    let out_md = p.0.join("out/report.md");
+    let out_html = p.0.join("out/report.html");
+    for (fmt, target) in [("json", &out_json), ("md", &out_md), ("html", &out_html)] {
+        let r = p.run(&[
+            "report",
+            "--in",
+            audits_dir.to_str().unwrap(),
+            "--out",
+            target.to_str().unwrap(),
+            "--format",
+            fmt,
+            "--trusted-key",
+            pub_key.to_str().unwrap(),
+            "--require-pqc-signatures",
+        ]);
+        assert!(r.status.success(), "{fmt}: {}", value(&r));
+    }
+
+    let rj: Value = serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(rj["schema"], "kineti-org-report-v1");
+    assert_eq!(rj["summary"]["total_prs"], 2);
+    assert_eq!(rj["summary"]["passed_count"], 1);
+    assert_eq!(rj["summary"]["blocked_count"], 1);
+    assert_eq!(rj["summary"]["pqc_signed_count"], 2);
+    assert_eq!(rj["independent_assertion_quality_proven"], false);
+
+    let md = fs::read_to_string(&out_md).unwrap();
+    assert!(md.contains("added_python_skip"));
+    assert!(md.contains("independent_assertion_quality_proven: false"));
+
+    let html = fs::read_to_string(&out_html).unwrap();
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    assert!(html.contains("added_python_skip"));
+
+    // Tampered bundle causes report to fail closed with exit 7 without writing output.
+    let mut bad_doc: Value = serde_json::from_str(&fs::read_to_string(&a_pass).unwrap()).unwrap();
+    bad_doc["verdict"] = json!("tampered");
+    fs::write(&a_pass, serde_json::to_string_pretty(&bad_doc).unwrap()).unwrap();
+    let refused_out = p.0.join("out/must-not-exist.html");
+    let failed = p.run(&[
+        "report",
+        "--in",
+        audits_dir.to_str().unwrap(),
+        "--out",
+        refused_out.to_str().unwrap(),
+        "--trusted-key",
+        pub_key.to_str().unwrap(),
+    ]);
+    assert_eq!(failed.status.code(), Some(7));
+    assert!(!refused_out.exists());
+}
+
+#[test]
+fn m3_policy_check_and_gitlab_override_helper_end_to_end() {
+    let p = Project::new();
+    let gate_obj = json!({
+        "version": 1,
+        "required_checks": ["unit"],
+        "commands": {"unit": ["/bin/sh", "-c", "exit 0"]},
+        "parsers": {"unit": "exit-code"},
+        "required_tests": {"unit": ["tests/test_auth.py"]},
+        "protected_paths": [".kineti/gate.json", ".github/workflows/"],
+        "timeouts": {"unit": 60},
+        "max_deleted_tests": 0,
+        "require_pqc_signatures": true,
+        "overrides": {
+            "maintainers": ["lead"],
+            "allow_self_approval": false,
+            "min_approvals": 1
+        }
+    });
+    init_m1_git_repo(&p, &gate_obj);
+
+    // 1. Policy check passes normally and fails on drift from stricter golden template.
+    let ok_pol = p.run(&["policy", "check"]);
+    assert!(ok_pol.status.success(), "{}", value(&ok_pol));
+    let aux = Project::new();
+    let tpl = aux.0.join("golden-gate.json");
+    fs::write(
+        &tpl,
+        serde_json::to_string_pretty(&json!({
+            "protected_paths": [".kineti/gate.json", ".github/workflows/"],
+            "require_pqc_signatures": true,
+            "require_baseline": true,
+            "max_deleted_tests": 0,
+            "overrides": {"allow_self_approval": false, "min_approvals": 2}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let drift = p.run(&["policy", "check", "--template", tpl.to_str().unwrap()]);
+    assert_eq!(drift.status.code(), Some(1));
+    assert_eq!(value(&drift)["error_code"], "POLICY_LINT_FAILED");
+
+    // 2. Branch modifies .kineti/gate.json; GitLab override helper translates MR approvals/notes.
+    Command::new("git")
+        .args(["checkout", "-b", "gl-override"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    let mut updated_gate = gate_obj.clone();
+    updated_gate["timeouts"]["unit"] = json!(120);
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&updated_gate).unwrap() + "\n",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", ".kineti/gate.json"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "raise timeout"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&p.0)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let mr_json = aux.0.join("mr.json");
+    let approvals_json = aux.0.join("approvals.json");
+    let notes_json = aux.0.join("notes.json");
+    let ev_out = aux.0.join("gitlab-override.json");
+    fs::write(
+        &mr_json,
+        serde_json::to_string(&json!({"sha": head_sha, "author": {"username": "dev"}})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &approvals_json,
+        serde_json::to_string(&json!({"approved_by": [{"user": {"username": "lead"}}]})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &notes_json,
+        serde_json::to_string(&json!([
+            {"id": 1, "system": true, "author": {"username": "lead"}, "body": "approved this merge request"},
+            {"id": 2, "system": false, "author": {"username": "stranger"}, "body": "kineti:allow-policy-change: unauthorized"},
+            {"id": 3, "system": false, "author": {"username": "lead"}, "created_at": "2026-12-23T00:00:00Z", "body": "kineti:allow-policy-change: bump timeout"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts/ci/gitlab-override-evidence.sh");
+    let helper_out = Command::new("bash")
+        .arg(&helper)
+        .args([
+            "--mr-json",
+            mr_json.to_str().unwrap(),
+            "--approvals-json",
+            approvals_json.to_str().unwrap(),
+            "--notes-json",
+            notes_json.to_str().unwrap(),
+            "--out",
+            ev_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        helper_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&helper_out.stderr)
+    );
+    let ev_doc: Value = serde_json::from_str(&fs::read_to_string(&ev_out).unwrap()).unwrap();
+    assert_eq!(ev_doc["schema"], "kineti-override-evidence-v1");
+    assert_eq!(ev_doc["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(ev_doc["reviews"][0]["reviewer"], "lead");
+
+    // Feed translated GitLab override evidence into kineti pr-check.
+    let pr_out = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--run",
+        "--override-evidence",
+        ev_out.to_str().unwrap(),
+    ]);
+    assert!(pr_out.status.success(), "{}", value(&pr_out));
+    assert_eq!(value(&pr_out)["result"]["policy_change_allowed"], true);
 }
