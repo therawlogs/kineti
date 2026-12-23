@@ -6098,9 +6098,8 @@ fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
         "windows_owner_dacl_and_reparse_refusal"
     );
 
-    let aux = Project::new();
-    let audit_path = aux.0.join("win-audit.json");
-    let sarif_path = aux.0.join("win-gate.sarif");
+    let audit_path = p.0.join(".kineti/win-audit.json");
+    let sarif_path = p.0.join(".kineti/win-gate.sarif");
     let pr_out = p.run(&[
         "pr-check",
         "--base-ref",
@@ -6109,9 +6108,9 @@ fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
         "HEAD",
         "--run",
         "--audit-out",
-        audit_path.to_str().unwrap(),
+        ".kineti/win-audit.json",
         "--sarif-out",
-        sarif_path.to_str().unwrap(),
+        ".kineti/win-gate.sarif",
     ]);
     assert!(pr_out.status.success(), "{}", value(&pr_out));
     let sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_path).unwrap()).unwrap();
@@ -6121,7 +6120,7 @@ fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
     let ver_out = p.run(&[
         "audit",
         "verify",
-        audit_path.to_str().unwrap(),
+        ".kineti/win-audit.json",
         "--trusted-key",
         pub_key.to_str().unwrap(),
         "--require-pqc-signatures",
@@ -6130,6 +6129,7 @@ fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
     assert_eq!(value(&ver_out)["result"]["all_valid"], true);
 
     // NTFS directory junction pointing to an audit file directory must be refused (exit 3).
+    let aux = Project::new();
     let real_audits = aux.0.join("real-audits");
     let junc_audits = aux.0.join("junc-audits");
     fs::create_dir_all(&real_audits).unwrap();

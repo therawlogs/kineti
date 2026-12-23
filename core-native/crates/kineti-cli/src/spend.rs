@@ -744,11 +744,12 @@ pub fn propose_from(root: &Path, source: &Path) -> Result<Value> {
     for name in ["spend.json", "spend.log.jsonl", "spend.initialized.json"] {
         let p = source.join(".kineti").join(name);
         if p.exists() {
-            snapshots
-                .push(json!({"path":p.strip_prefix(root).unwrap(),"sha256":digest(fs::read(p)?)}));
+            snapshots.push(
+                json!({"path":p.strip_prefix(&root_canon).unwrap(),"sha256":digest(fs::read(p)?)}),
+            );
         }
     }
-    proposal["verified_source"] = json!(source.strip_prefix(root).unwrap());
+    proposal["verified_source"] = json!(source.strip_prefix(&root_canon).unwrap());
     proposal["candidate_sources"] = json!(snapshots);
     proposal["candidate_total_microcents"] = json!(total);
     proposal["candidate_by_stage_microcents"] = json!(stages);
@@ -784,11 +785,12 @@ pub fn recover_from(
     }
     let _lock = Lock::take(&root.join(".kineti/spend.lock"))?;
     recovery_guard(root)?;
+    let root_canon = root.canonicalize()?;
     let proposal = propose_review(
         root,
         source,
         evidence
-            .strip_prefix(root)
+            .strip_prefix(&root_canon)
             .map_err(|e| Error(2, e.to_string()))?,
     )?;
     if proposal["proposal_sha256"] != expected {
