@@ -92,6 +92,8 @@ pub struct PrCheckOpts {
     pub baseline_ref: Option<String>,
     /// Optional byte budget for the sanitized investigation packet (default 32768, range 1024..=1048576).
     pub max_packet_bytes: Option<usize>,
+    /// Optional path to write SARIF 2.1.0 JSON report mapping findings to inline PR annotations.
+    pub sarif_out: Option<PathBuf>,
 }
 
 /// Detailed result from evaluating a pull request, including rendered Markdown summary.
@@ -676,6 +678,11 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         .transpose()?;
     let resolved_baseline_out = opts
         .baseline_out
+        .as_deref()
+        .map(|p| resolve_output_path(root, p))
+        .transpose()?;
+    let resolved_sarif_out = opts
+        .sarif_out
         .as_deref()
         .map(|p| resolve_output_path(root, p))
         .transpose()?;
@@ -1417,6 +1424,9 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
 
     if let Some(ref out_path) = resolved_audit_out {
         store::write_pretty_atomic(out_path, &audit)?;
+    }
+    if let Some(ref out_path) = resolved_sarif_out {
+        store::write_pretty_atomic(out_path, &crate::governance::render_sarif(&audit))?;
     }
 
     let packet = (resolved_packet_out.is_some() || opts.explainer_cmd.is_some()).then(|| {

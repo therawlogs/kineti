@@ -81,6 +81,14 @@ Loads `.kineti/gate.json` strictly from the protected base commit, scans PR diff
     require-pqc-signatures: "true"
 ```
 
+Upcoming `1.4.0` multi-CI, SARIF, and offline governance additions (not yet published):
+- `kineti pr-check --ci-auto`: detects GitHub Actions, GitLab CI, Buildkite, CircleCI, Bitbucket Pipelines, and Azure DevOps environment variables (explicit flags always take precedence).
+- `--sarif-out <path>`: writes SARIF 2.1.0 findings for inline PR annotations (with redacted snippets).
+- Turnkey templates under `examples/ci/` (`gitlab-ci-kineti.yml`, `buildkite-kineti.yml`, `circleci-kineti.yml`) plus `scripts/ci/gitlab-override-evidence.sh`.
+- `kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]`: offline canonical-v2 signature verification across single or batch audit bundles.
+- `kineti report --in <audit-dir> --out <path> [--format html|json|md]`: offline static EM governance report (zero external scripts/CDNs, fails closed on invalid signatures).
+- `kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]`: static `.kineti/gate.json` linter and org golden-template drift checker.
+
 ## 6. MCP Server (`kineti mcp`, stdio JSON-RPC)
 
 No HTTP listener, no model turns inside `kineti`, and `undo`/`saga` remain strictly CLI-only.

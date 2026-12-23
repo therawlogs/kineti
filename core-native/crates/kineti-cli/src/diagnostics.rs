@@ -20,6 +20,7 @@ pub const ERROR_CODES: &[&str] = &[
     "SYMLINK_REFUSED",
     "DIRTY_CHECKOUT",
     "INVALID_ARGS",
+    "POLICY_LINT_FAILED",
 ];
 
 /// Map a Kineti tamper or baseline rule name to a canonical `error_code`.
@@ -120,6 +121,12 @@ fn remediation_for(error_code: &str) -> Value {
             "allowed_actions": ["fix_command_arguments"],
             "forbidden_actions": ["guess_undocumented_flags"],
             "suggested_commands": ["kineti schema"]
+        }),
+        "POLICY_LINT_FAILED" => json!({
+            "summary": "Static policy lint or org golden-template drift check reported blocking issues in .kineti/gate.json.",
+            "allowed_actions": ["fix_policy_findings", "align_with_org_template"],
+            "forbidden_actions": ["disable_protected_paths", "allow_self_approval_bypass"],
+            "suggested_commands": ["kineti policy check", "kineti doctor"]
         }),
         _ => json!({
             "summary": "Gate check failed. Inspect the error message, run `kineti doctor`, and fix the reported issue.",
@@ -242,18 +249,36 @@ fn command_catalog() -> Value {
             "mcp_exposed": false
         },
         "review": {
-            "description": "One-step local PR review against base-branch policy with optional diff-only mode, Docker sandbox, and investigation packet",
-            "usage": "kineti review [<pr-num|url>] [--diff-only] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>]",
-            "options": ["--diff-only", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--no-artifacts", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
+            "description": "One-step local PR review against base-branch policy with optional diff-only mode, Docker sandbox, SARIF, and investigation packet",
+            "usage": "kineti review [<pr-num|url>] [--diff-only] [--ci-auto] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>]",
+            "options": ["--diff-only", "--ci-auto", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--no-artifacts", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--sarif-out", "--max-packet-bytes"],
             "mcp_exposed": true,
             "mcp_tool": "kineti_pr_review"
         },
         "pr-check": {
             "description": "Verify a PR commit range against protected base-branch .kineti/gate.json policy",
-            "usage": "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--max-packet-bytes <n>]",
-            "options": ["--diff-only", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--run", "--fail-fast", "--require-explicit-tests", "--allow-ci-merge-checkout", "--bootstrap-ci-state-goal", "--baseline-out", "--baseline-ref", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--max-packet-bytes"],
+            "usage": "kineti pr-check (--ci-auto | --base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--sarif-out <path>] [--max-packet-bytes <n>]",
+            "options": ["--diff-only", "--ci-auto", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--run", "--fail-fast", "--require-explicit-tests", "--allow-ci-merge-checkout", "--bootstrap-ci-state-goal", "--baseline-out", "--baseline-ref", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--sarif-out", "--max-packet-bytes"],
             "mcp_exposed": true,
             "mcp_tool": "kineti_pr_diff_scan"
+        },
+        "audit": {
+            "description": "Offline canonical-v2 signature verification across a single kineti-pr-audit-v1 file or directory",
+            "usage": "kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]",
+            "options": ["--trusted-key", "--require-pqc-signatures"],
+            "mcp_exposed": false
+        },
+        "report": {
+            "description": "Generate an offline static EM governance report (HTML, JSON, or Markdown) from verified audit bundles",
+            "usage": "kineti report --in <audit-dir-or-file> --out <path> [--format html|json|md] [--trusted-key <pem>] [--require-pqc-signatures]",
+            "options": ["--in", "--out", "--format", "--trusted-key", "--require-pqc-signatures"],
+            "mcp_exposed": false
+        },
+        "policy": {
+            "description": "Statically lint .kineti/gate.json and optionally check drift against an org golden template",
+            "usage": "kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]",
+            "options": ["--file", "--template", "--strict"],
+            "mcp_exposed": false
         },
         "hooks": {
             "description": "Inspect, preview, install, or uninstall ownership-marked local Git pre-commit/pre-push hooks",

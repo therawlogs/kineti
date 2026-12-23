@@ -1,0 +1,53 @@
+# Turnkey GitLab CI template for Kineti PR Verification Gate.
+# Pin and SHA-256 verify the published v1.3.0 native binary before running.
+# Note: `--ci-auto` and `--sarif-out` are upcoming 1.4.0 flags; for published 1.3.0,
+# pass explicit `--base-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head-ref "$CI_COMMIT_SHA"`
+# without `--sarif-out`.
+# Passing configured checks reports "Configured checks passed" — it does not prove
+# code correctness, security, or merge safety.
+
+kineti-pr-gate:
+  stage: test
+  image: debian:bookworm-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+    KINETI_VERSION: "1.3.0"
+    KINETI_ARCHIVE_SHA: "dcd2ff4a56f792fcf0c76af98554c2389806417c79d3b4a6e71572042b6bddb2"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git jq tar
+  script:
+    - set -euo pipefail
+    - WORK_DIR="$(mktemp -d)"
+    - trap 'rm -rf "$WORK_DIR"' EXIT
+    - ARCHIVE_URL="https://github.com/therawlogs/kineti/releases/download/v${KINETI_VERSION}/kineti-${KINETI_VERSION}.tgz"
+    - curl --proto '=https' --tlsv1.2 -fsSL "$ARCHIVE_URL" -o "$WORK_DIR/kineti.tgz"
+    - ACTUAL_SHA="$(sha256sum "$WORK_DIR/kineti.tgz" | awk '{print $1}')"
+    - test "$ACTUAL_SHA" = "$KINETI_ARCHIVE_SHA"
+    - case "$(uname -m)" in x86_64) TARGET_KEY="linux-x64" ;; aarch64|arm64) TARGET_KEY="linux-arm64" ;; *) echo "Unsupported arch"; exit 2 ;; esac
+    - tar -xzf "$WORK_DIR/kineti.tgz" -C "$WORK_DIR" "package/checksums.json" "package/native/${TARGET_KEY}/kineti"
+    - test "$(jq -er '.version' "$WORK_DIR/package/checksums.json")" = "$KINETI_VERSION"
+    - EXPECTED_BIN_SHA="$(jq -er --arg t "$TARGET_KEY" '.targets[$t]' "$WORK_DIR/package/checksums.json")"
+    - cp "$WORK_DIR/package/native/${TARGET_KEY}/kineti" "$WORK_DIR/kineti"
+    - chmod 0755 "$WORK_DIR/kineti"
+    - test "$(sha256sum "$WORK_DIR/kineti" | awk '{print $1}')" = "$EXPECTED_BIN_SHA"
+    - mkdir -p .kineti
+    # Published 1.3.0 equivalent (replace with --ci-auto --sarif-out on 1.4.0+):
+    - >-
+      "$WORK_DIR/kineti" pr-check
+      --base-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      --head-ref "$CI_COMMIT_SHA"
+      --execution-profile ci
+      --require-pqc-signatures
+      --run
+      --audit-out .kineti/pr-audit.json
+      --summary-out .kineti/pr-summary.md
+    # Upcoming 1.4.0 command with automatic CI detection + SARIF 2.1.0 annotations:
+    # "$WORK_DIR/kineti" pr-check --ci-auto --require-pqc-signatures --run --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md --sarif-out .kineti/pr-gate.sarif
+  artifacts:
+    when: always
+    paths:
+      - .kineti/pr-audit.json
+      - .kineti/pr-summary.md
+      - .kineti/pr-gate.sarif
