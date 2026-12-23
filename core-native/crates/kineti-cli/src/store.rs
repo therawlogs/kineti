@@ -451,8 +451,8 @@ pub fn safe_destination(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Atomic bytes for config/backups as well as JSON.
-pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Atomic bytes with explicit Unix file mode for config, hooks, backups, and JSON.
+pub(crate) fn atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     safe_destination(path)?;
     let parent = path
         .parent()
@@ -462,14 +462,18 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     safe_destination(path)?;
     let tmp = parent.join(format!(".kineti-{}.tmp", nonce()?));
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp)?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+    if let Err(e) = f
+        .write_all(bytes)
+        .and_then(|()| f.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|()| f.sync_all())
+    {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -488,6 +492,10 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     };
     fs::File::open(sync_dir)?.sync_all()?;
     Ok(())
+}
+/// Atomic bytes for config/backups as well as JSON.
+pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_with_mode(path, bytes, 0o600)
 }
 /// Durable append. Caller holds the appropriate shared operation lock.
 pub fn append(path: &Path, value: &Value) -> Result<()> {

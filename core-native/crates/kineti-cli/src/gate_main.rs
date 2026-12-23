@@ -1,7 +1,7 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    baseline, crypto, diagnostics, gate, init, mcp, pr_guard, receipt, sanitize, self_test, setup,
-    spend,
+    baseline, crypto, diagnostics, gate, hooks, init, mcp, pr_guard, receipt, sanitize, self_test,
+    setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -113,19 +113,20 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","hooks","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
-        "setup" => "kineti setup [--goal <text>] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-        "review" => "kineti review [<pr-num|url>] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "setup" => "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|opencode|all|none] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+        "review" => "kineti review [<pr-num|url>] [--diff-only] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "hooks" => "kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]",
         "doctor" => "kineti doctor",
         "schema" => "kineti schema [<command>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
         "key" => "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
         "test" | "evidence" => "kineti test run --label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] [--allow-ignored] [--min-passed <n>] [--timeout <sec>] -- <argv...> | kineti test check --label <name> [--max-age-min <n>] [--expect-argv <json>] [--require-pqc-signatures] | kineti test baseline --out <path> [--label <name>...] [--ref <ref>] [--max-age-min <n>] | kineti test fingerprint",
         "ci" => "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
-        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
+        "pr-check" => "kineti pr-check (--base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--max-packet-bytes <n>]",
         "verify" => "kineti verify [--status | --trust]",
         "status" => "kineti status [--project-only]",
         "spend" => "kineti spend status|check|economics|log|reset|recover",
@@ -170,6 +171,48 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             a.clean()?;
             Ok(CliOutput::Json(diagnostics::doctor(root)?))
         }
+        "hooks" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("status");
+            let h_args = if rest.is_empty() { rest } else { &rest[1..] };
+            match sub {
+                "status" => {
+                    let a = Args::parse(h_args, &[], &[])?;
+                    a.clean()?;
+                    Ok(CliOutput::Json(hooks::status(root)?))
+                }
+                "install" => {
+                    let a = Args::parse(
+                        h_args,
+                        &[],
+                        &["--pre-commit", "--pre-push", "--apply", "--uninstall"],
+                    )?;
+                    a.clean()?;
+                    Ok(CliOutput::Json(hooks::run(
+                        root,
+                        hooks::HooksOpts {
+                            pre_commit: a.yes("--pre-commit"),
+                            pre_push: a.yes("--pre-push"),
+                            apply: a.yes("--apply"),
+                            uninstall: a.yes("--uninstall"),
+                        },
+                    )?))
+                }
+                "uninstall" => {
+                    let a = Args::parse(h_args, &[], &["--pre-commit", "--pre-push", "--apply"])?;
+                    a.clean()?;
+                    Ok(CliOutput::Json(hooks::run(
+                        root,
+                        hooks::HooksOpts {
+                            pre_commit: a.yes("--pre-commit"),
+                            pre_push: a.yes("--pre-push"),
+                            apply: a.yes("--apply"),
+                            uninstall: true,
+                        },
+                    )?))
+                }
+                _ => store::fail(2, "hooks supports status, install, or uninstall"),
+            }
+        }
         "self-test" => {
             let a = Args::parse(rest, &[], &[])?;
             a.clean()?;
@@ -191,6 +234,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 &[
                     "--goal",
                     "--codex-home",
+                    "--host",
                     "--label",
                     "--command",
                     "--parser",
@@ -211,8 +255,37 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             if a.yes("--no-codex") && a.one("--codex-home")?.is_some() {
                 return store::fail(2, "provide --codex-home or --no-codex, not both");
             }
+            let raw_hosts = a.list("--host");
+            let parsed_hosts = if raw_hosts.is_empty() {
+                None
+            } else {
+                let mut expanded = Vec::new();
+                for item in &raw_hosts {
+                    for part in item.split(',') {
+                        expanded.push(part.trim().to_ascii_lowercase());
+                    }
+                }
+                let has_none = expanded.iter().any(|h| h == "none");
+                let has_codex = expanded.iter().any(|h| h == "codex");
+                let has_all = expanded.iter().any(|h| h == "all");
+                if has_none && a.one("--codex-home")?.is_some() {
+                    return store::fail(2, "cannot combine --host none with --codex-home");
+                }
+                if has_codex && a.yes("--no-codex") {
+                    return store::fail(2, "cannot combine --host codex with --no-codex");
+                }
+                Some((has_codex || has_all, has_none))
+            };
             let home = if a.yes("--no-codex") {
                 None
+            } else if let Some((wants_codex, is_none)) = parsed_hosts {
+                if is_none {
+                    None
+                } else if wants_codex || a.one("--codex-home")?.is_some() {
+                    resolve_codex_home(a.one("--codex-home")?)
+                } else {
+                    None
+                }
             } else {
                 resolve_codex_home(a.one("--codex-home")?)
             };
@@ -227,6 +300,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 parser: a.one("--parser")?,
                 required_tests: a.list("--required-test"),
                 junit_reports: a.list("--junit-report"),
+                hosts: raw_hosts,
                 apply: a.yes("--apply"),
                 uninstall: a.yes("--uninstall"),
             };
@@ -327,6 +401,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                     "--max-packet-bytes",
                 ],
                 &[
+                    "--diff-only",
                     "--run",
                     "--no-artifacts",
                     "--allow-policy-change",
@@ -389,6 +464,103 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
             } else {
                 a.one("--pr")?.map(str::to_owned)
             };
+            if a.yes("--diff-only") {
+                let incompatible = a.yes("--run")
+                    || a.one("--sandbox")?.is_some()
+                    || a.one("--sandbox-image")?.is_some()
+                    || a.yes("--compare-base")
+                    || a.one("--baseline")?.is_some()
+                    || baseline_out.is_some()
+                    || baseline_ref.is_some()
+                    || a.one("--override-evidence")?.is_some()
+                    || a.one("--explainer")?.is_some()
+                    || a.yes("--require-ci")
+                    || a.yes("--allow-ci-merge-checkout")
+                    || bootstrap_ci_state_goal.is_some()
+                    || a.one("--audit-out")?.is_some()
+                    || a.one("--summary-out")?.is_some()
+                    || a.one("--packet-out")?.is_some()
+                    || a.one("--max-packet-bytes")?.is_some()
+                    || a.yes("--linear-risk-score")
+                    || a.yes("--fail-fast")
+                    || a.yes("--require-explicit-tests")
+                    || !a.list("--base-executed").is_empty()
+                    || !a.list("--require-evidence").is_empty()
+                    || pr_ref.is_some();
+                if incompatible {
+                    return store::fail(
+                        2,
+                        "--diff-only cannot be combined with execution, sandbox, PR fetch, baseline, artifact output, or CI override flags",
+                    );
+                }
+                let base_ref_opt = a.one("--base-ref")?.or(a.one("--base-sha")?);
+                let head_ref_opt = a.one("--head-ref")?.or(a.one("--head-sha")?);
+                let scan =
+                    pr_guard::diff_scan(root, base_ref_opt, head_ref_opt, head_ref_opt.is_none())?;
+                let blocked = scan["blocked"].as_bool() == Some(true);
+                if cmd == "review" && !force_json && std::io::stdout().is_terminal() {
+                    if blocked {
+                        println!("Kineti diff scan — Blocked");
+                        if let Some(blockers) = scan["blockers"].as_array() {
+                            for b in blockers {
+                                println!(
+                                    "  - [{}] {}:{} ({})",
+                                    b["error_code"].as_str().unwrap_or("GATE_ERROR"),
+                                    b["file"].as_str().unwrap_or("*"),
+                                    b["line"].as_u64().unwrap_or(0),
+                                    b["rule"].as_str().unwrap_or("")
+                                );
+                            }
+                        }
+                        if let Some(summary) = scan["remediation"]["summary"].as_str() {
+                            println!("Remediation: {summary}");
+                        }
+                    } else {
+                        println!(
+                            "Kineti diff scan — Passed (mode: {}, tests executed: false)",
+                            scan["diff_mode"].as_str().unwrap_or("working_tree")
+                        );
+                    }
+                    return Ok(CliOutput::AlreadyPrinted(i32::from(blocked)));
+                } else if blocked {
+                    let findings_len = scan["findings"].as_array().map_or(0, Vec::len);
+                    let msg = format!(
+                        "PR diff scan blocked: policy_tamper_detected={}, tamper_findings={}, base_sha={}, diff_mode={}",
+                        scan["policy_tamper_detected"].as_bool().unwrap_or(false),
+                        findings_len,
+                        scan["base_sha"].as_str().unwrap_or(""),
+                        scan["diff_mode"].as_str().unwrap_or("")
+                    );
+                    let blockers = scan["blockers"].clone();
+                    let error_code = blockers
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|b| b["error_code"].as_str())
+                        .unwrap_or_else(|| diagnostics::classify_error(1, &msg).0);
+                    let rem = if scan["remediation"].is_object() {
+                        scan["remediation"].clone()
+                    } else {
+                        diagnostics::classify_error(1, &msg).2
+                    };
+                    return Ok(CliOutput::BlockedJson {
+                        code: 1,
+                        payload: json!({
+                            "schema": "kineti-cli-v1",
+                            "ok": false,
+                            "code": 1,
+                            "error_code": error_code,
+                            "retryable": false,
+                            "error": msg,
+                            "blockers": blockers,
+                            "remediation": rem,
+                            "diff_mode": scan["diff_mode"],
+                            "tests_executed": false,
+                            "automatic_interception": false,
+                        }),
+                    });
+                }
+                return Ok(CliOutput::Json(scan));
+            }
             let mut trusted_keys = Vec::new();
             for kpath in a.list("--trusted-producer-key") {
                 trusted_keys.push(store::read_text_nofollow(&root.join(kpath))?);

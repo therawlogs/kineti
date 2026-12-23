@@ -4,6 +4,7 @@ pub mod compat;
 pub mod crypto;
 pub mod diagnostics;
 pub mod gate;
+pub mod hooks;
 pub mod init;
 mod journal;
 pub mod mcp;

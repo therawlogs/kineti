@@ -42,6 +42,11 @@ kineti test check --label unit
 kineti spend check
 ```
 
+Upcoming `1.4.0` candidate additions (not yet published):
+- `kineti review --diff-only`: fast read-only scan of working-tree or commit-range changes for policy/test tampering before committing.
+- `kineti hooks status|install|uninstall`: preview-first, ownership-marked `pre-commit` / `pre-push` hooks (`automatic_interception: false`; protected CI remains the enforcement boundary).
+- `kineti setup --host codex|cursor|antigravity|vscode|opencode|all|none`: safe JSON merge and ownership-marked instruction blocks (`config-generated-unverified` until automated host protocol tests pass; Anthropic/Claude disallowed under `MITNC-1.0`).
+
 ## 4. `.kineti/gate.json` Policy Schema
 
 Machine-readable schema: [`/schemas/gate-v1.schema.json`](https://getkineti.com/schemas/gate-v1.schema.json)
