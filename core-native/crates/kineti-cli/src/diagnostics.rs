@@ -575,7 +575,7 @@ fn check_issuer_key(root: &Path, rem: &mut Vec<String>) -> Value {
         Ok(ks) => {
             if ks["initialized"].as_bool() != Some(true) {
                 json!({"status": "info", "initialized": false, "detail": "issuer key not yet created"})
-            } else if ks["pqc_signature"].as_bool() == Some(true) {
+            } else if ks["pqc"].as_bool() == Some(true) {
                 json!({
                     "status": "ok",
                     "initialized": true,

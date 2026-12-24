@@ -50,7 +50,7 @@ def build_release_encoded_rustflags(
     prefix_map: dict[str, tuple[int, str]] = {}
     for priority, path, alias in candidates:
         for variant in (str(path), str(path.resolve())):
-            cleaned = variant.rstrip("/") if variant != "/" else "/"
+            cleaned = variant.rstrip("/\\") if variant not in ("/", "\\") else variant
             if len(cleaned) < 4 or cleaned == "/":
                 continue
             prev = prefix_map.get(cleaned)
@@ -67,7 +67,7 @@ def check_binary_host_paths(binary: bytes, paths: list[Path]) -> None:
     needles: list[bytes] = list(_FIXED_HOST_NEEDLES)
     for path in paths:
         for variant in (str(path), str(path.resolve())):
-            cleaned = variant.rstrip("/") if variant != "/" else "/"
+            cleaned = variant.rstrip("/\\") if variant not in ("/", "\\") else variant
             if len(cleaned) < 4 or cleaned in _GENERIC_HOST_PATHS:
                 continue
             raw = os.fsencode(cleaned)
