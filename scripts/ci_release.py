@@ -218,7 +218,32 @@ def cmd_validate(_args: argparse.Namespace) -> None:
             command += ["--env-name", name]
         for path in ["core-native/Cargo.toml", "core-native/Cargo.lock", "core-native/crates/kineti-cli/Cargo.toml"]:
             command += ["--artifact", path]
-        receipt = json.loads(run(label + "-run", command + ["--"] + argv, timezone, 720))["result"]
+        try:
+            receipt = json.loads(run(label + "-run", command + ["--"] + argv, timezone, 720))["result"]
+        except SystemExit:
+            ev_path = root / ".kineti/evidence.jsonl"
+            if ev_path.is_file():
+                try:
+                    ev_lines = [ln for ln in ev_path.read_text(errors="replace").splitlines() if ln.strip()]
+                    if ev_lines:
+                        last = json.loads(ev_lines[-1])
+                        print(
+                            json.dumps(
+                                {
+                                    "failed_receipt_summary": {
+                                        "label": last.get("label"),
+                                        "exit_code": last.get("exit_code"),
+                                        "mutated_during_run": last.get("mutated_during_run"),
+                                        "verification": last.get("verification"),
+                                    }
+                                }
+                            ),
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                except Exception:
+                    pass
+            raise
         assert receipt["outcome"] == "passed" and receipt["verification"]["failed"] == 0 and receipt["verification"]["skipped"] == 0
         checked = json.loads(run(label + "-check", [gate, "test", "check", "--label", label, "--expect-argv", json.dumps(argv)], timezone))["result"]
         assert checked["status"] == "fresh"
