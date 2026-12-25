@@ -5241,6 +5241,26 @@ fn m1_doctor_read_only_diagnostics() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn m1_doctor_reports_ok_for_ml_dsa_87_issuer_key() {
+    let p = Project::new();
+    let rot = p.run(&["key", "rotate", "--algorithm", "ml-dsa-87", "--apply"]);
+    assert!(rot.status.success(), "{}", value(&rot));
+    let doc = p.run(&["doctor"]);
+    assert!(doc.status.success(), "{}", value(&doc));
+    let res = &value(&doc)["result"];
+    assert_eq!(res["healthy"], true);
+    assert_eq!(res["checks"]["issuer_key"]["status"], "ok");
+    assert_eq!(res["checks"]["issuer_key"]["algorithm"], "ml-dsa-87");
+    assert_eq!(res["checks"]["issuer_key"]["pqc_signature"], true);
+    let rem = res["remediation_commands"].as_array().unwrap();
+    assert!(
+        !rem.iter()
+            .any(|v| v.as_str() == Some("kineti key rotate --apply")),
+        "unexpected key rotation remediation for ML-DSA-87: {rem:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn m2_review_diff_only_working_tree_and_commit_range() {

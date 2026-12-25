@@ -441,6 +441,8 @@ impl Lock {
             fs::create_dir_all(parent)?;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
+        #[cfg(windows)]
+        let mut transient_denied: u32 = 0;
         loop {
             match platform::create_new_nofollow_io(path, 0o600) {
                 Ok(mut f) => {
@@ -453,6 +455,10 @@ impl Lock {
                     return Ok(Self(path.into()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    #[cfg(windows)]
+                    {
+                        transient_denied = 0;
+                    }
                     if fs::symlink_metadata(path).is_ok_and(|m| platform::is_symlink_or_reparse(&m))
                     {
                         return fail(3, "symbolic-link state/config destination refused");
@@ -466,6 +472,23 @@ impl Lock {
                         );
                     }
                 }
+                #[cfg(windows)]
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    // On Windows NTFS, DeleteFileW while another waiter's symlink_metadata or an
+                    // AV scanner briefly holds a handle leaves the entry in STATUS_DELETE_PENDING,
+                    // causing CreateFileW(CREATE_NEW) to return ERROR_ACCESS_DENIED (5) or
+                    // ERROR_SHARING_VIOLATION (32) until the handle closes.
+                    if fs::symlink_metadata(path).is_ok_and(|m| platform::is_symlink_or_reparse(&m))
+                    {
+                        return fail(3, "symbolic-link state/config destination refused");
+                    }
+                    if transient_denied < 40 && Instant::now() < deadline {
+                        transient_denied += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    } else {
+                        return Err(e.into());
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -473,6 +496,18 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            for attempt in 0..20 {
+                match fs::remove_file(&self.0) {
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 19 => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&self.0);
     }
 }

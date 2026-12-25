@@ -534,47 +534,65 @@ pub(crate) fn create_new_nofollow_io(path: &Path, mode: u32) -> io::Result<fs::F
 /// Open or create a private append-only file without following symlinks or junctions.
 pub(crate) fn open_append_nofollow_private(path: &Path) -> Result<fs::File> {
     let wide = to_wide_nul(path.as_os_str());
-    let created = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null_mut(),
-            CREATE_NEW,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if created != INVALID_HANDLE_VALUE {
-        let file = unsafe { fs::File::from_raw_handle(created) };
-        harden_handle_owner_only(file.as_raw_handle())?;
+    for attempt in 0..10 {
+        let created = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null_mut(),
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if created != INVALID_HANDLE_VALUE {
+            let file = unsafe { fs::File::from_raw_handle(created) };
+            harden_handle_owner_only(file.as_raw_handle())?;
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        ) && attempt < 9
+        {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if !matches!(
+            err.raw_os_error(),
+            Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+        ) {
+            return Err(Error::from(err));
+        }
+        let existing = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+        if existing == INVALID_HANDLE_VALUE {
+            let open_err = io::Error::last_os_error();
+            if open_err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < 9 {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            return Err(Error::from(open_err));
+        }
+        let mut file = unsafe { fs::File::from_raw_handle(existing) };
+        verify_disk_regular_handle(path, file.as_raw_handle())?;
+        file.seek(SeekFrom::End(0))?;
         return Ok(file);
     }
-    let err = io::Error::last_os_error();
-    if !matches!(
-        err.raw_os_error(),
-        Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
-    ) {
-        return Err(Error::from(err));
-    }
-    let existing = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if existing == INVALID_HANDLE_VALUE {
-        return Err(Error::from(io::Error::last_os_error()));
-    }
-    let mut file = unsafe { fs::File::from_raw_handle(existing) };
-    verify_disk_regular_handle(path, file.as_raw_handle())?;
-    file.seek(SeekFrom::End(0))?;
-    Ok(file)
+    Err(Error::from(io::Error::other(
+        "failed to open private append file after retries",
+    )))
 }
 
 /// Flush, re-check destination is not a reparse point, and atomically replace via `MoveFileExW`.
@@ -599,7 +617,7 @@ pub(crate) fn finalize_atomic_file(
     let tmp_wide = to_wide_nul(tmp.as_os_str());
     let dest_wide = to_wide_nul(dest.as_os_str());
     let mut last_err = None;
-    for attempt in 0..5 {
+    for attempt in 0..20 {
         if unsafe {
             MoveFileExW(
                 tmp_wide.as_ptr(),
@@ -614,7 +632,7 @@ pub(crate) fn finalize_atomic_file(
         if matches!(
             err.raw_os_error(),
             Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
-        ) && attempt < 4
+        ) && attempt < 19
         {
             thread::sleep(Duration::from_millis(10));
             last_err = Some(err);

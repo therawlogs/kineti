@@ -1,10 +1,12 @@
 //! Unix (Linux/macOS) OS primitives preserving existing POSIX behavior exactly.
 
 use crate::store::{self, Error, Result};
+#[cfg(not(target_os = "macos"))]
+use std::io::Read;
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    io::{self, Read},
+    io,
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
