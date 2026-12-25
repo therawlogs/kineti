@@ -6034,12 +6034,13 @@ fn m3_policy_check_and_gitlab_override_helper_end_to_end() {
         serde_json::to_string(&json!({"approved_by": [{"user": {"username": "lead"}}]})).unwrap(),
     )
     .unwrap();
+    let now_ts = kineti_cli::store::now();
     fs::write(
         &notes_json,
         serde_json::to_string(&json!([
             {"id": 1, "system": true, "author": {"username": "lead"}, "body": "approved this merge request"},
             {"id": 2, "system": false, "author": {"username": "stranger"}, "body": "kineti:allow-policy-change: unauthorized"},
-            {"id": 3, "system": false, "author": {"username": "lead"}, "created_at": "2026-12-23T00:00:00Z", "body": "kineti:allow-policy-change: bump timeout"}
+            {"id": 3, "system": false, "author": {"username": "lead"}, "created_at": now_ts, "body": "kineti:allow-policy-change: bump timeout"}
         ]))
         .unwrap(),
     )
@@ -6084,6 +6085,57 @@ fn m3_policy_check_and_gitlab_override_helper_end_to_end() {
     ]);
     assert!(pr_out.status.success(), "{}", value(&pr_out));
     assert_eq!(value(&pr_out)["result"]["policy_change_allowed"], true);
+    assert_eq!(
+        value(&pr_out)["result"]["overrides"]["causal_order_verified"],
+        true
+    );
+
+    // Backdated GitLab note preceding head commit must fail closed.
+    let stale_notes = aux.0.join("notes-stale.json");
+    let stale_ev = aux.0.join("gitlab-override-stale.json");
+    fs::write(
+        &stale_notes,
+        serde_json::to_string(&json!([
+            {"id": 4, "system": false, "author": {"username": "lead"}, "created_at": "2020-01-01T00:00:00Z", "body": "kineti:allow-policy-change: backdated"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_helper = Command::new("bash")
+        .arg(&helper)
+        .args([
+            "--mr-json",
+            mr_json.to_str().unwrap(),
+            "--approvals-json",
+            approvals_json.to_str().unwrap(),
+            "--notes-json",
+            stale_notes.to_str().unwrap(),
+            "--out",
+            stale_ev.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(stale_helper.status.success());
+    let stale_audit_path = ".kineti/stale-gitlab-audit.json";
+    let stale_pr = p.run(&[
+        "pr-check",
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "HEAD",
+        "--override-evidence",
+        stale_ev.to_str().unwrap(),
+        "--audit-out",
+        stale_audit_path,
+    ]);
+    assert_eq!(stale_pr.status.code(), Some(1), "{}", value(&stale_pr));
+    let stale_audit: Value =
+        serde_json::from_str(&fs::read_to_string(p.0.join(stale_audit_path)).unwrap()).unwrap();
+    assert_eq!(
+        stale_audit["overrides"]["rejected_reviews"][0]["reason"],
+        "review_precedes_head_commit"
+    );
+    assert_eq!(stale_audit["overrides"]["causal_order_verified"], false);
 }
 
 #[cfg(windows)]

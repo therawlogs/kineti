@@ -973,7 +973,7 @@ fn push_lint(
     severity: &str,
     code: &str,
     field: &str,
-    message: String,
+    message: &str,
     remediation: &str,
 ) {
     findings.push(json!({
@@ -983,6 +983,21 @@ fn push_lint(
         "message": message,
         "remediation": remediation,
     }));
+}
+
+fn path_covered_by_protected(probe: &str, protected: &BTreeSet<String>) -> bool {
+    let norm_probe = probe.trim_end_matches('/');
+    protected.iter().any(|rule| {
+        let norm_rule = rule.trim_end_matches('/');
+        rule == probe
+            || norm_rule == norm_probe
+            || (!norm_rule.is_empty()
+                && norm_probe
+                    .strip_prefix(norm_rule)
+                    .is_some_and(|rest| rest.starts_with('/')))
+            || store::glob_match(rule, probe)
+            || store::glob_match(rule, norm_probe)
+    })
 }
 
 /// Statically lint a `.kineti/gate.json` policy file and optionally detect drift from an org golden template.
@@ -1009,7 +1024,7 @@ pub fn check_policy(
             "error",
             "invalid_version",
             "version",
-            "policy version must be integer 1".to_owned(),
+            "policy version must be integer 1",
             "Set \"version\": 1 in .kineti/gate.json.",
         );
     }
@@ -1030,7 +1045,7 @@ pub fn check_policy(
             "error",
             "empty_required_checks",
             "required_checks",
-            "required_checks is empty or missing".to_owned(),
+            "required_checks is empty or missing",
             "Declare at least one required check label in required_checks.",
         );
     }
@@ -1051,7 +1066,7 @@ pub fn check_policy(
                 "error",
                 "missing_command",
                 &format!("commands.{lbl}"),
-                format!("required check '{lbl}' is missing a non-empty command argv array"),
+                &format!("required check '{lbl}' is missing a non-empty command argv array"),
                 "Add the exact command argv array under commands.",
             ),
             Some(argv) => {
@@ -1063,7 +1078,7 @@ pub fn check_policy(
                         "warn",
                         "exit_code_parser_downgrade",
                         &format!("parsers.{lbl}"),
-                        format!("check '{lbl}' runs a test tool with exit-code or omitted parser"),
+                        &format!("check '{lbl}' runs a test tool with exit-code or omitted parser"),
                         "Set a count-aware parser (e.g. cargo, pytest, vitest, jest, go-test, bun, junit).",
                     );
                 }
@@ -1083,7 +1098,7 @@ pub fn check_policy(
                 "error",
                 "missing_required_tests",
                 &format!("required_tests.{lbl}"),
-                format!("required check '{lbl}' has no declared required_tests paths"),
+                &format!("required check '{lbl}' has no declared required_tests paths"),
                 "List the test directories/files hashed for this check under required_tests.",
             );
         }
@@ -1097,7 +1112,7 @@ pub fn check_policy(
                 "warn",
                 "missing_timeouts",
                 &format!("timeouts.{lbl}"),
-                format!("check '{lbl}' has no explicit positive timeout"),
+                &format!("check '{lbl}' has no explicit positive timeout"),
                 "Set a positive timeout in seconds under timeouts.",
             );
         }
@@ -1124,9 +1139,36 @@ pub fn check_policy(
             "error",
             "missing_protected_paths",
             "protected_paths",
-            "protected_paths must include '.kineti/gate.json' and '.github/workflows/'".to_owned(),
+            "protected_paths must include '.kineti/gate.json' and '.github/workflows/'",
             "Add '.kineti/gate.json' and '.github/workflows/' to protected_paths.",
         );
+    }
+
+    const REPO_HOOK_CONFIG_PATHS: &[&str] = &[
+        ".codex/hooks.json",
+        ".github/hooks/",
+        ".agents/hooks.json",
+        ".gemini/settings.json",
+        ".cursor/hooks.json",
+    ];
+    for &recommended_rule in REPO_HOOK_CONFIG_PATHS {
+        let probe = recommended_rule.trim_end_matches('/');
+        if fs::symlink_metadata(root.join(probe)).is_ok()
+            && !path_covered_by_protected(probe, &protected)
+        {
+            push_lint(
+                &mut findings,
+                "warn",
+                "unprotected_hook_config",
+                "protected_paths",
+                &format!(
+                    "repository hook configuration '{probe}' is not covered by protected_paths"
+                ),
+                &format!(
+                    "Add '{recommended_rule}' to protected_paths so hook changes require review."
+                ),
+            );
+        }
     }
 
     if obj.get("require_pqc_signatures").and_then(Value::as_bool) != Some(true) {
@@ -1135,7 +1177,7 @@ pub fn check_policy(
             "warn",
             "pqc_not_required",
             "require_pqc_signatures",
-            "require_pqc_signatures is not enabled (legacy Ed25519 accepted)".to_owned(),
+            "require_pqc_signatures is not enabled (legacy Ed25519 accepted)",
             "Set \"require_pqc_signatures\": true to enforce ML-DSA-87 / ML-DSA-65.",
         );
     }
@@ -1145,32 +1187,33 @@ pub fn check_policy(
             "warn",
             "baseline_not_required",
             "require_baseline",
-            "require_baseline is not enabled".to_owned(),
+            "require_baseline is not enabled",
             "Set \"require_baseline\": true and supply --baseline or --compare-base in CI.",
         );
     }
-    if let Some(n) = obj.get("max_deleted_tests").and_then(Value::as_u64) {
-        if n > 0 {
-            push_lint(
-                &mut findings,
-                "warn",
-                "broad_max_deleted_tests",
-                "max_deleted_tests",
-                format!("max_deleted_tests is {n} (> 0)"),
-                "Keep max_deleted_tests at 0 and use PR-scoped maintainer overrides for removals.",
-            );
-        }
-    }
-    if let Some(n) = obj.get("max_test_count_drop").and_then(Value::as_u64) {
-        if n > 0 {
-            push_lint(
-                &mut findings,
-                "warn",
-                "broad_max_test_count_drop",
-                "max_test_count_drop",
-                format!("max_test_count_drop is {n} (> 0)"),
-                "Keep max_test_count_drop at 0 unless an explicit exception is reviewed.",
-            );
+    for (field, code, remediation) in [
+        (
+            "max_deleted_tests",
+            "broad_max_deleted_tests",
+            "Keep max_deleted_tests at 0 and use PR-scoped maintainer overrides for removals.",
+        ),
+        (
+            "max_test_count_drop",
+            "broad_max_test_count_drop",
+            "Keep max_test_count_drop at 0 unless an explicit exception is reviewed.",
+        ),
+    ] {
+        if let Some(n) = obj.get(field).and_then(Value::as_u64) {
+            if n > 0 {
+                push_lint(
+                    &mut findings,
+                    "warn",
+                    code,
+                    field,
+                    &format!("{field} is {n} (> 0)"),
+                    remediation,
+                );
+            }
         }
     }
     if obj
@@ -1184,7 +1227,7 @@ pub fn check_policy(
             "warn",
             "self_approval_enabled",
             "overrides.allow_self_approval",
-            "overrides.allow_self_approval is true".to_owned(),
+            "overrides.allow_self_approval is true",
             "Set overrides.allow_self_approval to false so PR authors cannot approve their own overrides.",
         );
     }
@@ -1208,84 +1251,71 @@ pub fn check_policy(
                         "error",
                         "template_missing_protected_path",
                         "protected_paths",
-                        format!("missing organization template protected path '{p}'"),
+                        &format!("missing organization template protected path '{p}'"),
                         "Add the missing protected path from the golden template.",
                     );
                 }
             }
         }
-        if tpl_obj
-            .get("require_pqc_signatures")
-            .and_then(Value::as_bool)
-            == Some(true)
-            && obj.get("require_pqc_signatures").and_then(Value::as_bool) != Some(true)
-        {
-            push_lint(
-                &mut findings,
-                "error",
-                "template_pqc_drift",
+        for (field, code, msg, remediation) in [
+            (
                 "require_pqc_signatures",
-                "golden template requires require_pqc_signatures: true".to_owned(),
+                "template_pqc_drift",
+                "golden template requires require_pqc_signatures: true",
                 "Enable require_pqc_signatures: true to match the org template.",
-            );
-        }
-        if tpl_obj.get("require_baseline").and_then(Value::as_bool) == Some(true)
-            && obj.get("require_baseline").and_then(Value::as_bool) != Some(true)
-        {
-            push_lint(
-                &mut findings,
-                "error",
-                "template_baseline_drift",
+            ),
+            (
                 "require_baseline",
-                "golden template requires require_baseline: true".to_owned(),
+                "template_baseline_drift",
+                "golden template requires require_baseline: true",
                 "Enable require_baseline: true to match the org template.",
-            );
-        }
-        if let Some(tpl_max_del) = tpl_obj.get("max_deleted_tests").and_then(Value::as_u64) {
-            let repo_max_del = obj
-                .get("max_deleted_tests")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if repo_max_del > tpl_max_del {
-                push_lint(
-                    &mut findings,
-                    "error",
-                    "template_max_deleted_tests_drift",
-                    "max_deleted_tests",
-                    format!(
-                        "repo max_deleted_tests ({repo_max_del}) exceeds template ({tpl_max_del})"
-                    ),
-                    "Lower max_deleted_tests to match or fall below the org template.",
-                );
+            ),
+        ] {
+            if tpl_obj.get(field).and_then(Value::as_bool) == Some(true)
+                && obj.get(field).and_then(Value::as_bool) != Some(true)
+            {
+                push_lint(&mut findings, "error", code, field, msg, remediation);
             }
         }
-        if let Some(tpl_max_drop) = tpl_obj.get("max_test_count_drop").and_then(Value::as_u64) {
-            let repo_max_drop = obj
-                .get("max_test_count_drop")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if repo_max_drop > tpl_max_drop {
-                push_lint(
-                    &mut findings,
-                    "error",
-                    "template_max_test_count_drop_drift",
-                    "max_test_count_drop",
-                    format!("repo max_test_count_drop ({repo_max_drop}) exceeds template ({tpl_max_drop})"),
-                    "Lower max_test_count_drop to match or fall below the org template.",
-                );
-            }
-        }
-        if let Some(tpl_age) = tpl_obj.get("max_age_minutes").and_then(Value::as_u64) {
-            if let Some(repo_age) = obj.get("max_age_minutes").and_then(Value::as_u64) {
-                if repo_age > tpl_age {
-                    push_lint(
-                        &mut findings,
-                        "warn",
-                        "template_max_age_drift",
-                        "max_age_minutes",
-                        format!("repo max_age_minutes ({repo_age}) exceeds template ({tpl_age})"),
-                        "Reduce max_age_minutes to match the org template.",
-                    );
+        for (field, severity, code, default_zero, remediation) in [
+            (
+                "max_deleted_tests",
+                "error",
+                "template_max_deleted_tests_drift",
+                true,
+                "Lower max_deleted_tests to match or fall below the org template.",
+            ),
+            (
+                "max_test_count_drop",
+                "error",
+                "template_max_test_count_drop_drift",
+                true,
+                "Lower max_test_count_drop to match or fall below the org template.",
+            ),
+            (
+                "max_age_minutes",
+                "warn",
+                "template_max_age_drift",
+                false,
+                "Reduce max_age_minutes to match the org template.",
+            ),
+        ] {
+            if let Some(tpl_v) = tpl_obj.get(field).and_then(Value::as_u64) {
+                let repo_opt = obj
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .or(default_zero.then_some(0));
+                if let Some(repo_v) = repo_opt {
+                    if repo_v > tpl_v {
+                        push_lint(
+                            &mut findings,
+                            severity,
+                            code,
+                            field,
+                            &format!("repo {field} ({repo_v}) exceeds template ({tpl_v})"),
+                            remediation,
+                        );
+                    }
                 }
             }
         }
@@ -1302,7 +1332,7 @@ pub fn check_policy(
                     "error",
                     "template_override_drift",
                     "overrides.allow_self_approval",
-                    "golden template forbids allow_self_approval: true".to_owned(),
+                    "golden template forbids allow_self_approval: true",
                     "Set overrides.allow_self_approval to false.",
                 );
             }
@@ -1317,7 +1347,7 @@ pub fn check_policy(
                         "error",
                         "template_override_drift",
                         "overrides.min_approvals",
-                        format!("repo min_approvals ({repo_min}) is below template ({tpl_min})"),
+                        &format!("repo min_approvals ({repo_min}) is below template ({tpl_min})"),
                         "Raise overrides.min_approvals to match the org template.",
                     );
                 }
@@ -1582,5 +1612,87 @@ mod tests {
         assert!(html.contains("independent_assertion_quality_proven: false"));
         assert!(html.contains("automatic_interception: false"));
         assert!(html.contains("provider_billing"));
+    }
+
+    #[test]
+    fn policy_check_warns_on_unprotected_repo_hook_configs() {
+        let dir = TestFixture::new();
+        dir.write(".codex/hooks.json", "{}\n");
+        dir.write(".github/hooks/kineti.json", "{}\n");
+        let base_policy = |protected: Vec<&str>| {
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "required_checks": ["unit"],
+                "commands": {"unit": ["cargo", "test", "--locked"]},
+                "parsers": {"unit": "cargo"},
+                "required_tests": {"unit": ["tests/"]},
+                "timeouts": {"unit": 120},
+                "protected_paths": protected,
+                "require_pqc_signatures": true,
+                "require_baseline": true
+            }))
+            .unwrap()
+        };
+
+        dir.write(
+            ".kineti/gate.json",
+            &base_policy(vec![".kineti/gate.json", ".github/workflows/"]),
+        );
+        let warn_res = check_policy(&dir, None, None, false).unwrap();
+        assert_eq!(warn_res["passed"], true);
+        let hook_warnings: Vec<&str> = warn_res["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "unprotected_hook_config")
+            .filter_map(|f| f["message"].as_str())
+            .collect();
+        assert_eq!(hook_warnings.len(), 2, "{hook_warnings:?}");
+        assert!(hook_warnings
+            .iter()
+            .any(|m| m.contains(".codex/hooks.json")));
+        assert!(hook_warnings.iter().any(|m| m.contains(".github/hooks")));
+
+        let strict_res = check_policy(&dir, None, None, true).unwrap();
+        assert_eq!(strict_res["passed"], false);
+
+        // Protecting only a single file inside .github/hooks/ does not clear the directory warning.
+        dir.write(
+            ".kineti/gate.json",
+            &base_policy(vec![
+                ".kineti/gate.json",
+                ".github/workflows/",
+                ".codex/hooks.json",
+                ".github/hooks/kineti.json",
+            ]),
+        );
+        let partial_res = check_policy(&dir, None, None, false).unwrap();
+        let partial_warnings: Vec<&str> = partial_res["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "unprotected_hook_config")
+            .filter_map(|f| f["message"].as_str())
+            .collect();
+        assert_eq!(partial_warnings.len(), 1, "{partial_warnings:?}");
+        assert!(partial_warnings[0].contains(".github/hooks"));
+
+        // Protecting both paths clears all unprotected_hook_config warnings.
+        dir.write(
+            ".kineti/gate.json",
+            &base_policy(vec![
+                ".kineti/gate.json",
+                ".github/workflows/",
+                ".codex/hooks.json",
+                ".github/hooks/",
+            ]),
+        );
+        let clean_res = check_policy(&dir, None, None, true).unwrap();
+        assert_eq!(clean_res["passed"], true, "{clean_res}");
+        assert!(clean_res["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["code"] != "unprotected_hook_config"));
     }
 }

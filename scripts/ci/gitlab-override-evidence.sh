@@ -4,6 +4,9 @@
 # SECURITY REQUIREMENT:
 #   Enable GitLab's "Reset approvals when new commits are pushed" (`reset_approvals_on_push`)
 #   setting in your project so approvals in `approved_by[]` remain bound to the MR head SHA.
+#   Kineti also enforces causal ordering by default: each override note's `created_at`
+#   (`submitted_at`) must be valid RFC 3339 and >= the `head_sha` committer timestamp
+#   (missing or pre-commit timestamps fail closed).
 #
 # Offline mode (zero network calls):
 #   gitlab-override-evidence.sh --mr-json mr.json --approvals-json approvals.json --notes-json notes.json --out overrides.json

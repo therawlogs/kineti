@@ -729,6 +729,8 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
         }
     }
     let policy_tamper_files: Vec<String> = protected_touched.into_iter().collect();
+    let diff_text = git_diff_unified_zero(root, &diff_base_sha, &head_sha)?;
+    let pr_diff_sha256 = digest(diff_text.as_bytes());
     let override_eval = match opts.override_evidence_path.as_deref() {
         Some(path) => {
             let resolved = resolve_unmodified_pr_input(
@@ -739,7 +741,16 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
                 "override evidence",
                 "override evidence must come from CI or outside PR diff",
             )?;
-            evaluate_override_evidence(&resolved, &head_sha, &policy)?
+            let head_commit_at_secs = git_commit_timestamp_secs(root, &head_sha)?;
+            let head_commit_at = store::format_unix_secs_rfc3339(head_commit_at_secs);
+            let causal_ctx = OverrideCausalContext {
+                head_sha: &head_sha,
+                head_commit_at_secs,
+                head_commit_at: &head_commit_at,
+                base_policy_sha256: &base_policy_sha256,
+                diff_sha256: &pr_diff_sha256,
+            };
+            evaluate_override_evidence(&resolved, &causal_ctx, &policy)?
         }
         None => OverrideEval {
             policy_hint_token: policy
@@ -764,7 +775,6 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let mut findings =
         detect_deleted_test_files(&changed_files, &policy, effective_allow_test_reduction);
 
-    let diff_text = git_diff_unified_zero(root, &diff_base_sha, &head_sha)?;
     static PATTERNS: Patterns = Patterns::new();
     let patterns = &PATTERNS;
     let rust_cache = preload_rust_test_flags(root, &diff_base_sha, &head_sha, &diff_text, &policy);
@@ -1329,24 +1339,18 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     } else {
         "none"
     };
-    let policy_approvers_json: Vec<Value> = if policy_source == "github_pr_review" {
-        override_eval
-            .policy_approvers
-            .iter()
-            .map(|a| a.to_json(&sensitive_env))
-            .collect()
-    } else {
-        Vec::new()
+    let encode_approvers = |src: &str, list: &[OverrideApprover]| -> Vec<Value> {
+        if src == "github_pr_review" {
+            list.iter()
+                .map(|a| a.to_json(&sensitive_env, override_eval.head_commit_at.as_deref()))
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
-    let test_approvers_json: Vec<Value> = if test_source == "github_pr_review" {
-        override_eval
-            .test_reduction_approvers
-            .iter()
-            .map(|a| a.to_json(&sensitive_env))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let policy_approvers_json = encode_approvers(policy_source, &override_eval.policy_approvers);
+    let test_approvers_json =
+        encode_approvers(test_source, &override_eval.test_reduction_approvers);
     let mut overrides_json = json!({
         "policy_change": {
             "allowed": effective_allow_policy_change,
@@ -1368,7 +1372,23 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
             .take(20)
             .cloned()
             .collect();
-        overrides_json["rejected_reviews"] = json!(capped);
+        let opt_str = |s: &Option<String>| s.clone().map_or(Value::Null, Value::String);
+        if let Some(m) = overrides_json.as_object_mut() {
+            m.insert("rejected_reviews".into(), Value::Array(capped));
+            m.insert(
+                "head_commit_at".into(),
+                opt_str(&override_eval.head_commit_at),
+            );
+            m.insert("diff_sha256".into(), opt_str(&override_eval.diff_sha256));
+            m.insert(
+                "base_policy_sha256".into(),
+                opt_str(&override_eval.base_policy_sha256),
+            );
+            m.insert(
+                "causal_order_verified".into(),
+                Value::Bool(override_eval.causal_order_verified),
+            );
+        }
     }
 
     let mut audit = json!({
@@ -2213,7 +2233,6 @@ fn parse_base_policy(value: &Value) -> Result<BasePolicy> {
     })
 }
 
-#[derive(Debug, Clone)]
 struct OverrideApprover {
     reviewer: String,
     review_id: Option<u64>,
@@ -2221,10 +2240,13 @@ struct OverrideApprover {
     submitted_at: Option<String>,
     reason: Option<String>,
     self_approved: bool,
+    causal_order_verified: bool,
+    diff_sha256_bound: bool,
+    policy_sha256_bound: bool,
 }
 
 impl OverrideApprover {
-    fn to_json(&self, sensitive_env: &[String]) -> Value {
+    fn to_json(&self, sensitive_env: &[String], head_commit_at: Option<&str>) -> Value {
         let redacted_reason = self
             .reason
             .as_deref()
@@ -2236,11 +2258,15 @@ impl OverrideApprover {
             "submitted_at": self.submitted_at,
             "reason": redacted_reason,
             "self_approved": self.self_approved,
+            "causal_order_verified": self.causal_order_verified,
+            "head_commit_at": head_commit_at,
+            "diff_sha256_bound": self.diff_sha256_bound,
+            "policy_sha256_bound": self.policy_sha256_bound,
         })
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct OverrideEval {
     evidence_supplied: bool,
     policy_change_allowed: bool,
@@ -2250,6 +2276,10 @@ struct OverrideEval {
     rejected_reviews: Vec<Value>,
     policy_hint_token: Option<String>,
     test_reduction_hint_token: Option<String>,
+    head_commit_at: Option<String>,
+    diff_sha256: Option<String>,
+    base_policy_sha256: Option<String>,
+    causal_order_verified: bool,
 }
 
 fn override_authority_note(source: &str) -> Value {
@@ -2356,9 +2386,87 @@ struct ReviewerOverrideGrants {
     test: Option<OverrideApprover>,
 }
 
+struct OverrideCausalContext<'a> {
+    head_sha: &'a str,
+    head_commit_at_secs: i64,
+    head_commit_at: &'a str,
+    base_policy_sha256: &'a str,
+    diff_sha256: &'a str,
+}
+
+fn git_commit_timestamp_secs(root: &Path, commit_sha: &str) -> Result<i64> {
+    let out = run_git(root, &["show", "-s", "--format=%ct", commit_sha])?;
+    if !out.status.success() {
+        return store::fail(
+            1,
+            format!(
+                "unable to resolve committer timestamp for {commit_sha}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        );
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    raw.parse::<i64>().map_err(|_| {
+        Error(
+            1,
+            format!("invalid committer timestamp for {commit_sha}: '{raw}'"),
+        )
+    })
+}
+
+fn digest_binding_matches(raw: &str, expected_hex: &str) -> bool {
+    let clean = raw.trim().as_bytes();
+    (16..=64).contains(&clean.len())
+        && clean.iter().all(u8::is_ascii_hexdigit)
+        && expected_hex.len() >= clean.len()
+        && expected_hex.as_bytes()[..clean.len()].eq_ignore_ascii_case(clean)
+}
+
+fn check_body_digest_bindings(body: &str, prefix: &str, expected_hex: &str) -> Option<bool> {
+    let mut saw_binding = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('>') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(prefix) {
+            saw_binding = true;
+            let token = rest.split_whitespace().next().unwrap_or("").trim();
+            if !digest_binding_matches(token, expected_hex) {
+                return Some(false);
+            }
+        }
+    }
+    saw_binding.then_some(true)
+}
+
+fn check_optional_digest_field(obj: &Value, field: &str, expected_hex: &str) -> Option<bool> {
+    match obj.get(field) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(digest_binding_matches(s, expected_hex)),
+        Some(_) => Some(false),
+    }
+}
+
+fn check_review_digest(
+    r: &Value,
+    body: &str,
+    field: &str,
+    prefix: &str,
+    expected: &str,
+    top: Option<bool>,
+) -> std::result::Result<bool, ()> {
+    let rev = check_optional_digest_field(r, field, expected);
+    let tag = check_body_digest_bindings(body, prefix, expected);
+    if rev == Some(false) || tag == Some(false) {
+        return Err(());
+    }
+    Ok(top == Some(true) || rev == Some(true) || tag == Some(true))
+}
+
 fn evaluate_override_evidence(
     path: &Path,
-    head_sha: &str,
+    ctx: &OverrideCausalContext<'_>,
     policy: &BasePolicy,
 ) -> Result<OverrideEval> {
     let mut eval = OverrideEval {
@@ -2373,6 +2481,9 @@ fn evaluate_override_evidence(
             .as_ref()
             .filter(|o| !o.maintainers.is_empty())
             .map(|o| o.allow_test_reduction_token.clone()),
+        head_commit_at: Some(ctx.head_commit_at.to_owned()),
+        diff_sha256: Some(ctx.diff_sha256.to_owned()),
+        base_policy_sha256: Some(ctx.base_policy_sha256.to_owned()),
         ..Default::default()
     };
 
@@ -2395,13 +2506,32 @@ fn evaluate_override_evidence(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if !is_hex_sha(ev_head_sha, true) || !ev_head_sha.eq_ignore_ascii_case(head_sha) {
+    if !is_hex_sha(ev_head_sha, true) || !ev_head_sha.eq_ignore_ascii_case(ctx.head_sha) {
         eval.rejected_reviews.push(json!({
             "reason": "head_sha_mismatch",
-            "expected": head_sha,
+            "expected": ctx.head_sha,
             "got": ev_head_sha,
         }));
         return Ok(eval);
+    }
+    let top_diff_binding = check_optional_digest_field(&doc, "diff_sha256", ctx.diff_sha256);
+    let top_policy_binding =
+        check_optional_digest_field(&doc, "policy_sha256", ctx.base_policy_sha256);
+    for (binding, reason, expected) in [
+        (top_diff_binding, "diff_digest_mismatch", ctx.diff_sha256),
+        (
+            top_policy_binding,
+            "policy_digest_mismatch",
+            ctx.base_policy_sha256,
+        ),
+    ] {
+        if binding == Some(false) {
+            eval.rejected_reviews.push(json!({
+                "reason": reason,
+                "expected": expected,
+            }));
+            return Ok(eval);
+        }
     }
 
     let Some(cfg) = policy
@@ -2458,7 +2588,7 @@ fn evaluate_override_evidence(
         let test_tok = parse_override_token_reason(body, &cfg.allow_test_reduction_token);
         let has_any_token = policy_tok.is_some() || test_tok.is_some();
 
-        if !is_hex_sha(commit_id, true) || !commit_id.eq_ignore_ascii_case(head_sha) {
+        if !is_hex_sha(commit_id, true) || !commit_id.eq_ignore_ascii_case(ctx.head_sha) {
             if has_any_token {
                 push_rejected_review(
                     &mut eval,
@@ -2527,26 +2657,86 @@ fn evaluate_override_evidence(
             continue;
         }
 
+        let Some(submitted_ns) = submitted_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(store::parse_rfc3339_unix_nanos)
+        else {
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "missing_review_timestamp",
+            );
+            continue;
+        };
+        let submitted_secs = submitted_ns.div_euclid(1_000_000_000) as i64;
+        if submitted_secs < ctx.head_commit_at_secs {
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "review_precedes_head_commit",
+            );
+            continue;
+        }
+
+        let Ok(diff_sha256_bound) = check_review_digest(
+            r,
+            body,
+            "diff_sha256",
+            "diff_sha256:",
+            ctx.diff_sha256,
+            top_diff_binding,
+        ) else {
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "diff_digest_mismatch",
+            );
+            continue;
+        };
+        let Ok(policy_sha256_bound) = check_review_digest(
+            r,
+            body,
+            "policy_sha256",
+            "policy_sha256:",
+            ctx.base_policy_sha256,
+            top_policy_binding,
+        ) else {
+            push_rejected_review(
+                &mut eval,
+                &reviewer,
+                review_id,
+                commit_id,
+                "policy_digest_mismatch",
+            );
+            continue;
+        };
+
+        let commit_lc = commit_id.to_ascii_lowercase();
+        let make_approver = |reason| OverrideApprover {
+            reviewer: reviewer.clone(),
+            review_id,
+            commit_id: commit_lc.clone(),
+            submitted_at: submitted_at.clone(),
+            reason,
+            self_approved,
+            causal_order_verified: true,
+            diff_sha256_bound,
+            policy_sha256_bound,
+        };
         let entry = per_reviewer.entry(reviewer.clone()).or_default();
         if let Some(reason) = policy_tok {
-            entry.policy = Some(OverrideApprover {
-                reviewer: reviewer.clone(),
-                review_id,
-                commit_id: commit_id.to_ascii_lowercase(),
-                submitted_at: submitted_at.clone(),
-                reason,
-                self_approved,
-            });
+            entry.policy = Some(make_approver(reason));
         }
         if let Some(reason) = test_tok {
-            entry.test = Some(OverrideApprover {
-                reviewer,
-                review_id,
-                commit_id: commit_id.to_ascii_lowercase(),
-                submitted_at,
-                reason,
-                self_approved,
-            });
+            entry.test = Some(make_approver(reason));
         }
     }
 
@@ -2561,6 +2751,13 @@ fn evaluate_override_evidence(
 
     eval.policy_change_allowed = eval.policy_approvers.len() >= cfg.min_approvals;
     eval.test_reduction_allowed = eval.test_reduction_approvers.len() >= cfg.min_approvals;
+    eval.causal_order_verified = (!eval.policy_approvers.is_empty()
+        || !eval.test_reduction_approvers.is_empty())
+        && eval
+            .policy_approvers
+            .iter()
+            .chain(eval.test_reduction_approvers.iter())
+            .all(|a| a.causal_order_verified);
     Ok(eval)
 }
 
@@ -5826,6 +6023,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                         "reviewer": "alice",
                         "state": "APPROVED",
                         "commit_id": head_sha,
+                        "submitted_at": store::now(),
                         "body": "kineti:allow-policy-change: initial"
                     },
                     {
@@ -5833,6 +6031,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                         "reviewer": "alice",
                         "state": revoke_state,
                         "commit_id": head_sha,
+                        "submitted_at": store::now(),
                         "body": "wait, hold on"
                     }
                 ]),
@@ -5866,7 +6065,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                 "reviewer": "Alice",
                 "state": "APPROVED",
                 "commit_id": head_sha,
-                "submitted_at": "2026-12-10T10:00:00Z",
+                "submitted_at": store::now(),
                 "body": "Looks good\nkineti:allow-policy-change: upgrade pytest options\n"
             }]),
         );
@@ -5963,6 +6162,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                 "reviewer": "alice",
                 "state": "APPROVED",
                 "commit_id": drop_head,
+                "submitted_at": store::now(),
                 "body": "kineti:allow-test-reduction: obsolete test removed"
             }]),
         );
@@ -5996,6 +6196,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                     "reviewer": "alice",
                     "state": "APPROVED",
                     "commit_id": drop_head,
+                    "submitted_at": store::now(),
                     "body": "kineti:allow-test-reduction: obsolete test removed"
                 },
                 {
@@ -6003,6 +6204,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                     "reviewer": "bob",
                     "state": "APPROVED",
                     "commit_id": drop_head,
+                    "submitted_at": store::now(),
                     "body": "kineti:allow-test-reduction: second maintainer sign-off"
                 }
             ]),
@@ -6085,6 +6287,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                     "reviewer": "alice",
                     "state": "APPROVED",
                     "commit_id": skip_head,
+                    "submitted_at": store::now(),
                     "body": "kineti:allow-policy-change\nkineti:allow-test-reduction"
                 },
                 {
@@ -6092,6 +6295,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                     "reviewer": "bob",
                     "state": "APPROVED",
                     "commit_id": skip_head,
+                    "submitted_at": store::now(),
                     "body": "kineti:allow-policy-change\nkineti:allow-test-reduction"
                 }
             ]),
@@ -6223,6 +6427,7 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
                 "reviewer": "alice",
                 "state": "APPROVED",
                 "commit_id": policy_head,
+                "submitted_at": store::now(),
                 "body": "kineti:allow-policy-change: approved with -- linear:extension test"
             }]),
         );
@@ -6589,5 +6794,257 @@ diff --git a/src/test/java/com/example/AuthTest.java b/src/test/java/com/example
         .unwrap();
         assert!(blk.blocked);
         assert!(!fx.join("baseline-blocked.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_scoped_overrides_enforce_causal_timestamp_and_exact_diff_policy_digests() {
+        let fx = Fixture::new();
+        let ext = Fixture::new();
+        fx.git(&["init", "-b", "main"]);
+        fx.write(".gitignore", ".kineti/*\n!.kineti/gate.json\n");
+        fx.write("pytest.ini", "[pytest]\ntestpaths = tests\n");
+        fx.write(
+            "tests/test_app.py",
+            "def test_one():\n    assert True\ndef test_two():\n    assert True\n",
+        );
+        let base_policy_json = json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": { "unit": ["/bin/sh", "-c", "printf '2 passed in 0.01s\\n'"] },
+            "parsers": { "unit": "pytest" },
+            "required_tests": ["tests/test_app.py"],
+            "protected_paths": [".kineti/gate.json", "pytest.ini"],
+            "max_deleted_tests": 0,
+            "overrides": {
+                "maintainers": ["alice"],
+                "allow_self_approval": false,
+                "min_approvals": 1
+            }
+        })
+        .to_string();
+        fx.write(".kineti/gate.json", &base_policy_json);
+        let base_sha = fx.commit("base");
+        let (_, base_policy_sha, _) = load_base_policy(&fx.0, &base_sha).unwrap();
+        store::write(
+            &fx.0.join(".kineti/state.json"),
+            &json!({"version":1,"root_goal":"Causal override test","stage":1,"gates":{"spec":"pending","security":"pending"}}),
+        )
+        .unwrap();
+
+        fx.git(&["checkout", "-b", "pr-causal"]);
+        fx.write("pytest.ini", "[pytest]\ntestpaths = tests\naddopts = -q\n");
+        let head_sha = fx.commit("modify pytest.ini");
+        let pr_diff = git_diff_unified_zero(&fx.0, &base_sha, &head_sha).unwrap();
+        let pr_diff_sha = digest(pr_diff.as_bytes());
+
+        // 1. Missing submitted_at fails closed.
+        let missing_ts = write_override_evidence(
+            &ext,
+            "missing-ts.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 1,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "body": "kineti:allow-policy-change: missing ts"
+            }]),
+        );
+        let missing_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(missing_ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(missing_out.blocked);
+        assert_eq!(
+            missing_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "missing_review_timestamp"
+        );
+        assert_eq!(
+            missing_out.audit["overrides"]["causal_order_verified"],
+            false
+        );
+
+        // 2. Malformed submitted_at fails closed.
+        let bad_ts = write_override_evidence(
+            &ext,
+            "bad-ts.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 2,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": "not-a-timestamp",
+                "body": "kineti:allow-policy-change: bad ts"
+            }]),
+        );
+        let bad_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(bad_ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(bad_out.blocked);
+        assert_eq!(
+            bad_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "missing_review_timestamp"
+        );
+
+        // 3. Pre-commit submitted_at fails closed.
+        let pre_ts = write_override_evidence(
+            &ext,
+            "pre-commit-ts.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 3,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": "2020-01-01T00:00:00Z",
+                "body": "kineti:allow-policy-change: backdated approval"
+            }]),
+        );
+        let pre_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(pre_ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pre_out.blocked);
+        assert_eq!(
+            pre_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "review_precedes_head_commit"
+        );
+
+        // 4. Mismatched diff_sha256 binding fails closed.
+        let wrong_diff = write_override_evidence(
+            &ext,
+            "wrong-diff.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 4,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": store::now(),
+                "body": "kineti:allow-policy-change: wrong diff\ndiff_sha256:0000000000000000\n"
+            }]),
+        );
+        let wrong_diff_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(wrong_diff),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(wrong_diff_out.blocked);
+        assert_eq!(
+            wrong_diff_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "diff_digest_mismatch"
+        );
+
+        // 5. Mismatched policy_sha256 binding fails closed.
+        let wrong_policy = write_override_evidence(
+            &ext,
+            "wrong-policy.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 5,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": store::now(),
+                "body": "kineti:allow-policy-change: wrong policy\npolicy_sha256:deadbeefdeadbeef\n"
+            }]),
+        );
+        let wrong_policy_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha.clone(),
+                head_ref: head_sha.clone(),
+                run_checks: true,
+                override_evidence_path: Some(wrong_policy),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(wrong_policy_out.blocked);
+        assert_eq!(
+            wrong_policy_out.audit["overrides"]["rejected_reviews"][0]["reason"],
+            "policy_digest_mismatch"
+        );
+
+        // 6. Valid post-commit submitted_at + matching diff_sha256 and policy_sha256 passes and records bindings.
+        let valid_bound = write_override_evidence(
+            &ext,
+            "valid-bound.json",
+            &head_sha,
+            "dev",
+            json!([{
+                "id": 6,
+                "reviewer": "alice",
+                "state": "APPROVED",
+                "commit_id": head_sha,
+                "submitted_at": store::now(),
+                "body": format!(
+                    "kineti:allow-policy-change: exact byte approval\ndiff_sha256:{}\npolicy_sha256:{}\n",
+                    &pr_diff_sha[..16],
+                    &base_policy_sha[..16]
+                )
+            }]),
+        );
+        let valid_out = run_detailed(
+            &fx.0,
+            PrCheckOpts {
+                base_ref: base_sha,
+                head_ref: head_sha,
+                run_checks: true,
+                override_evidence_path: Some(valid_bound),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!valid_out.blocked, "{}", valid_out.summary_md);
+        assert_eq!(valid_out.audit["overrides"]["causal_order_verified"], true);
+        assert_eq!(valid_out.audit["overrides"]["diff_sha256"], pr_diff_sha);
+        assert_eq!(
+            valid_out.audit["overrides"]["base_policy_sha256"],
+            base_policy_sha
+        );
+        let approver = &valid_out.audit["overrides"]["policy_change"]["approvers"][0];
+        assert_eq!(approver["causal_order_verified"], true);
+        assert_eq!(approver["diff_sha256_bound"], true);
+        assert_eq!(approver["policy_sha256_bound"], true);
+        assert!(verify_audit(
+            &valid_out.audit,
+            valid_out.audit["issuer_key"].as_str().unwrap()
+        ));
     }
 }

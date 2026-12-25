@@ -169,25 +169,31 @@ pub(crate) fn parse_rfc3339_unix_nanos(s: &str) -> Option<i128> {
     Some(i128::from(secs) * 1_000_000_000 + nanos)
 }
 
-/// UTC timestamp independent of the local timezone.
-pub fn now() -> String {
-    let total_ns = now_unix_nanos();
-    let secs = total_ns.div_euclid(1_000_000_000) as i64;
-    let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
+/// Format UTC Unix seconds as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn format_unix_secs_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     let hour = tod / 3600;
     let min = (tod % 3600) / 60;
     let sec = tod % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// UTC timestamp independent of the local timezone.
+pub fn now() -> String {
+    let total_ns = now_unix_nanos();
+    let secs = total_ns.div_euclid(1_000_000_000) as i64;
+    let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
+    let base = format_unix_secs_rfc3339(secs);
     if nanos == 0 {
-        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+        base
     } else {
         let mut frac = format!("{nanos:09}");
         while frac.ends_with('0') {
             frac.pop();
         }
-        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
+        format!("{}.{frac}Z", &base[..base.len() - 1])
     }
 }
 /// Fill `dst` from the OS CSPRNG without opening `/dev/urandom` on Linux/macOS.
