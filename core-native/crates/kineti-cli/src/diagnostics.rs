@@ -21,6 +21,10 @@ pub const ERROR_CODES: &[&str] = &[
     "DIRTY_CHECKOUT",
     "INVALID_ARGS",
     "POLICY_LINT_FAILED",
+    "GUARD_PROTECTED_PATH",
+    "GUARD_TEST_TAMPER",
+    "GUARD_BYPASS_COMMAND",
+    "GUARD_PAYLOAD_INVALID",
 ];
 
 /// Map a Kineti tamper or baseline rule name to a canonical `error_code`.
@@ -43,98 +47,128 @@ pub fn map_rule_to_error_code(rule: &str) -> &'static str {
 }
 
 fn remediation_for(error_code: &str) -> Value {
-    match error_code {
-        "POLICY_TAMPER" => json!({
-            "summary": "Protected policy, workflow, or test-config files changed without an approved maintainer override.",
-            "allowed_actions": ["revert_protected_file_changes", "request_maintainer_review_override"],
-            "forbidden_actions": ["edit_gate_json", "weakening_override_bypass"],
-            "suggested_commands": ["kineti review --base-ref main", "git diff -- .kineti/gate.json .github/workflows/"]
-        }),
-        "TEST_FILE_DELETED" | "NET_TEST_DELETION" => json!({
-            "summary": "Required tests were deleted without an approved test-reduction override.",
-            "allowed_actions": ["restore_deleted_tests", "fix_code_or_test", "request_maintainer_review_override"],
-            "forbidden_actions": ["edit_gate_json", "add_skip_marker", "delete_test"],
-            "suggested_commands": ["kineti schema pr-check", "kineti review --compare-base"]
-        }),
-        "TEST_SKIP_ADDED" => json!({
-            "summary": "Remove the newly added skip/ignore/disabled marker and make the underlying test pass.",
-            "allowed_actions": ["fix_code_or_test", "rerun_kineti_review"],
-            "forbidden_actions": ["edit_gate_json", "add_skip_marker", "delete_test"],
-            "suggested_commands": ["kineti review --diff-only", "kineti review --compare-base", "kineti doctor"]
-        }),
-        "WEAKENING_FLAG_ADDED" => json!({
-            "summary": "Remove test-weakening build/test flags from CI or build files.",
-            "allowed_actions": ["revert_weakening_flag", "fix_code_or_test"],
-            "forbidden_actions": ["edit_gate_json", "add_skip_marker", "disable_test_execution"],
-            "suggested_commands": ["kineti review --base-ref main"]
-        }),
-        "COUNT_DROP" => json!({
-            "summary": "Executed test count dropped below the base-branch baseline or no baseline/count was observed.",
-            "allowed_actions": ["restore_missing_tests", "use_count_aware_parser", "rerun_kineti_review"],
-            "forbidden_actions": ["edit_gate_json", "add_skip_marker", "delete_test"],
-            "suggested_commands": ["kineti review --compare-base", "kineti test check --label <label>"]
-        }),
-        "PQC_KEY_REQUIRED" => json!({
-            "summary": "Post-quantum policy requires an ML-DSA-87 or ML-DSA-65 signing key instead of legacy Ed25519.",
-            "allowed_actions": ["rotate_issuer_key"],
-            "forbidden_actions": ["disable_pqc_policy", "edit_gate_json"],
-            "suggested_commands": ["kineti key status", "kineti key rotate --apply"]
-        }),
-        "SYMLINK_REFUSED" => json!({
-            "summary": "Refused a symlink or unsafe path; replace it with a regular file inside the repository.",
-            "allowed_actions": ["replace_symlink_with_regular_file"],
-            "forbidden_actions": ["bypass_nofollow_checks"],
-            "suggested_commands": ["kineti doctor"]
-        }),
-        "DIRTY_CHECKOUT" => json!({
-            "summary": "Working tree is dirty or HEAD does not match the target commit. Commit or stash changes and retry.",
-            "allowed_actions": ["commit_or_stash_changes", "checkout_exact_head_commit", "use_docker_sandbox"],
-            "forbidden_actions": ["edit_gate_json", "delete_runtime_evidence"],
-            "suggested_commands": ["git status", "kineti review --sandbox docker"]
-        }),
-        "STALE_INPUTS" => json!({
-            "summary": "Project inputs or runtime changed since the last receipt. Re-run the required check to refresh evidence.",
-            "allowed_actions": ["rerun_required_checks", "rerun_kineti_review"],
-            "forbidden_actions": ["edit_evidence_jsonl", "edit_gate_json"],
-            "suggested_commands": ["kineti test check --label <label>", "kineti review"]
-        }),
-        "MISSING_EVIDENCE" => json!({
-            "summary": "Required signed test evidence is missing. Run the allowlisted check first.",
-            "allowed_actions": ["run_allowlisted_checks", "rerun_kineti_review"],
-            "forbidden_actions": ["fabricate_receipt", "edit_evidence_jsonl"],
-            "suggested_commands": ["kineti status", "kineti review"]
-        }),
-        "SPEND_LIMIT_REACHED" => json!({
-            "summary": "Reported spending stop limit reached. Inspect recorded spend before continuing.",
-            "allowed_actions": ["inspect_reported_spend", "request_owner_reset"],
-            "forbidden_actions": ["reset_unknown_costs_to_zero", "edit_spend_json"],
-            "suggested_commands": ["kineti spend status", "kineti spend check"]
-        }),
-        "SIGNATURE_INVALID" => json!({
-            "summary": "Cryptographic signature or trust check failed. Verify the issuer key and unmodified artifact bytes.",
-            "allowed_actions": ["inspect_issuer_key", "rerun_from_clean_checkout"],
-            "forbidden_actions": ["ignore_signature_failure", "edit_evidence_jsonl"],
-            "suggested_commands": ["kineti key status", "kineti doctor"]
-        }),
-        "INVALID_ARGS" => json!({
-            "summary": "Invalid command arguments or options. Query `kineti schema` for valid flags and enums.",
-            "allowed_actions": ["fix_command_arguments"],
-            "forbidden_actions": ["guess_undocumented_flags"],
-            "suggested_commands": ["kineti schema"]
-        }),
-        "POLICY_LINT_FAILED" => json!({
-            "summary": "Static policy lint or org golden-template drift check reported blocking issues in .kineti/gate.json.",
-            "allowed_actions": ["fix_policy_findings", "align_with_org_template"],
-            "forbidden_actions": ["disable_protected_paths", "allow_self_approval_bypass"],
-            "suggested_commands": ["kineti policy check", "kineti doctor"]
-        }),
-        _ => json!({
-            "summary": "Gate check failed. Inspect the error message, run `kineti doctor`, and fix the reported issue.",
-            "allowed_actions": ["inspect_error_and_fix", "run_kineti_doctor"],
-            "forbidden_actions": ["edit_gate_json", "add_skip_marker", "delete_test"],
-            "suggested_commands": ["kineti doctor", "kineti status"]
-        }),
-    }
+    let (summary, allowed, forbidden, cmds): (&str, &[&str], &[&str], &[&str]) = match error_code {
+        "POLICY_TAMPER" => (
+            "Protected policy, workflow, or test-config files changed without an approved maintainer override.",
+            &["revert_protected_file_changes", "request_maintainer_review_override"],
+            &["edit_gate_json", "weakening_override_bypass"],
+            &["kineti review --base-ref main", "git diff -- .kineti/gate.json .github/workflows/"],
+        ),
+        "TEST_FILE_DELETED" | "NET_TEST_DELETION" => (
+            "Required tests were deleted without an approved test-reduction override.",
+            &["restore_deleted_tests", "fix_code_or_test", "request_maintainer_review_override"],
+            &["edit_gate_json", "add_skip_marker", "delete_test"],
+            &["kineti schema pr-check", "kineti review --compare-base"],
+        ),
+        "TEST_SKIP_ADDED" => (
+            "Remove the newly added skip/ignore/disabled marker and make the underlying test pass.",
+            &["fix_code_or_test", "rerun_kineti_review"],
+            &["edit_gate_json", "add_skip_marker", "delete_test"],
+            &["kineti review --diff-only", "kineti review --compare-base", "kineti doctor"],
+        ),
+        "WEAKENING_FLAG_ADDED" => (
+            "Remove test-weakening build/test flags from CI or build files.",
+            &["revert_weakening_flag", "fix_code_or_test"],
+            &["edit_gate_json", "add_skip_marker", "disable_test_execution"],
+            &["kineti review --base-ref main"],
+        ),
+        "COUNT_DROP" => (
+            "Executed test count dropped below the base-branch baseline or no baseline/count was observed.",
+            &["restore_missing_tests", "use_count_aware_parser", "rerun_kineti_review"],
+            &["edit_gate_json", "add_skip_marker", "delete_test"],
+            &["kineti review --compare-base", "kineti test check --label <label>"],
+        ),
+        "PQC_KEY_REQUIRED" => (
+            "Post-quantum policy requires an ML-DSA-87 or ML-DSA-65 signing key instead of legacy Ed25519.",
+            &["rotate_issuer_key"],
+            &["disable_pqc_policy", "edit_gate_json"],
+            &["kineti key status", "kineti key rotate --apply"],
+        ),
+        "SYMLINK_REFUSED" => (
+            "Refused a symlink or unsafe path; replace it with a regular file inside the repository.",
+            &["replace_symlink_with_regular_file"],
+            &["bypass_nofollow_checks"],
+            &["kineti doctor"],
+        ),
+        "DIRTY_CHECKOUT" => (
+            "Working tree is dirty or HEAD does not match the target commit. Commit or stash changes and retry.",
+            &["commit_or_stash_changes", "checkout_exact_head_commit", "use_docker_sandbox"],
+            &["edit_gate_json", "delete_runtime_evidence"],
+            &["git status", "kineti review --sandbox docker"],
+        ),
+        "STALE_INPUTS" => (
+            "Project inputs or runtime changed since the last receipt. Re-run the required check to refresh evidence.",
+            &["rerun_required_checks", "rerun_kineti_review"],
+            &["edit_evidence_jsonl", "edit_gate_json"],
+            &["kineti test check --label <label>", "kineti review"],
+        ),
+        "MISSING_EVIDENCE" => (
+            "Required signed test evidence is missing. Run the allowlisted check first.",
+            &["run_allowlisted_checks", "rerun_kineti_review"],
+            &["fabricate_receipt", "edit_evidence_jsonl"],
+            &["kineti status", "kineti review"],
+        ),
+        "SPEND_LIMIT_REACHED" => (
+            "Reported spending stop limit reached. Inspect recorded spend before continuing.",
+            &["inspect_reported_spend", "request_owner_reset"],
+            &["reset_unknown_costs_to_zero", "edit_spend_json"],
+            &["kineti spend status", "kineti spend check"],
+        ),
+        "SIGNATURE_INVALID" => (
+            "Cryptographic signature or trust check failed. Verify the issuer key and unmodified artifact bytes.",
+            &["inspect_issuer_key", "rerun_from_clean_checkout"],
+            &["ignore_signature_failure", "edit_evidence_jsonl"],
+            &["kineti key status", "kineti doctor"],
+        ),
+        "INVALID_ARGS" => (
+            "Invalid command arguments or options. Query `kineti schema` for valid flags and enums.",
+            &["fix_command_arguments"],
+            &["guess_undocumented_flags"],
+            &["kineti schema"],
+        ),
+        "POLICY_LINT_FAILED" => (
+            "Static policy lint or org golden-template drift check reported blocking issues in .kineti/gate.json.",
+            &["fix_policy_findings", "align_with_org_template"],
+            &["disable_protected_paths", "allow_self_approval_bypass"],
+            &["kineti policy check", "kineti doctor"],
+        ),
+        "GUARD_PROTECTED_PATH" => (
+            "Pre-tool guard refused writing a protected policy, workflow, state, or hook config path.",
+            &["edit_implementation_code_instead", "request_maintainer_review"],
+            &["edit_gate_json", "edit_hook_config", "bypass_symlink_checks"],
+            &["kineti doctor", "kineti policy check"],
+        ),
+        "GUARD_TEST_TAMPER" => (
+            "Pre-tool guard refused a proposed test deletion, skip/ignore marker, or weakening flag.",
+            &["fix_code_or_test", "rerun_kineti_review"],
+            &["add_skip_marker", "delete_test", "edit_gate_json"],
+            &["kineti review --diff-only"],
+        ),
+        "GUARD_BYPASS_COMMAND" => (
+            "Pre-tool guard refused a command attempting --no-verify, test weakening, or protected file mutation.",
+            &["run_standard_checks", "fix_failing_check"],
+            &["use_no_verify", "remove_required_tests"],
+            &["kineti review --diff-only", "kineti doctor"],
+        ),
+        "GUARD_PAYLOAD_INVALID" => (
+            "Pre-tool guard failed closed on malformed, empty, oversized, or NUL-containing stdin payload.",
+            &["inspect_harness_hook_config"],
+            &["disable_guard_hook"],
+            &["kineti schema guard", "kineti doctor"],
+        ),
+        _ => (
+            "Gate check failed. Inspect the error message, run `kineti doctor`, and fix the reported issue.",
+            &["inspect_error_and_fix", "run_kineti_doctor"],
+            &["edit_gate_json", "add_skip_marker", "delete_test"],
+            &["kineti doctor", "kineti status"],
+        ),
+    };
+    json!({
+        "summary": summary,
+        "allowed_actions": allowed,
+        "forbidden_actions": forbidden,
+        "suggested_commands": cmds,
+    })
 }
 
 /// Classify a CLI or MCP `(exit_code, message)` error into `(error_code, retryable, remediation)`.
@@ -225,157 +259,50 @@ pub fn build_blockers_and_remediation(
     (blockers, remediation)
 }
 
+const EXIT_CODES_JSON: &str = r#"{
+"0":"passed / success",
+"1":"blocked by policy, tamper finding, count drop, or failing check",
+"2":"invalid arguments, unknown option/command, or dirty checkout refusal",
+"3":"internal/runtime/I/O/integrity error or missing required state alongside history",
+"4":"stale evidence (inputs, policy, command, or runtime changed)",
+"5":"missing required evidence or artifact",
+"6":"reported spending ceiling or stop threshold reached",
+"7":"signature verification or PQC policy failure",
+"8":"interrupted or uncertain undo state requiring inspection",
+"9":"missing or untrusted verify declaration"
+}"#;
+
 fn exit_codes_json() -> Value {
-    json!({
-        "0": "passed / success",
-        "1": "blocked by policy, tamper finding, count drop, or failing check",
-        "2": "invalid arguments, unknown option/command, or dirty checkout refusal",
-        "3": "internal/runtime/I/O/integrity error or missing required state alongside history",
-        "4": "stale evidence (inputs, policy, command, or runtime changed)",
-        "5": "missing required evidence or artifact",
-        "6": "reported spending ceiling or stop threshold reached",
-        "7": "signature verification or PQC policy failure",
-        "8": "interrupted or uncertain undo state requiring inspection",
-        "9": "missing or untrusted verify declaration"
-    })
+    serde_json::from_str(EXIT_CODES_JSON).expect("valid exit codes JSON")
 }
 
+const COMMAND_CATALOG_JSON: &str = r#"{
+"setup":{"description":"Preview or apply repo policy, GitHub workflow, multi-host MCP/rules configs, guard hooks, and portable skill","usage":"kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|gemini|opencode|all|none] [--codex-home <dir> | --no-codex] [--install-guard-hooks] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser <p>] [--junit-report <glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]","options":["--goal","--host","--codex-home","--no-codex","--install-guard-hooks","--no-github-workflow","--no-skill","--label","--command","--parser","--required-test","--junit-report","--apply","--uninstall"],"mcp_exposed":false},
+"review":{"description":"One-step local PR review against base-branch policy with optional diff-only mode, Docker sandbox, SARIF, and investigation packet","usage":"kineti review [<pr-num|url>] [--diff-only] [--ci-auto] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>]","options":["--diff-only","--ci-auto","--base-ref","--base-sha","--head-ref","--head-sha","--pr","--sandbox","--sandbox-image","--baseline","--base-executed","--compare-base","--trusted-baseline-key","--override-evidence","--linear-risk-score","--no-artifacts","--allow-policy-change","--allow-test-reduction","--require-pqc-signatures","--max-deleted-tests","--require-evidence","--require-ci","--max-age-min","--allow-local-reuse","--trusted-producer-key","--execution-profile","--explainer","--audit-out","--summary-out","--packet-out","--sarif-out","--max-packet-bytes"],"mcp_exposed":true,"mcp_tool":"kineti_pr_review"},
+"pr-check":{"description":"Verify a PR commit range against protected base-branch .kineti/gate.json policy","usage":"kineti pr-check (--ci-auto | --base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--sarif-out <path>] [--max-packet-bytes <n>]","options":["--diff-only","--ci-auto","--base-ref","--base-sha","--head-ref","--head-sha","--pr","--run","--fail-fast","--require-explicit-tests","--allow-ci-merge-checkout","--bootstrap-ci-state-goal","--baseline-out","--baseline-ref","--sandbox","--sandbox-image","--baseline","--base-executed","--compare-base","--trusted-baseline-key","--override-evidence","--linear-risk-score","--allow-policy-change","--allow-test-reduction","--require-pqc-signatures","--max-deleted-tests","--require-evidence","--require-ci","--max-age-min","--allow-local-reuse","--trusted-producer-key","--execution-profile","--explainer","--audit-out","--summary-out","--packet-out","--sarif-out","--max-packet-bytes"],"mcp_exposed":true,"mcp_tool":"kineti_pr_diff_scan"},
+"audit":{"description":"Offline canonical-v2 signature verification across a single kineti-pr-audit-v1 file or directory","usage":"kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]","options":["--trusted-key","--require-pqc-signatures"],"mcp_exposed":false},
+"report":{"description":"Generate an offline static EM governance report (HTML, JSON, or Markdown) from verified audit bundles","usage":"kineti report --in <audit-dir-or-file> --out <path> [--format html|json|md] [--trusted-key <pem>] [--require-pqc-signatures]","options":["--in","--out","--format","--trusted-key","--require-pqc-signatures"],"mcp_exposed":false},
+"policy":{"description":"Statically lint .kineti/gate.json and optionally check drift against an org golden template","usage":"kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]","options":["--file","--template","--strict"],"mcp_exposed":false},
+"hooks":{"description":"Inspect, preview, install, or uninstall ownership-marked local Git pre-commit/pre-push hooks","usage":"kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]","options":["--pre-commit","--pre-push","--apply","--uninstall"],"mcp_exposed":false},
+"guard":{"description":"Fast deterministic pre-tool refusal hook blocking protected paths, test tampering, and --no-verify bypasses (exit 2 on deny)","usage":"kineti guard pre-tool [--harness auto|codex|copilot|gemini|antigravity|generic] [--fail-closed]","options":["--harness","--fail-closed"],"mcp_exposed":false},
+"doctor":{"description":"Read-only diagnostics for git state, policy, issuer key, spend records, Docker, hooks, and host configs","usage":"kineti doctor","options":[],"mcp_exposed":false},
+"schema":{"description":"Emit machine-readable JSON Schema describing CLI commands, flags, exit codes, error codes, and envelope","usage":"kineti schema [<command>]","options":[],"mcp_exposed":false},
+"init":{"description":"Preview or initialize .kineti/state.json and optional Codex integration","usage":"kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]","options":["--goal","--codex-home","--apply","--uninstall"],"mcp_exposed":false},
+"key":{"description":"Inspect or rotate local issuer signing keys (default ML-DSA-87)","usage":"kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]","options":["--algorithm","--apply"],"mcp_exposed":false},
+"test":{"description":"Run allowlisted checks, check receipt freshness, export baseline, or fingerprint inputs","usage":"kineti test run|check|baseline|fingerprint ...","options":["--label","--required-test","--parser","--junit-report","--allow-ignored","--min-passed","--timeout","--max-age-min","--expect-argv","--require-pqc-signatures","--out","--ref"],"mcp_exposed":true,"mcp_tool":"kineti_evidence_record"},
+"evidence":{"description":"Alias for `kineti test` evidence commands","usage":"kineti evidence run|check|baseline|fingerprint ...","options":["--label","--required-test","--parser","--junit-report","--allow-ignored","--min-passed","--timeout","--max-age-min","--expect-argv","--require-pqc-signatures","--out","--ref"],"mcp_exposed":true,"mcp_tool":"kineti_evidence_check"},
+"verify":{"description":"Inspect or check verify declaration trust status","usage":"kineti verify [--status | --trust]","options":["--status","--trust"],"mcp_exposed":false},
+"ci":{"description":"Check participating CI policy, required evidence receipts, spend headroom, and baseline","usage":"kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]","options":["--require-evidence","--evidence-commands","--max-age-min","--baseline","--base-executed","--trusted-baseline-key","--allow-test-reduction","--require-pqc-signatures"],"mcp_exposed":true,"mcp_tool":"kineti_verify_gate_status"},
+"spend":{"description":"Inspect, check, log, reset, or propose reviewed recovery for reported USD spending","usage":"kineti spend status|check|economics|log|reset|recover","options":["--stage","--model","--tokens-in","--tokens-out","--usd","--extend","--yes","--source","--evidence","--expected-sha256","--confirm-sha256"],"mcp_exposed":true,"mcp_tool":"kineti_spend_status"},
+"undo":{"description":"CLI-only durable undo journal (never exposed over MCP)","usage":"kineti undo begin|commit|push|register|rollback|inspect|resolve (CLI-only)","options":["--run-id","--label","--action-id","--outcome","--expected-sha256","--yes"],"mcp_exposed":false},
+"saga":{"description":"CLI-only alias for `kineti undo` (never exposed over MCP)","usage":"kineti saga begin|commit|push|register|rollback|inspect|resolve (CLI-only)","options":["--run-id","--label","--action-id","--outcome","--expected-sha256","--yes"],"mcp_exposed":false},
+"status":{"description":"Read project state and reported spending summary","usage":"kineti status [--project-only]","options":["--project-only"],"mcp_exposed":true,"mcp_tool":"kineti_status"},
+"mcp":{"description":"Serve stdio JSON-RPC MCP v2 (tools, resources, prompts; no HTTP listener)","usage":"kineti mcp [--root <dir>]","options":["--root"],"mcp_exposed":false},
+"self-test":{"description":"Run built-in disposable fixture self-test verifying all four core outcomes","usage":"kineti self-test","options":[],"mcp_exposed":false}
+}"#;
+
 fn command_catalog() -> Value {
-    json!({
-        "setup": {
-            "description": "Preview or apply repo policy, GitHub workflow, multi-host MCP/rules configs, and portable skill",
-            "usage": "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|opencode|all|none] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser <p>] [--junit-report <glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
-            "options": ["--goal", "--host", "--codex-home", "--no-codex", "--no-github-workflow", "--no-skill", "--label", "--command", "--parser", "--required-test", "--junit-report", "--apply", "--uninstall"],
-            "mcp_exposed": false
-        },
-        "review": {
-            "description": "One-step local PR review against base-branch policy with optional diff-only mode, Docker sandbox, SARIF, and investigation packet",
-            "usage": "kineti review [<pr-num|url>] [--diff-only] [--ci-auto] [--base-ref <ref>] [--head-ref <ref>] [--sandbox docker [--sandbox-image <img@sha256:...>]] [--baseline <path> | --compare-base] [--max-packet-bytes <n>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>]",
-            "options": ["--diff-only", "--ci-auto", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--no-artifacts", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--sarif-out", "--max-packet-bytes"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_pr_review"
-        },
-        "pr-check": {
-            "description": "Verify a PR commit range against protected base-branch .kineti/gate.json policy",
-            "usage": "kineti pr-check (--ci-auto | --base-ref <ref> [--head-ref <ref>] | --pr <num|url>) [--diff-only] [--run] [--fail-fast] [--require-explicit-tests] [--allow-ci-merge-checkout] [--bootstrap-ci-state-goal <goal>] [--baseline-out <path> [--baseline-ref <ref>]] [--sarif-out <path>] [--max-packet-bytes <n>]",
-            "options": ["--diff-only", "--ci-auto", "--base-ref", "--base-sha", "--head-ref", "--head-sha", "--pr", "--run", "--fail-fast", "--require-explicit-tests", "--allow-ci-merge-checkout", "--bootstrap-ci-state-goal", "--baseline-out", "--baseline-ref", "--sandbox", "--sandbox-image", "--baseline", "--base-executed", "--compare-base", "--trusted-baseline-key", "--override-evidence", "--linear-risk-score", "--allow-policy-change", "--allow-test-reduction", "--require-pqc-signatures", "--max-deleted-tests", "--require-evidence", "--require-ci", "--max-age-min", "--allow-local-reuse", "--trusted-producer-key", "--execution-profile", "--explainer", "--audit-out", "--summary-out", "--packet-out", "--sarif-out", "--max-packet-bytes"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_pr_diff_scan"
-        },
-        "audit": {
-            "description": "Offline canonical-v2 signature verification across a single kineti-pr-audit-v1 file or directory",
-            "usage": "kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]",
-            "options": ["--trusted-key", "--require-pqc-signatures"],
-            "mcp_exposed": false
-        },
-        "report": {
-            "description": "Generate an offline static EM governance report (HTML, JSON, or Markdown) from verified audit bundles",
-            "usage": "kineti report --in <audit-dir-or-file> --out <path> [--format html|json|md] [--trusted-key <pem>] [--require-pqc-signatures]",
-            "options": ["--in", "--out", "--format", "--trusted-key", "--require-pqc-signatures"],
-            "mcp_exposed": false
-        },
-        "policy": {
-            "description": "Statically lint .kineti/gate.json and optionally check drift against an org golden template",
-            "usage": "kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]",
-            "options": ["--file", "--template", "--strict"],
-            "mcp_exposed": false
-        },
-        "hooks": {
-            "description": "Inspect, preview, install, or uninstall ownership-marked local Git pre-commit/pre-push hooks",
-            "usage": "kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]",
-            "options": ["--pre-commit", "--pre-push", "--apply", "--uninstall"],
-            "mcp_exposed": false
-        },
-        "doctor": {
-            "description": "Read-only diagnostics for git state, policy, issuer key, spend records, Docker, hooks, and host configs",
-            "usage": "kineti doctor",
-            "options": [],
-            "mcp_exposed": false
-        },
-        "schema": {
-            "description": "Emit machine-readable JSON Schema describing CLI commands, flags, exit codes, error codes, and envelope",
-            "usage": "kineti schema [<command>]",
-            "options": [],
-            "mcp_exposed": false
-        },
-        "init": {
-            "description": "Preview or initialize .kineti/state.json and optional Codex integration",
-            "usage": "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
-            "options": ["--goal", "--codex-home", "--apply", "--uninstall"],
-            "mcp_exposed": false
-        },
-        "key": {
-            "description": "Inspect or rotate local issuer signing keys (default ML-DSA-87)",
-            "usage": "kineti key status | kineti key rotate [--algorithm ml-dsa-87|ml-dsa-65] [--apply]",
-            "options": ["--algorithm", "--apply"],
-            "mcp_exposed": false
-        },
-        "test": {
-            "description": "Run allowlisted checks, check receipt freshness, export baseline, or fingerprint inputs",
-            "usage": "kineti test run|check|baseline|fingerprint ...",
-            "options": ["--label", "--required-test", "--parser", "--junit-report", "--allow-ignored", "--min-passed", "--timeout", "--max-age-min", "--expect-argv", "--require-pqc-signatures", "--out", "--ref"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_evidence_record"
-        },
-        "evidence": {
-            "description": "Alias for `kineti test` evidence commands",
-            "usage": "kineti evidence run|check|baseline|fingerprint ...",
-            "options": ["--label", "--required-test", "--parser", "--junit-report", "--allow-ignored", "--min-passed", "--timeout", "--max-age-min", "--expect-argv", "--require-pqc-signatures", "--out", "--ref"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_evidence_check"
-        },
-        "verify": {
-            "description": "Inspect or check verify declaration trust status",
-            "usage": "kineti verify [--status | --trust]",
-            "options": ["--status", "--trust"],
-            "mcp_exposed": false
-        },
-        "ci": {
-            "description": "Check participating CI policy, required evidence receipts, spend headroom, and baseline",
-            "usage": "kineti ci [--require-evidence <label>] [--evidence-commands <file>] [--max-age-min <n>] [--baseline <path>] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--allow-test-reduction] [--require-pqc-signatures]",
-            "options": ["--require-evidence", "--evidence-commands", "--max-age-min", "--baseline", "--base-executed", "--trusted-baseline-key", "--allow-test-reduction", "--require-pqc-signatures"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_verify_gate_status"
-        },
-        "spend": {
-            "description": "Inspect, check, log, reset, or propose reviewed recovery for reported USD spending",
-            "usage": "kineti spend status|check|economics|log|reset|recover",
-            "options": ["--stage", "--model", "--tokens-in", "--tokens-out", "--usd", "--extend", "--yes", "--source", "--evidence", "--expected-sha256", "--confirm-sha256"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_spend_status"
-        },
-        "undo": {
-            "description": "CLI-only durable undo journal (never exposed over MCP)",
-            "usage": "kineti undo begin|commit|push|register|rollback|inspect|resolve (CLI-only)",
-            "options": ["--run-id", "--label", "--action-id", "--outcome", "--expected-sha256", "--yes"],
-            "mcp_exposed": false
-        },
-        "saga": {
-            "description": "CLI-only alias for `kineti undo` (never exposed over MCP)",
-            "usage": "kineti saga begin|commit|push|register|rollback|inspect|resolve (CLI-only)",
-            "options": ["--run-id", "--label", "--action-id", "--outcome", "--expected-sha256", "--yes"],
-            "mcp_exposed": false
-        },
-        "status": {
-            "description": "Read project state and reported spending summary",
-            "usage": "kineti status [--project-only]",
-            "options": ["--project-only"],
-            "mcp_exposed": true,
-            "mcp_tool": "kineti_status"
-        },
-        "mcp": {
-            "description": "Serve stdio JSON-RPC MCP v2 (tools, resources, prompts; no HTTP listener)",
-            "usage": "kineti mcp [--root <dir>]",
-            "options": ["--root"],
-            "mcp_exposed": false
-        },
-        "self-test": {
-            "description": "Run built-in disposable fixture self-test verifying all four core outcomes",
-            "usage": "kineti self-test",
-            "options": [],
-            "mcp_exposed": false
-        }
-    })
+    serde_json::from_str(COMMAND_CATALOG_JSON).expect("valid command catalog JSON")
 }
 
 /// Emit machine-readable JSON Schema describing CLI commands, flags, exit codes, and envelope.
@@ -696,11 +623,15 @@ fn check_environment(root: &Path) -> Value {
         "wsl2_detected": wsl2_detected,
         "hosts": {
             "codex_config_present": codex_config,
+            "codex_hooks_present": root.join(".codex/hooks.json").is_file(),
             "cursor_mcp_present": root.join(".cursor/mcp.json").is_file(),
             "cursor_rules_present": root.join(".cursor/rules/kineti.mdc").is_file(),
             "vscode_mcp_present": root.join(".vscode/mcp.json").is_file(),
             "copilot_instructions_present": root.join(".github/copilot-instructions.md").is_file(),
+            "copilot_hooks_present": root.join(".github/hooks/kineti-guard.json").is_file(),
+            "gemini_settings_present": root.join(".gemini/settings.json").is_file(),
             "antigravity_mcp_present": root.join(".agents/mcp.json").is_file(),
+            "antigravity_hooks_present": root.join(".agents/hooks.json").is_file(),
             "antigravity_skill_present": root.join(".agents/skills/kineti-pr-review/SKILL.md").is_file(),
             "agents_md_present": root.join("AGENTS.md").is_file(),
         }
@@ -739,6 +670,7 @@ pub fn doctor(root: &Path) -> Result<Value> {
         "automatic_interception": false,
         "provider_billing": "unknown",
         "checks": checks,
+        "harness_refusal_matrix": crate::guard::harness_refusal_matrix(),
         "remediation_commands": rem,
     }))
 }

@@ -186,8 +186,15 @@ const HOST_MD_BLOCK: &str = concat!(
     "<!-- kineti host owned end -->\n",
 );
 
-const ALL_HOSTS: &[&str] = &["codex", "cursor", "antigravity", "vscode", "opencode"];
-const REPO_HOSTS: &[&str] = &["cursor", "antigravity", "vscode", "opencode"];
+const ALL_HOSTS: &[&str] = &[
+    "codex",
+    "cursor",
+    "antigravity",
+    "vscode",
+    "gemini",
+    "opencode",
+];
+const REPO_HOSTS: &[&str] = &["cursor", "antigravity", "vscode", "gemini", "opencode"];
 
 /// Parse and validate repeatable/comma-separated `--host` values.
 /// Rejects Anthropic/Claude hosts under `MITNC-1.0`.
@@ -204,7 +211,7 @@ pub(crate) fn parse_hosts(raw: &[String]) -> Result<Vec<String>> {
             if tok.contains("claude") || tok.contains("anthropic") {
                 return store::fail(
                     2,
-                    "unsupported host: Anthropic/Claude integrations are disallowed under MITNC-1.0 (supported: codex, cursor, antigravity, vscode, opencode, all, none)",
+                    "unsupported host: Anthropic/Claude integrations are disallowed under MITNC-1.0 (supported: codex, cursor, antigravity, vscode, gemini, opencode, all, none)",
                 );
             }
             match tok.as_str() {
@@ -214,12 +221,13 @@ pub(crate) fn parse_hosts(raw: &[String]) -> Result<Vec<String>> {
                 "cursor" => picked.push("cursor"),
                 "antigravity" => picked.push("antigravity"),
                 "vscode" => picked.push("vscode"),
+                "gemini" => picked.push("gemini"),
                 "opencode" => picked.push("opencode"),
                 _ => {
                     return store::fail(
                         2,
                         format!(
-                            "unknown --host '{tok}' (supported: codex, cursor, antigravity, vscode, opencode, all, none)"
+                            "unknown --host '{tok}' (supported: codex, cursor, antigravity, vscode, gemini, opencode, all, none)"
                         ),
                     );
                 }
@@ -267,8 +275,10 @@ pub struct SetupOpts<'a> {
     pub required_tests: Vec<String>,
     /// Optional JUnit XML report files, directories, or globs to record in `.kineti/gate.json`.
     pub junit_reports: Vec<String>,
-    /// Optional target host configs (`codex`, `cursor`, `antigravity`, `vscode`, `opencode`, `all`, `none`).
+    /// Optional target host configs (`codex`, `cursor`, `antigravity`, `vscode`, `gemini`, `opencode`, `all`, `none`).
     pub hosts: Vec<String>,
+    /// Opt-in installation of pre-tool refusal guard hooks for supported non-Anthropic harnesses.
+    pub install_guard_hooks: bool,
     /// Apply previewed operations (false = read-only preview with zero disk writes).
     pub apply: bool,
     /// Remove only unmodified Kineti-owned setup/Codex files and blocks.
@@ -657,6 +667,170 @@ fn plan_json_mcp_entry(
     Ok(())
 }
 
+fn plan_gemini_settings(
+    root: &Path,
+    want_mcp: bool,
+    want_hook: bool,
+    setup_manifest: &Value,
+    next_setup_manifest: &mut Value,
+    uninstall: bool,
+    operations: &mut Vec<PlannedOp>,
+) -> Result<()> {
+    let rel_path = ".gemini/settings.json";
+    let path = safe_repo_path(root, rel_path)?;
+    let before = read_if_exists(&path)?;
+    let mut root_val = match before.as_deref() {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text)
+            .map_err(|e| Error(3, format!("invalid JSON in {rel_path}; preserved ({e})")))?,
+        _ => json!({}),
+    };
+    if !root_val.is_object() {
+        return store::fail(3, format!("{rel_path} must be a JSON object; preserved"));
+    }
+
+    const GEMINI_MCP_ENTRY_JSON: &str = r#"{"args":["mcp"],"command":"kineti"}"#;
+    const GEMINI_HOOK_ENTRY_JSON: &str = r#"{"hooks":[{"command":"kineti guard pre-tool --harness gemini","name":"kineti-guard","timeout":5000,"type":"command"}],"matcher":".*"}"#;
+    let mcp_entry: Value = serde_json::from_str(GEMINI_MCP_ENTRY_JSON)?;
+    let mcp_sha = digest(GEMINI_MCP_ENTRY_JSON);
+    let hook_entry: Value = serde_json::from_str(GEMINI_HOOK_ENTRY_JSON)?;
+    let hook_sha = digest(GEMINI_HOOK_ENTRY_JSON);
+
+    // Ownership verification on existing MCP entry.
+    if let Some(existing_mcp) = root_val.get("mcpServers").and_then(|m| m.get("kineti")) {
+        let cur_sha = digest(serde_json::to_string(existing_mcp)?);
+        if cur_sha != mcp_sha
+            && setup_manifest["gemini_mcp_entry_sha256"].as_str() != Some(cur_sha.as_str())
+        {
+            return store::fail(
+                3,
+                "modified or unowned kineti mcpServers entry in .gemini/settings.json preserved",
+            );
+        }
+    } else if root_val.get("mcpServers").is_some_and(|v| !v.is_object()) {
+        return store::fail(
+            3,
+            ".gemini/settings.json field 'mcpServers' must be an object; preserved",
+        );
+    }
+
+    // Ownership verification on existing BeforeTool kineti-guard entry.
+    let is_kineti_hook = |item: &Value| {
+        item.get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| h.get("name").and_then(Value::as_str) == Some("kineti-guard"))
+            })
+    };
+    if let Some(hooks_val) = root_val.get("hooks") {
+        if !hooks_val.is_object() {
+            return store::fail(
+                3,
+                ".gemini/settings.json field 'hooks' must be an object; preserved",
+            );
+        }
+        if let Some(bt) = hooks_val.get("BeforeTool") {
+            let Some(arr) = bt.as_array() else {
+                return store::fail(
+                    3,
+                    ".gemini/settings.json field 'hooks.BeforeTool' must be an array; preserved",
+                );
+            };
+            for item in arr.iter().filter(|it| is_kineti_hook(it)) {
+                let cur_sha = digest(serde_json::to_string(item)?);
+                if cur_sha != hook_sha
+                    && setup_manifest["gemini_hook_entry_sha256"].as_str() != Some(cur_sha.as_str())
+                {
+                    return store::fail(
+                        3,
+                        "modified or unowned kineti-guard hook in .gemini/settings.json preserved",
+                    );
+                }
+            }
+        }
+    }
+
+    let after: Option<String> = if uninstall {
+        let obj = root_val.as_object_mut().unwrap();
+        if want_mcp {
+            if let Some(Value::Object(servers)) = obj.get_mut("mcpServers") {
+                servers.remove("kineti");
+                if servers.is_empty() {
+                    obj.remove("mcpServers");
+                }
+            }
+        }
+        if want_hook {
+            if let Some(Value::Object(hooks_obj)) = obj.get_mut("hooks") {
+                if let Some(Value::Array(bt)) = hooks_obj.get_mut("BeforeTool") {
+                    bt.retain(|item| !is_kineti_hook(item));
+                    if bt.is_empty() {
+                        hooks_obj.remove("BeforeTool");
+                    }
+                }
+                if hooks_obj.is_empty() {
+                    obj.remove("hooks");
+                }
+            }
+        }
+        if let Some(m) = next_setup_manifest.as_object_mut() {
+            if want_mcp {
+                m.remove("gemini_mcp_entry_sha256");
+            }
+            if want_hook {
+                m.remove("gemini_hook_entry_sha256");
+            }
+            if obj.is_empty() && setup_manifest["gemini_settings_created"].as_bool() == Some(true) {
+                m.remove("gemini_settings_created");
+            }
+        }
+        if (obj.is_empty() && setup_manifest["gemini_settings_created"].as_bool() == Some(true))
+            || before.is_none()
+        {
+            None
+        } else {
+            Some(serde_json::to_string_pretty(&root_val)? + "\n")
+        }
+    } else {
+        if before.is_none() && (want_mcp || want_hook) {
+            next_setup_manifest["gemini_settings_created"] = json!(true);
+        }
+        let obj = root_val.as_object_mut().unwrap();
+        if want_mcp {
+            let servers = obj
+                .entry("mcpServers".to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            servers.insert("kineti".to_owned(), mcp_entry);
+            next_setup_manifest["gemini_mcp_entry_sha256"] = json!(mcp_sha);
+        }
+        if want_hook {
+            let hooks_obj = obj
+                .entry("hooks".to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            let bt = hooks_obj
+                .entry("BeforeTool".to_owned())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            if !bt.iter().any(|it| it == &hook_entry) {
+                bt.retain(|it| !is_kineti_hook(it));
+                bt.push(hook_entry);
+            }
+            next_setup_manifest["gemini_hook_entry_sha256"] = json!(hook_sha);
+        }
+        Some(serde_json::to_string_pretty(&root_val)? + "\n")
+    };
+
+    if after != before {
+        operations.push((path, before, after));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_owned_md_block(
     root: &Path,
@@ -821,7 +995,34 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
     let cursor_selected = selected_repo_hosts.iter().any(|h| h == "cursor");
     let antigravity_selected = selected_repo_hosts.iter().any(|h| h == "antigravity");
     let vscode_selected = selected_repo_hosts.iter().any(|h| h == "vscode");
+    let gemini_selected = selected_repo_hosts.iter().any(|h| h == "gemini");
     let opencode_selected = selected_repo_hosts.iter().any(|h| h == "opencode");
+
+    let mut guard_targets: Vec<String> = Vec::new();
+    let mut guard_skipped: Vec<String> = Vec::new();
+    if opts.install_guard_hooks {
+        if let Some(ref parsed) = explicit_hosts {
+            for h in parsed {
+                match h.as_str() {
+                    "codex" => guard_targets.push("codex".to_owned()),
+                    "vscode" => guard_targets.push("copilot".to_owned()),
+                    "gemini" => guard_targets.push("gemini".to_owned()),
+                    "antigravity" => guard_targets.push("antigravity".to_owned()),
+                    "cursor" | "opencode" => guard_skipped.push(h.clone()),
+                    _ => {}
+                }
+            }
+        } else if !opts.uninstall {
+            guard_targets.push("codex".to_owned());
+        }
+    }
+    if opts.uninstall && guard_targets.is_empty() {
+        if let Some(arr) = setup_manifest["guard_hooks_targets"].as_array() {
+            for h in arr.iter().filter_map(Value::as_str) {
+                guard_targets.push(h.to_owned());
+            }
+        }
+    }
 
     let suggestions = detect_stack_suggestions(root);
     let mut operations: Vec<PlannedOp> = vec![];
@@ -844,6 +1045,32 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
                 );
             }
         } else {
+            let mut protected_paths = vec![
+                ".kineti/gate.json".to_owned(),
+                ".github/workflows/".to_owned(),
+            ];
+            for (cond, p) in [
+                (
+                    guard_targets.iter().any(|t| t == "codex"),
+                    ".codex/hooks.json",
+                ),
+                (
+                    guard_targets.iter().any(|t| t == "copilot"),
+                    ".github/hooks/",
+                ),
+                (
+                    gemini_selected || guard_targets.iter().any(|t| t == "gemini"),
+                    ".gemini/settings.json",
+                ),
+                (
+                    guard_targets.iter().any(|t| t == "antigravity"),
+                    ".agents/hooks.json",
+                ),
+            ] {
+                if cond {
+                    protected_paths.push(p.to_owned());
+                }
+            }
             let gate_doc = if let Some(ref check) = explicit_check {
                 let mut doc = json!({
                     "version": 1,
@@ -857,7 +1084,7 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
                     "required_tests": {
                         &check.label: check.required_tests
                     },
-                    "protected_paths": [".kineti/gate.json", ".github/workflows/"],
+                    "protected_paths": protected_paths,
                     "max_deleted_tests": 0,
                     "max_age_minutes": 240,
                     "note": "Explicitly configured via kineti setup. Run kineti test run and kineti review separately to validate."
@@ -875,7 +1102,7 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
                     "commands": {},
                     "parsers": {},
                     "required_tests": [],
-                    "protected_paths": [".kineti/gate.json", ".github/workflows/"],
+                    "protected_paths": protected_paths,
                     "max_deleted_tests": 0,
                     "max_age_minutes": 240,
                     "note": "Declare required_checks, commands, and required_tests explicitly before CI can pass; kineti setup never guesses required policy."
@@ -1053,8 +1280,68 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
             &mut operations,
         )?;
     }
+    let want_codex_guard = guard_targets.iter().any(|t| t == "codex");
+    let want_copilot_guard = guard_targets.iter().any(|t| t == "copilot");
+    let want_gemini_guard = guard_targets.iter().any(|t| t == "gemini");
+    let want_ag_guard = guard_targets.iter().any(|t| t == "antigravity");
+
+    if gemini_selected || want_gemini_guard {
+        plan_gemini_settings(
+            root,
+            gemini_selected,
+            want_gemini_guard,
+            &setup_manifest,
+            &mut next_setup_manifest,
+            opts.uninstall,
+            &mut operations,
+        )?;
+    }
+    const CODEX_HOOKS_TPL: &str = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"kineti guard pre-tool --harness codex\",\n            \"onFailure\": \"block\",\n            \"timeout\": 5,\n            \"type\": \"command\"\n          }\n        ],\n        \"matcher\": \".*\"\n      }\n    ]\n  }\n}\n";
+    const COPILOT_HOOKS_TPL: &str = "{\n  \"hooks\": {\n    \"preToolUse\": [\n      {\n        \"bash\": \"kineti guard pre-tool --harness copilot\",\n        \"powershell\": \"kineti guard pre-tool --harness copilot\",\n        \"timeoutSec\": 5,\n        \"type\": \"command\"\n      }\n    ]\n  },\n  \"version\": 1\n}\n";
+    const ANTIGRAVITY_HOOKS_TPL: &str = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"command\": \"kineti guard pre-tool --harness antigravity\",\n        \"matcher\": \".*\",\n        \"timeoutSec\": 5\n      }\n    ]\n  }\n}\n";
+    for (enabled, rel, tpl, sha_key) in [
+        (
+            want_codex_guard,
+            ".codex/hooks.json",
+            CODEX_HOOKS_TPL,
+            "codex_hooks_sha256",
+        ),
+        (
+            want_copilot_guard,
+            ".github/hooks/kineti-guard.json",
+            COPILOT_HOOKS_TPL,
+            "copilot_hooks_sha256",
+        ),
+        (
+            want_ag_guard,
+            ".agents/hooks.json",
+            ANTIGRAVITY_HOOKS_TPL,
+            "antigravity_hooks_sha256",
+        ),
+    ] {
+        if enabled {
+            plan_owned_file(
+                root,
+                rel,
+                tpl,
+                sha_key,
+                &[],
+                &setup_manifest,
+                &mut next_setup_manifest,
+                opts.uninstall,
+                &mut operations,
+            )?;
+        }
+    }
     if explicit_hosts.is_some() && !opts.uninstall {
         next_setup_manifest["configured_hosts"] = json!(selected_repo_hosts);
+    }
+    if opts.uninstall {
+        if let Some(m) = next_setup_manifest.as_object_mut() {
+            m.remove("guard_hooks_targets");
+        }
+    } else if opts.install_guard_hooks {
+        next_setup_manifest["guard_hooks_targets"] = json!(guard_targets);
     }
 
     // 7. Optional Codex host integration (ownership-aware, matches `init.rs` format)
@@ -1074,7 +1361,10 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
         "github_workflow_enabled": opts.github_workflow,
         "portable_skill_enabled": opts.skill || antigravity_selected || opencode_selected,
         "configured_hosts": selected_repo_hosts,
-        "restart_required": (opts.codex_home.is_some() || !selected_repo_hosts.is_empty()) && !operations.is_empty(),
+        "guard_hooks_requested": opts.install_guard_hooks,
+        "guard_hooks_targets": guard_targets,
+        "guard_hooks_skipped_unsupported": guard_skipped,
+        "restart_required": (opts.codex_home.is_some() || !selected_repo_hosts.is_empty() || !guard_targets.is_empty()) && !operations.is_empty(),
         "detected_suggestions": suggestions,
         "policy_guessed": false,
         "tests_executed": false,
@@ -1090,8 +1380,10 @@ pub fn run(root: &Path, opts: SetupOpts<'_>) -> Result<Value> {
             "cursor": if cursor_selected { "config-generated-unverified" } else { "unverified" },
             "antigravity": if antigravity_selected { "config-generated-unverified" } else { "unverified" },
             "vscode": if vscode_selected { "config-generated-unverified" } else { "unverified" },
+            "gemini": if gemini_selected { "config-generated-unverified" } else { "unverified" },
             "opencode": if opencode_selected { "config-generated-unverified" } else { "unverified" }
         },
+        "harness_refusal_matrix": crate::guard::harness_refusal_matrix(),
         "mcp_invocation_guaranteed": false,
         "config_generation_proves_host_verification": false,
         "automatic_interception": false,
@@ -1345,6 +1637,7 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
             required_tests: tests_owned.clone(),
             junit_reports: junit_reports_owned.clone(),
             hosts: opts.hosts.clone(),
+            install_guard_hooks: opts.install_guard_hooks,
             apply: false,
             uninstall: false,
         },
@@ -1394,6 +1687,7 @@ pub fn run_interactive_with_io<R: BufRead, W: Write>(
             required_tests: tests_owned,
             junit_reports: junit_reports_owned,
             hosts: opts.hosts,
+            install_guard_hooks: opts.install_guard_hooks,
             apply: true,
             uninstall: false,
         },
@@ -1627,10 +1921,17 @@ Use Kineti's fixed rules to verify pull requests before claiming checks passed.
         );
         assert_eq!(
             parse_hosts(&["all".into()]).unwrap(),
-            vec!["codex", "cursor", "antigravity", "vscode", "opencode"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+            vec![
+                "codex",
+                "cursor",
+                "antigravity",
+                "vscode",
+                "gemini",
+                "opencode"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
         );
         assert!(parse_hosts(&["none".into()]).unwrap().is_empty());
         for bad in [

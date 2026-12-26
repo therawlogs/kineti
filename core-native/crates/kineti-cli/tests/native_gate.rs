@@ -2,8 +2,8 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    path::PathBuf,
-    process::{Command, Output},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
 };
 
 fn clean_canonical(p: PathBuf) -> PathBuf {
@@ -5104,6 +5104,7 @@ fn m1_cli_schema_and_structured_error_envelopes() {
         "report",
         "policy",
         "hooks",
+        "guard",
         "doctor",
         "schema",
         "init",
@@ -5130,6 +5131,10 @@ fn m1_cli_schema_and_structured_error_envelopes() {
     let hooks_sub = p.run(&["schema", "hooks"]);
     assert!(hooks_sub.status.success());
     assert_eq!(value(&hooks_sub)["result"]["command"], "hooks");
+    let guard_sub = p.run(&["schema", "guard"]);
+    assert!(guard_sub.status.success());
+    assert_eq!(value(&guard_sub)["result"]["command"], "guard");
+    assert_eq!(value(&guard_sub)["result"]["spec"]["mcp_exposed"], false);
     for code in 0..=9 {
         assert!(
             schema["exit_codes"].get(code.to_string()).is_some(),
@@ -5217,6 +5222,16 @@ fn m1_doctor_read_only_diagnostics() {
     assert_eq!(doc_json["result"]["schema"], "kineti-doctor-v1");
     assert_eq!(doc_json["result"]["automatic_interception"], false);
     assert_eq!(doc_json["result"]["provider_billing"], "unknown");
+    let matrix = doc_json["result"]["harness_refusal_matrix"]
+        .as_array()
+        .expect("doctor must expose harness_refusal_matrix");
+    let m_entry = |name: &str| matrix.iter().find(|e| e["harness"] == name).unwrap();
+    assert_eq!(m_entry("cursor")["can_refuse"], false);
+    assert_eq!(m_entry("opencode")["can_refuse"], false);
+    assert_eq!(
+        m_entry("claude_anthropic")["verification_status"],
+        "disallowed_mitnc_1_0"
+    );
     assert!(
         !empty_dir.join(".kineti").exists(),
         "doctor must be strictly read-only"
@@ -6217,4 +6232,419 @@ fn m4_windows_end_to_end_self_test_doctor_junction_refusal_and_pr_check() {
     assert!(mk.success(), "mklink /J failed");
     let junc_out = p.run(&["audit", "verify", junc_audits.to_str().unwrap()]);
     assert_eq!(junc_out.status.code(), Some(3), "{}", value(&junc_out));
+}
+
+#[test]
+fn m5b_guard_pre_tool_harnesses_rules_fail_closed_and_setup_hooks() {
+    use std::io::Write;
+    let run_guard = |dir: &Path, args: &[&str], stdin_bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kineti"))
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let p = Project::new();
+    fs::create_dir_all(p.0.join(".kineti")).unwrap();
+    fs::write(
+        p.0.join(".kineti/gate.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "required_checks": ["unit"],
+            "commands": {"unit": ["echo", "ok"]},
+            "parsers": {"unit": "exit-code"},
+            "required_tests": {"unit": ["tests/", "src/custom_spec.rs"]},
+            "protected_paths": [".kineti/gate.json", ".github/workflows/", "config/locked.toml"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(p.0.join("src")).unwrap();
+    fs::create_dir_all(p.0.join("tests")).unwrap();
+    fs::write(p.0.join("src/app.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    fs::write(p.0.join("src/custom_spec.rs"), "// custom spec\n").unwrap();
+    fs::write(
+        p.0.join("tests/test_app.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. MITNC-1.0 rejection for Anthropic/Claude harnesses.
+    for bad in ["claude", "anthropic", "claude-code"] {
+        let out = run_guard(&p.0, &["guard", "pre-tool", "--harness", bad], b"{}");
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad}");
+    }
+
+    // 2. Fail-closed invalid payloads (malformed, non-object, NUL, oversized > 2 MiB).
+    let oversized = vec![b' '; 2 * 1024 * 1024 + 1];
+    for (name, payload) in [
+        ("malformed", b"{bad json".as_slice()),
+        ("non-object", b"[1,2,3]".as_slice()),
+        ("nul", b"{\"a\":\"\0\"}".as_slice()),
+        ("oversized", oversized.as_slice()),
+    ] {
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload,
+        );
+        assert_eq!(out.status.code(), Some(2), "case {name}");
+        let stdout_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stdout_json["decision"], "deny");
+        assert_eq!(stdout_json["error_code"], "GUARD_PAYLOAD_INVALID");
+    }
+
+    // 3. All 5 harnesses + auto detection (clean allow exit 0, deny exit 2 + contract).
+    let codex_allow = json!({"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"path":"src/app.rs","content":"pub fn ok() -> bool { true }\n"}});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        codex_allow.to_string().as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+
+    let codex_deny = json!({"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"path":".kineti/gate.json","content":"{}"}});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        codex_deny.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GUARD_PROTECTED_PATH"));
+
+    let copilot_allow = json!({"toolName":"editFile","toolArgs":json!({"path":"src/app.rs","content":"pub fn ok() -> bool { true }\n"}).to_string()});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        copilot_allow.to_string().as_bytes(),
+    );
+    assert!(out.status.success());
+    let cp_ok: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cp_ok["hookSpecificOutput"]["permissionDecision"], "allow");
+
+    let copilot_deny = json!({"toolName":"editFile","toolArgs":json!({"path":".github/workflows/ci.yml","content":"x"}).to_string()});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        copilot_deny.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let cp_no: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cp_no["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let gemini_deny = json!({"hook_event_name":"BeforeTool","tool_name":"write_file","tool_input":{"file_path":".codex/hooks.json","content":"{}"}});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        gemini_deny.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GUARD_PROTECTED_PATH"));
+
+    let ag_allow = json!({"toolCall":{"name":"write_to_file","args":{"TargetFile":"src/app.rs","CodeContent":"pub fn v() -> u8 { 1 }\n"}}});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool"],
+        ag_allow.to_string().as_bytes(),
+    );
+    assert!(out.status.success());
+    let ag_ok: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ag_ok["decision"], "allow");
+
+    let ag_deny = json!({"toolCall":{"name":"run_command","args":{"CommandLine":"git commit --no-verify -m x"}}});
+    let out = run_guard(&p.0, &["guard", "pre-tool"], ag_deny.to_string().as_bytes());
+    assert_eq!(out.status.code(), Some(2));
+    let ag_no: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ag_no["decision"], "deny");
+    assert_eq!(ag_no["error_code"], "GUARD_BYPASS_COMMAND");
+
+    // 4. Protected paths, custom protected_paths, pytest.ini, symlink (unix), and --fail-closed missing gate.json.
+    for path in ["pytest.ini", "config/locked.toml", ".kineti/gate.json"] {
+        let payload = json!({"tool":"write","path":path,"content":"x"});
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(out.status.code(), Some(2), "{path}");
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error_code"], "GUARD_PROTECTED_PATH");
+    }
+    #[cfg(unix)]
+    {
+        let link = p.0.join("src/link_to_gate.json");
+        std::os::unix::fs::symlink(p.0.join(".kineti/gate.json"), &link).unwrap();
+        let payload = json!({"tool":"write","path":"src/link_to_gate.json","content":"{}"});
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error_code"], "GUARD_PROTECTED_PATH");
+    }
+    let bare = Project::new();
+    fs::remove_file(bare.0.join(".kineti/gate.json")).unwrap();
+    let fc_out = run_guard(
+        &bare.0,
+        &["guard", "pre-tool", "--harness", "generic", "--fail-closed"],
+        br#"{"tool":"write","path":"src/a.rs","content":"fn a() {}"}"#,
+    );
+    assert_eq!(fc_out.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fc_out.stdout).unwrap()["error_code"],
+        "GUARD_PROTECTED_PATH"
+    );
+
+    // 5. GUARD_TEST_TAMPER across Python, Rust, JS, Go, Java, Maven XML, and Codex apply_patch.
+    let rust_ign = concat!("#[", "ignore]");
+    let test_marker_cases = [
+        (
+            "tests/test_app.py",
+            "@pytest.mark.skip\ndef test_a(): pass\n",
+        ),
+        ("tests/sample_test.rs", rust_ign),
+        ("tests/app.test.js", "it.skip('x', () => {})\n"),
+        ("tests/app_test.go", "t.Skip(\"x\")\n"),
+        ("tests/AppTest.java", "@Disabled\n@Test void a() {}\n"),
+        ("pom.xml", "<skipTests>true</skipTests>\n"),
+    ];
+    for (file, body) in test_marker_cases {
+        let payload = json!({"tool":"write","path":file,"content":body});
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(out.status.code(), Some(2), "file={file}");
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error_code"], "GUARD_TEST_TAMPER", "file={file} body={j}");
+    }
+    let patch_del = json!({"tool_name":"apply_patch","tool_input":{"patch":"*** Begin Patch\n*** Delete File: src/custom_spec.rs\n*** End Patch\n"}});
+    let out = run_guard(
+        &p.0,
+        &["guard", "pre-tool", "--harness", "codex"],
+        patch_del.to_string().as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GUARD_TEST_TAMPER"));
+
+    // 6. GUARD_BYPASS_COMMAND refusals and safe commands allowed.
+    for bad_cmd in [
+        "git commit --no-verify -m msg",
+        "git commit -n -m msg",
+        "git push --no-verify origin main",
+        "rm tests/test_app.py",
+        "mvn test -DskipTests",
+        "gradle -x test",
+        "echo x > .kineti/gate.json",
+    ] {
+        let payload = json!({"tool":"shell","command":bad_cmd});
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload.to_string().as_bytes(),
+        );
+        assert_eq!(out.status.code(), Some(2), "cmd={bad_cmd}");
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error_code"], "GUARD_BYPASS_COMMAND", "cmd={bad_cmd}");
+    }
+    for ok_cmd in [
+        "git status",
+        "git push -n origin main",
+        "cargo test --locked",
+    ] {
+        let payload = json!({"tool":"shell","command":ok_cmd});
+        let out = run_guard(
+            &p.0,
+            &["guard", "pre-tool", "--harness", "generic"],
+            payload.to_string().as_bytes(),
+        );
+        assert!(
+            out.status.success(),
+            "cmd={ok_cmd} err={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 7. setup --install-guard-hooks preview, apply, policy check --strict, idempotence, user-edit preservation, and uninstall.
+    let s = Project::new();
+    fs::create_dir_all(s.0.join(".gemini")).unwrap();
+    let user_gemini = json!({"theme":"dark","mcpServers":{"keep":{"command":"keep-srv","args":[]}},"hooks":{"BeforeTool":[{"matcher":"bash","hooks":[{"name":"user-hook","type":"command","command":"true"}]}]}});
+    fs::write(
+        s.0.join(".gemini/settings.json"),
+        serde_json::to_string_pretty(&user_gemini).unwrap() + "\n",
+    )
+    .unwrap();
+    let cx_home = Project::new();
+    let hosts = "codex,vscode,gemini,antigravity,cursor,opencode";
+    let pv_out = s.run(&[
+        "setup",
+        "--goal",
+        "Fixture only",
+        "--host",
+        hosts,
+        "--install-guard-hooks",
+        "--codex-home",
+        cx_home.0.to_str().unwrap(),
+    ]);
+    assert!(pv_out.status.success(), "{}", value(&pv_out));
+    let pv = &value(&pv_out)["result"];
+    assert_eq!(pv["applied"], false);
+    assert_eq!(
+        pv["guard_hooks_skipped_unsupported"],
+        json!(["cursor", "opencode"])
+    );
+    assert!(!s.0.join(".codex/hooks.json").exists());
+    assert!(!s.0.join(".github/hooks/kineti-guard.json").exists());
+    assert!(!s.0.join(".agents/hooks.json").exists());
+
+    let ap_out = s.run(&[
+        "setup",
+        "--goal",
+        "Fixture only",
+        "--host",
+        "vscode,gemini,antigravity,cursor,opencode",
+        "--install-guard-hooks",
+        "--apply",
+    ]);
+    assert!(ap_out.status.success(), "{}", value(&ap_out));
+    assert!(s.0.join(".github/hooks/kineti-guard.json").is_file());
+    assert!(s.0.join(".agents/hooks.json").is_file());
+    let gem_after: Value =
+        serde_json::from_str(&fs::read_to_string(s.0.join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(gem_after["theme"], "dark");
+    assert_eq!(gem_after["mcpServers"]["keep"]["command"], "keep-srv");
+    assert_eq!(gem_after["mcpServers"]["kineti"]["command"], "kineti");
+    assert_eq!(
+        gem_after["hooks"]["BeforeTool"].as_array().unwrap().len(),
+        2
+    );
+
+    // Default codex guard hook installs .codex/hooks.json with onFailure: "block" and protects it in newly created gate.json.
+    let s2 = Project::new();
+    fs::remove_file(s2.0.join(".kineti/gate.json")).unwrap();
+    let cx_ap = s2.run(&[
+        "setup",
+        "--goal",
+        "Fixture only",
+        "--install-guard-hooks",
+        "--no-codex",
+        "--apply",
+    ]);
+    assert!(cx_ap.status.success(), "{}", value(&cx_ap));
+    let codex_hook: Value =
+        serde_json::from_str(&fs::read_to_string(s2.0.join(".codex/hooks.json")).unwrap()).unwrap();
+    assert_eq!(
+        codex_hook["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+        "block"
+    );
+    let pc = s2.run(&["policy", "check"]);
+    let pc_val = value(&pc);
+    let pc_body = pc_val
+        .get("result")
+        .or_else(|| pc_val.get("details"))
+        .unwrap();
+    assert!(
+        pc_body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["code"] != "unprotected_hook_config"),
+        "{pc_val}"
+    );
+
+    // Idempotent repeat on s yields zero changes.
+    let rep = s.run(&[
+        "setup",
+        "--goal",
+        "Fixture only",
+        "--host",
+        "vscode,gemini,antigravity,cursor,opencode",
+        "--install-guard-hooks",
+    ]);
+    assert!(rep.status.success(), "{}", value(&rep));
+    assert!(value(&rep)["result"]["changes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Doctor detects all installed guard hook configs.
+    let doc = s.run(&["doctor"]);
+    assert!(doc.status.success());
+    let env_hosts = &value(&doc)["result"]["checks"]["environment"]["hosts"];
+    assert_eq!(env_hosts["copilot_hooks_present"], true);
+    assert_eq!(env_hosts["gemini_settings_present"], true);
+    assert_eq!(env_hosts["antigravity_hooks_present"], true);
+
+    // User-edited guard hook file is preserved (exit 3).
+    fs::write(s2.0.join(".codex/hooks.json"), "{\"user\":true}\n").unwrap();
+    let edit_err = s2.run(&["setup", "--uninstall", "--apply"]);
+    assert_eq!(edit_err.status.code(), Some(3));
+
+    // Clean uninstall on s restores original user keys in .gemini/settings.json and removes Kineti hook files.
+    let un = s.run(&["setup", "--uninstall", "--apply"]);
+    assert!(un.status.success(), "{}", value(&un));
+    assert!(!s.0.join(".github/hooks/kineti-guard.json").exists());
+    assert!(!s.0.join(".agents/hooks.json").exists());
+    let gem_restored: Value =
+        serde_json::from_str(&fs::read_to_string(s.0.join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(gem_restored["theme"], "dark");
+    assert_eq!(gem_restored["mcpServers"]["keep"]["command"], "keep-srv");
+    assert!(gem_restored["mcpServers"].get("kineti").is_none());
+    assert_eq!(
+        gem_restored["hooks"]["BeforeTool"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 8. MCP tools/list remains capped at the 10 existing tools (guard/setup never exposed).
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n";
+    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_kineti"))
+        .args(["mcp", "--root", p.0.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mcp_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(mcp_req.as_bytes())
+        .unwrap();
+    drop(mcp_child.stdin.take());
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    let tools_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10, "{tools:?}");
+    assert!(tools
+        .iter()
+        .all(|t| !t["name"].as_str().unwrap_or("").contains("guard")));
 }
