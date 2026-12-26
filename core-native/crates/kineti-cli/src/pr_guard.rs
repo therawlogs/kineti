@@ -139,11 +139,11 @@ struct ChangedFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TamperFinding {
-    file: String,
-    line: u64,
-    rule: String,
-    snippet: String,
+pub(crate) struct TamperFinding {
+    pub(crate) file: String,
+    pub(crate) line: u64,
+    pub(crate) rule: String,
+    pub(crate) snippet: String,
 }
 
 impl TamperFinding {
@@ -340,19 +340,16 @@ struct DiffScanResult {
     deleted_tests: u64,
 }
 
-struct DiffScanner<'a, F> {
+struct DiffScanner<'a> {
     policy: &'a BasePolicy,
     patterns: &'a Patterns,
-    rust_has_tests: F,
+    rust_has_tests: &'a mut dyn FnMut(&str) -> bool,
     findings: Vec<TamperFinding>,
     added_tests: u64,
     deleted_tests: u64,
 }
 
-impl<F> DiffScanner<'_, F>
-where
-    F: FnMut(&str) -> bool,
-{
+impl DiffScanner<'_> {
     fn classify_file(&mut self, path: &str) -> FileClass {
         let lower = path.to_ascii_lowercase();
         let is_test = matches_explicit_required_test(path, self.policy)
@@ -775,8 +772,7 @@ pub fn run_detailed(root: &Path, opts: PrCheckOpts) -> Result<PrRunOutcome> {
     let mut findings =
         detect_deleted_test_files(&changed_files, &policy, effective_allow_test_reduction);
 
-    static PATTERNS: Patterns = Patterns::new();
-    let patterns = &PATTERNS;
+    let patterns = &SHARED_PATTERNS;
     let rust_cache = preload_rust_test_flags(root, &diff_base_sha, &head_sha, &diff_text, &policy);
     let scan = scan_unified_diff(&diff_text, &policy, patterns, |path| {
         rust_cache.get(path).copied().unwrap_or(false)
@@ -1737,8 +1733,7 @@ pub fn diff_scan(
     let policy_tamper_detected = !policy_tamper_files.is_empty();
 
     let mut findings = detect_deleted_test_files(&changed_files, &policy, false);
-    static PATTERNS: Patterns = Patterns::new();
-    let scan = scan_unified_diff(&diff_text, &policy, &PATTERNS, |path| {
+    let scan = scan_unified_diff(&diff_text, &policy, &SHARED_PATTERNS, |path| {
         rust_cache.get(path).copied().unwrap_or(false)
     });
     findings.extend(scan.findings);
@@ -3466,7 +3461,7 @@ fn preload_rust_test_flags(
     flags
 }
 
-fn normalize_rel_path(path: &str) -> String {
+pub(crate) fn normalize_rel_path(path: &str) -> String {
     let mut s = path.trim_end_matches('\r');
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
@@ -3474,7 +3469,7 @@ fn normalize_rel_path(path: &str) -> String {
     s.to_owned()
 }
 
-fn is_protected_path(path: &str, custom_protected: &[String]) -> bool {
+pub(crate) fn is_protected_path(path: &str, custom_protected: &[String]) -> bool {
     let normalized = normalize_rel_path(path);
     let lower = normalized.to_ascii_lowercase();
     let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
@@ -3496,7 +3491,7 @@ fn is_protected_path(path: &str, custom_protected: &[String]) -> bool {
     false
 }
 
-fn matches_path_rule(path: &str, rule: &str) -> bool {
+pub(crate) fn matches_path_rule(path: &str, rule: &str) -> bool {
     let normalized_rule = normalize_rel_path(rule);
     if normalized_rule.is_empty() {
         return false;
@@ -3544,7 +3539,7 @@ fn is_jvm_test_filename(orig_basename: &str) -> bool {
     false
 }
 
-fn is_default_test_path(path: &str) -> bool {
+pub(crate) fn is_default_test_path(path: &str) -> bool {
     let normalized = normalize_rel_path(path);
     let orig_basename = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
     let lower = normalized.to_ascii_lowercase();
@@ -3845,11 +3840,20 @@ fn scan_unified_diff<F>(
     diff_text: &str,
     policy: &BasePolicy,
     patterns: &Patterns,
-    rust_has_tests: F,
+    mut rust_has_tests: F,
 ) -> DiffScanResult
 where
     F: FnMut(&str) -> bool,
 {
+    scan_unified_diff_dyn(diff_text, policy, patterns, &mut rust_has_tests)
+}
+
+fn scan_unified_diff_dyn(
+    diff_text: &str,
+    policy: &BasePolicy,
+    patterns: &Patterns,
+    rust_has_tests: &mut dyn FnMut(&str) -> bool,
+) -> DiffScanResult {
     let mut scanner = DiffScanner {
         policy,
         patterns,
@@ -3938,6 +3942,44 @@ where
         added_tests: scanner.added_tests,
         deleted_tests: scanner.deleted_tests,
     }
+}
+
+/// Shared lazy regex cache reused across `pr-check`, offline review, and `guard pre-tool`.
+static SHARED_PATTERNS: Patterns = Patterns::new();
+
+/// Scan proposed added lines for one relative file path using the same rules as `kineti pr-check`.
+pub(crate) fn scan_proposed_lines(
+    rel_path: &str,
+    added_lines: &[(u64, &str)],
+    required_tests: &[String],
+    protected_test_globs: &[String],
+    rust_is_test: bool,
+) -> Vec<TamperFinding> {
+    let policy = BasePolicy {
+        required_tests: required_tests.to_vec(),
+        protected_test_globs: protected_test_globs.to_vec(),
+        ..Default::default()
+    };
+    let mut rust_fn = |_: &str| rust_is_test;
+    let mut scanner = DiffScanner {
+        policy: &policy,
+        patterns: &SHARED_PATTERNS,
+        rust_has_tests: &mut rust_fn,
+        findings: Vec::new(),
+        added_tests: 0,
+        deleted_tests: 0,
+    };
+    let class = scanner.classify_file(rel_path);
+    for &(line_no, content) in added_lines {
+        scanner.inspect_added_line(rel_path, class, line_no, content.trim_end_matches('\r'));
+    }
+    scanner.findings
+}
+
+/// Return true when a shell command contains test-weakening flags (Maven/Gradle/Jest/pytest).
+pub(crate) fn command_has_weakening_flag(cmd: &str) -> bool {
+    SHARED_PATTERNS.weakening_flag().is_match(cmd)
+        || SHARED_PATTERNS.gradle_weakening_flag().is_match(cmd)
 }
 
 fn validate_argv(value: &Value) -> bool {

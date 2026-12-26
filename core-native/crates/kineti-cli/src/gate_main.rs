@@ -1,7 +1,7 @@
 //! Native gate command entrypoint.
 use kineti_cli::{
-    baseline, crypto, diagnostics, gate, governance, hooks, init, mcp, pr_guard, receipt, sanitize,
-    self_test, setup, spend,
+    baseline, crypto, diagnostics, gate, governance, guard, hooks, init, mcp, pr_guard, receipt,
+    sanitize, self_test, setup, spend,
     store::{self, Error, Result},
     undo,
 };
@@ -15,7 +15,15 @@ use std::{
 enum CliOutput {
     Json(Value),
     AlreadyPrinted(i32),
-    BlockedJson { code: i32, payload: Value },
+    BlockedJson {
+        code: i32,
+        payload: Value,
+    },
+    Raw {
+        code: i32,
+        stdout: Option<String>,
+        stderr: Option<String>,
+    },
 }
 
 struct Args {
@@ -113,16 +121,17 @@ fn parse_base_executed_map(raw_entries: Vec<String>) -> Result<BTreeMap<String, 
     Ok(map)
 }
 fn help() -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","audit","report","policy","hooks","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
+    json!({"version":env!("CARGO_PKG_VERSION"),"claim":"Verify PRs against base-branch policy, run supervised checks, gather evidence, and explain what blocks a safe merge. Fixed rules decide pass or fail.","commands":["setup","review","pr-check","audit","report","policy","hooks","guard","doctor","schema","init","key","test run/check/baseline","evidence","verify","ci","spend","undo","saga","status","mcp","self-test"],"status":concat!(env!("CARGO_PKG_VERSION")," source-available (MITNC-1.0) native gate; publication and deployment require separate owner approval")})
 }
 fn subcommand_help(cmd: &str) -> Option<Value> {
     let usage = match cmd {
-        "setup" => "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|opencode|all|none] [--codex-home <dir> | --no-codex] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
+        "setup" => "kineti setup [--goal <text>] [--host codex|cursor|antigravity|vscode|gemini|opencode|all|none] [--codex-home <dir> | --no-codex] [--install-guard-hooks] [--no-github-workflow] [--no-skill] [--label <name> --required-test <path> [--parser auto|cargo|bun|junit|maven|pytest|jest|vitest|go-test|exit-code] [--junit-report <path-or-glob>] (--command <json-argv> | -- <argv...>)] [--apply] [--uninstall]",
         "review" => "kineti review [<pr-num|url>] [--diff-only] [--ci-auto] [--base-ref <ref>] [--head-ref <ref>] [--pr <num|url>] [--sandbox docker [--sandbox-image <name@sha256:...>]] [--baseline <path> | --compare-base] [--base-executed <label=n>] [--trusted-baseline-key <pem>] [--override-evidence <path>] [--linear-risk-score] [--no-artifacts] [--allow-policy-change] [--allow-test-reduction] [--require-pqc-signatures] [--max-deleted-tests <n>] [--require-evidence <label>] [--require-ci] [--max-age-min <n>] [--allow-local-reuse] [--trusted-producer-key <pem>] [--execution-profile ci|sandbox|local] [--explainer <cmd>] [--audit-out <path>] [--summary-out <path>] [--packet-out <path>] [--sarif-out <path>] [--max-packet-bytes <n>]",
         "audit" => "kineti audit verify <file-or-dir> [--trusted-key <pem>] [--require-pqc-signatures]",
         "report" => "kineti report --in <audit-dir-or-file> --out <path> [--format html|json|md] [--trusted-key <pem>] [--require-pqc-signatures]",
         "policy" => "kineti policy check [--file <path>] [--template <org-gate.json>] [--strict]",
         "hooks" => "kineti hooks status | kineti hooks install [--pre-commit] [--pre-push] [--apply] [--uninstall] | kineti hooks uninstall [--pre-commit] [--pre-push] [--apply]",
+        "guard" => "kineti guard pre-tool [--harness auto|codex|copilot|gemini|antigravity|generic] [--fail-closed]",
         "doctor" => "kineti doctor",
         "schema" => "kineti schema [<command>]",
         "init" => "kineti init --goal <text> [--codex-home <dir>] [--apply] [--uninstall]",
@@ -396,6 +405,24 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 _ => store::fail(2, "hooks supports status, install, or uninstall"),
             }
         }
+        "guard" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("");
+            if sub != "pre-tool" {
+                return store::fail(
+                    2,
+                    "guard supports: pre-tool [--harness auto|codex|copilot|gemini|antigravity|generic] [--fail-closed]",
+                );
+            }
+            let a = Args::parse(&rest[1..], &["--harness"], &["--fail-closed"])?;
+            a.clean()?;
+            let harness = guard::parse_harness(a.one("--harness")?.unwrap_or("auto"))?;
+            let out = guard::run_pre_tool(root, harness, a.yes("--fail-closed"));
+            Ok(CliOutput::Raw {
+                code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+        }
         "self-test" => {
             let a = Args::parse(rest, &[], &[])?;
             a.clean()?;
@@ -427,6 +454,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 &[
                     "--apply",
                     "--uninstall",
+                    "--install-guard-hooks",
                     "--no-codex",
                     "--no-github-workflow",
                     "--no-skill",
@@ -484,6 +512,7 @@ fn dispatch(root: &Path, args: &[String], force_json: bool) -> Result<CliOutput>
                 required_tests: a.list("--required-test"),
                 junit_reports: a.list("--junit-report"),
                 hosts: raw_hosts,
+                install_guard_hooks: a.yes("--install-guard-hooks"),
                 apply: a.yes("--apply"),
                 uninstall: a.yes("--uninstall"),
             };
@@ -1254,6 +1283,21 @@ fn main() {
         Ok(CliOutput::BlockedJson { code, payload }) => {
             println!("{payload}");
             std::process::exit(code);
+        }
+        Ok(CliOutput::Raw {
+            code,
+            stdout,
+            stderr,
+        }) => {
+            if let Some(s) = stdout {
+                println!("{s}");
+            }
+            if let Some(s) = stderr {
+                eprintln!("{s}");
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Err(e) => {
             let tty_human = !force_json
