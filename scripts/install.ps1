@@ -1,4 +1,4 @@
-# Standalone installer for Kineti on Windows x64 (upcoming v1.4.0+ release archives).
+# Standalone installer for Kineti on Windows x64 (published v1.4.0+ release archives).
 # Usage:
 #   pwsh -ExecutionPolicy Bypass -File .\scripts\install.ps1
 #   $env:KINETI_VERSION = "1.4.0"; .\scripts\install.ps1
@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "therawlogs/kineti"
-# Windows release zips begin with v1.4.0 (published v1.3.0 covers Linux/macOS only).
+# Windows release zips begin with v1.4.0 (prior v1.3.0 covers Linux/macOS only).
 $Version = if ($env:KINETI_VERSION) { $env:KINETI_VERSION.TrimStart('v') } else { "1.4.0" }
 $InstallDir = if ($env:KINETI_INSTALL_DIR) { $env:KINETI_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Kineti\bin" }
 

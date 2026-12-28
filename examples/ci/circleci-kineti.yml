@@ -1,7 +1,6 @@
 # Turnkey CircleCI configuration template for Kineti PR Verification Gate.
-# Pin and SHA-256 verify the published v1.3.0 native binary before running.
-# Note: `--ci-auto` and `--sarif-out` are upcoming 1.4.0 flags; for published 1.3.0,
-# pass explicit `--base-ref origin/main --head-ref "$CIRCLE_SHA1"`.
+# Pin and SHA-256 verify the published v1.4.0 native binary before running.
+# Uses `--ci-auto` and `--sarif-out` (supported in published v1.4.0+).
 # Passing configured checks reports "Configured checks passed" — it does not prove
 # code correctness, security, or merge safety.
 
@@ -17,11 +16,11 @@ jobs:
           name: Fetch full git history for base-branch policy lookup
           command: git fetch --unshallow origin
       - run:
-          name: Install and SHA-256 verify native kineti 1.3.0 binary
+          name: Install and SHA-256 verify native kineti 1.4.0 binary
           command: |
             set -euo pipefail
-            KINETI_VERSION="1.3.0"
-            KINETI_ARCHIVE_SHA="dcd2ff4a56f792fcf0c76af98554c2389806417c79d3b4a6e71572042b6bddb2"
+            KINETI_VERSION="1.4.0"
+            KINETI_ARCHIVE_SHA="575fc18301c98df09a26488112f909d95eb1c679191c7a588950e5d6a50b84e6"
             WORK_DIR="/tmp/kineti-install-${KINETI_VERSION}"
             rm -rf "$WORK_DIR"
             mkdir -p "$WORK_DIR"
@@ -48,17 +47,13 @@ jobs:
           command: |
             set -euo pipefail
             mkdir -p .kineti
-            # Published 1.3.0 command:
-            /tmp/kineti-install-1.3.0/kineti pr-check \
-              --base-ref origin/main \
-              --head-ref "$CIRCLE_SHA1" \
-              --execution-profile ci \
+            /tmp/kineti-install-1.4.0/kineti pr-check \
+              --ci-auto \
               --require-pqc-signatures \
               --run \
               --audit-out .kineti/pr-audit.json \
-              --summary-out .kineti/pr-summary.md
-            # Upcoming 1.4.0 command with --ci-auto and --sarif-out:
-            # /tmp/kineti-install-1.4.0/kineti pr-check --ci-auto --require-pqc-signatures --run --audit-out .kineti/pr-audit.json --summary-out .kineti/pr-summary.md --sarif-out .kineti/pr-gate.sarif
+              --summary-out .kineti/pr-summary.md \
+              --sarif-out .kineti/pr-gate.sarif
       - store_artifacts:
           path: .kineti/pr-audit.json
       - store_artifacts:

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="Check AI pull requests with fixed rules—locally on your device before you push, and in CI as a protected merge gate. Kineti 1.3.0 blocks skipped, deleted, shrinking, or outdated tests offline.">
+<meta name="description" content="Check AI pull requests with fixed rules—locally on your device before you push, and in CI as a protected merge gate. Kineti 1.4.0 blocks skipped, deleted, shrinking, or outdated tests offline.">
 <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
@@ -39,11 +39,11 @@
     <div class="shell">
       <div class="hero-intro">
         <h1 id="hero-title">Check AI pull requests with fixed rules. Never let AI approve a merge.</h1>
-        <p class="hero-lead">Run the same fixed test rules locally on macOS or Linux before you push, and enforce them offline from <code>main</code> on your Linux GitHub Actions runner—never judging code quality or replacing human review.</p>
+        <p class="hero-lead">Run the same fixed test rules locally on macOS, Linux, or Windows before you push, and enforce them offline from <code>main</code> on your Linux GitHub Actions runner—never judging code quality or replacing human review.</p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#install">Install kineti 1.3.0</a>
+          <a class="btn btn-primary" href="#install">Install kineti 1.4.0</a>
           <a class="text-link" href="/docs">Read the docs</a>
-          <span class="hero-meta">Free MITNC-1.0 license, ~2.8 MB binary, 100% offline</span>
+          <span class="hero-meta">Free MITNC-1.0 license, ~2.1 MB binary, 100% offline</span>
         </div>
       </div>
 
@@ -99,24 +99,24 @@
       <h2 id="modes-title">Two ways to run Kineti</h2>
       <div class="two-col modes-grid">
         <article class="mode-card">
-          <div class="mode-tag">Developers · macOS &amp; Linux</div>
+          <div class="mode-tag">Developers · macOS, Linux &amp; Windows</div>
           <h3>Local checks on your device</h3>
           <p>Catch AI test shortcuts and stale edits in seconds before pushing a branch.</p>
           <ul class="plain-list">
-            <li>Run <code>kineti review --compare-base</code> or <code>kineti test run</code> offline against repo rules.</li>
-            <li>Optional <code>--sandbox docker</code> for isolated PR-head runs (<code>--network=none</code>, <code>/workspace:ro</code>).</li>
-            <li>Includes reported-spend checks (<code>kineti spend check</code>), CLI-only undo, and stdio MCP.</li>
+            <li>Run <code>kineti review --compare-base</code>, <code>--diff-only</code>, or <code>kineti test run</code> offline against repo rules.</li>
+            <li>Optional <code>--sandbox docker</code> for isolated PR-head runs (<code>--network=none</code>, <code>/workspace:ro</code>), plus <code>kineti hooks</code> and <code>kineti doctor</code>.</li>
+            <li>Includes reported-spend checks (<code>kineti spend check</code>), CLI-only undo, and 10-tool stdio MCP.</li>
           </ul>
-          <p class="mode-limit"><strong>Boundary:</strong> Pre-push safety net only — does not block local editor edits or ship a native Windows binary (use WSL2/Docker on Windows).</p>
+          <p class="mode-limit"><strong>Boundary:</strong> Pre-push safety net only — does not block local editor edits (<code>automatic_interception: false</code>). Native <code>windows-x64</code> uses owner-only protected DACLs rather than POSIX <code>0600</code>.</p>
         </article>
         <article class="mode-card">
-          <div class="mode-tag">Team leads &amp; EMs · Linux GitHub Actions</div>
+          <div class="mode-tag">Team leads &amp; EMs · Linux GitHub Actions &amp; multi-CI</div>
           <h3>Protected CI checks on every PR</h3>
           <p>Enforce test rules from <code>main</code> on your own runner before human review and merge.</p>
           <ul class="plain-list">
-            <li>Commit-pinned <code>action.yml</code> loads <code>.kineti/gate.json</code> from <code>main</code> only and fails fast on tamper.</li>
-            <li>Commit-bound maintainer overrides, <code>main</code> test-count baselines, and opt-in Linear <code>riskScore</code> (levels 2–4).</li>
-            <li>Emits GitHub Step Summaries and <code>ML-DSA-87</code> signed <code>kineti-pr-audit-v1</code> JSON bundles.</li>
+            <li>Commit-pinned <code>action.yml</code> (or <code>kineti pr-check --ci-auto</code>) loads <code>.kineti/gate.json</code> from <code>main</code> only and fails fast on tamper.</li>
+            <li>Commit-bound maintainer overrides, <code>main</code> test-count baselines, SARIF 2.1.0 annotations, and opt-in Linear <code>riskScore</code> (levels 2–4).</li>
+            <li>Emits GitHub Step Summaries, offline <code>kineti report</code> governance pages, and <code>ML-DSA-87</code> signed <code>kineti-pr-audit-v1</code> JSON bundles.</li>
           </ul>
           <p class="mode-limit"><strong>Boundary:</strong> Enforcement boundary on your own runners — self-hosted status checks and signed artifacts, not a hosted SaaS dashboard.</p>
         </article>
@@ -141,19 +141,19 @@
 
       <div class="install-block">
         <div class="install-head">
-          <h3>Install kineti 1.3.0</h3>
+          <h3>Install kineti 1.4.0</h3>
           <div class="inst-tabs" role="tablist" aria-label="Installation method">
-            <button class="inst-tab" type="button" role="tab" id="inst-npm" aria-selected="true" aria-controls="cmd-bar" data-inst="npm" data-cmd="npm install -g kineti@1.3.0">npm</button>
-            <button class="inst-tab" type="button" role="tab" id="inst-cargo" aria-selected="false" aria-controls="cmd-bar" data-inst="cargo" data-cmd="cargo install kineti-cli --version '=1.3.0' --locked">Cargo</button>
+            <button class="inst-tab" type="button" role="tab" id="inst-npm" aria-selected="true" aria-controls="cmd-bar" data-inst="npm" data-cmd="npm install -g kineti@1.4.0">npm</button>
+            <button class="inst-tab" type="button" role="tab" id="inst-cargo" aria-selected="false" aria-controls="cmd-bar" data-inst="cargo" data-cmd="cargo install kineti-cli --version '=1.4.0' --locked">Cargo</button>
             <button class="inst-tab" type="button" role="tab" id="inst-shell" aria-selected="false" aria-controls="cmd-bar" data-inst="shell" data-cmd="curl -fsSL https://raw.githubusercontent.com/therawlogs/kineti/main/scripts/install.sh | sh">Shell</button>
             <button class="inst-tab" type="button" role="tab" id="inst-source" aria-selected="false" aria-controls="cmd-bar" data-inst="source" data-cmd="cargo build --release --locked --manifest-path core-native/Cargo.toml &amp;&amp; ./examples/pilot-demo/run-demo.sh">Source</button>
           </div>
         </div>
         <div class="cmd-bar" id="cmd-bar" role="tabpanel" aria-labelledby="inst-npm">
-          <code id="inst-cmd">npm install -g kineti@1.3.0</code>
+          <code id="inst-cmd">npm install -g kineti@1.4.0</code>
           <button class="cmd-copy" id="copy-btn" type="button">Copy</button>
         </div>
-        <p class="install-foot">Rust, Python, JS/TS, Go, Java/Kotlin, and JUnit XML on Linux and macOS. Runs offline; no Node runtime needed.</p>
+        <p class="install-foot">Rust, Python, JS/TS, Go, Java/Kotlin, and JUnit XML on Linux, macOS, and Windows (<code>x64</code> release zip / <code>scripts/install.ps1</code>). Runs offline; no Node runtime needed.</p>
       </div>
     </div>
   </section>
@@ -189,14 +189,14 @@
       <div class="two-col">
         <div>
           <h2 id="rollout-title">Free under MITNC-1.0, optional paid team rollout</h2>
-          <p>The CLI, GitHub Action, Docker sandbox, and MCP server are free under the source-available <a href="/docs#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a> — permissive MIT-style terms for everyone except Anthropic, PBC (previously published <code>1.3.0</code> and earlier releases remain MIT). For teams that want hands-on org rollout, we offer a paid <strong>Founding Team Pilot</strong> covering base-branch policy setup on <code>main</code>, GitHub Actions wiring, and custom rule tuning.</p>
+          <p>The CLI, GitHub Action, Docker sandbox, and MCP server are free under the source-available <a href="/docs#license">MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</a> — permissive MIT-style terms for everyone except Anthropic, PBC (prior <code>1.3.0</code> and earlier releases remain MIT). For teams that want hands-on org rollout, we offer a paid <strong>Founding Team Pilot</strong> covering base-branch policy setup on <code>main</code>, GitHub Actions wiring, and custom rule tuning.</p>
           <p class="col-action"><a class="text-link" href="mailto:hello@getkineti.com?subject=Kineti%20Founding%20Team%20Pilot">Ask about the Founding Team Pilot (hello@getkineti.com)</a></p>
         </div>
         <div>
           <h2>What Kineti does not do</h2>
           <ul class="plain-list">
             <li><strong>Does not judge code or approve merges</strong> — passing means <em>Configured checks passed</em>, not strong tests or safe code.</li>
-            <li><strong>Does not block local editor edits or ship a native Windows binary</strong> — real tamper protection runs on your Linux CI runner; Windows users need WSL2/Docker.</li>
+            <li><strong>Does not block local editor edits</strong> — real tamper protection runs on your protected CI runner; native <code>windows-x64</code> uses owner-only protected DACLs rather than POSIX <code>0600</code>.</li>
             <li><strong>Does not force agents to call tools</strong> — MCP is optional; Cursor and Antigravity are not verified yet.</li>
             <li><strong>Does not run a hosted SaaS dashboard, phone home, or check bills</strong> — 100% offline, zero telemetry.</li>
           </ul>
@@ -209,7 +209,7 @@
 
 <footer class="site-footer">
   <div class="shell footer-inner">
-    <span>© 2026 Kineti, MITNC-1.0 license, v1.3.0</span>
+    <span>© 2026 Kineti, MITNC-1.0 license, v1.4.0</span>
     <div class="footer-links">
       <a href="/docs">Docs</a>
       <a href="https://github.com/therawlogs/kineti" rel="noopener noreferrer">GitHub</a>
