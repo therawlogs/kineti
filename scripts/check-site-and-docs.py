@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
+SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:-(?!windows-|linux-|darwin-)[0-9A-Za-z.-]+)?)\b")
 
 
 class LinkAndIdParser(HTMLParser):
@@ -162,6 +162,9 @@ def main() -> int:
                 "kineti-1.2.0",
                 "v1.2.0/",
                 "kineti@1.2.0",
+                "kineti-1.3.0",
+                "v1.3.0/",
+                "kineti@1.3.0",
             ):
                 if stale_art in text:
                     errors.append(f"{rel} contains stale release artifact/tag reference: {stale_art}")
@@ -359,7 +362,7 @@ def main() -> int:
             errors.append(f"{agent_doc} does not reference live published version {published_version}")
         if "MITNC-1.0" not in doc_text:
             errors.append(f"{agent_doc} missing 'MITNC-1.0' license reference")
-        for stale_art in ("kineti-1.1.0", "v1.1.0/", "kineti@1.1.0", "kineti-1.2.0", "v1.2.0/", "kineti@1.2.0"):
+        for stale_art in ("kineti-1.1.0", "v1.1.0/", "kineti@1.1.0", "kineti-1.2.0", "v1.2.0/", "kineti@1.2.0", "kineti-1.3.0", "v1.3.0/", "kineti@1.3.0"):
             if stale_art in doc_text:
                 errors.append(f"{agent_doc} contains stale release artifact reference: {stale_art}")
         if published_version:

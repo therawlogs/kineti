@@ -2913,8 +2913,8 @@ fn setup_preview_is_read_only_never_guesses_policy_and_apply_writes_verified_wor
     // Verify commit-pinned GitHub workflow with SHA-256 verified binary install and zero mutable tags.
     let wf = fs::read_to_string(p.0.join(".github/workflows/kineti-pr-gate.yml")).unwrap();
     assert!(wf.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"));
-    assert!(wf.contains("therawlogs/kineti@bcc87a3e20924e3fb9b956ceb586f4e43228604d"));
-    assert!(wf.contains("dcd2ff4a56f792fcf0c76af98554c2389806417c79d3b4a6e71572042b6bddb2"));
+    assert!(wf.contains("therawlogs/kineti@b4527b36ebe97fda07c49a3f30aae8e504ec2baa"));
+    assert!(wf.contains("575fc18301c98df09a26488112f909d95eb1c679191c7a588950e5d6a50b84e6"));
     assert!(wf.contains("executable: ${{ steps.install-kineti.outputs.bin }}"));
     assert!(wf.contains("executable-sha256: ${{ steps.install-kineti.outputs.sha256 }}"));
     assert!(!wf.contains("@v1"));
